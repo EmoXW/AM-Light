@@ -1011,7 +1011,8 @@ fn region_edge_energy(bgra: &[u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1
 #[test]
 fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
     use super::page_bili_video::{
-        classify_bili_video_aspect, compute_bili_video_layout_for_aspect, BiliVideoAspectClass,
+        bili_pip_transition_distance, classify_bili_video_aspect,
+        compute_bili_video_layout_for_aspect, BiliVideoAspectClass,
     };
     use crate::comments::CommentLinkTarget;
 
@@ -1040,9 +1041,10 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         lay_16x9_pip.player_rect
     );
     assert!(
-        lay_16x9_pip.player_rect.x > lay_16x9_full.player_rect.x + 120.0
-            && right_16x9.x - lay_16x9_pip.player_rect.right() >= 20.0,
-        "16:9 Floating PiP must sit at top-right of left column without touching right column: pip={:?}, right={:?}",
+        lay_16x9_pip.player_rect.x >= right_16x9.x + 2.0
+            && lay_16x9_pip.player_rect.right() <= right_16x9.right() - 2.0
+            && (lay_16x9_pip.player_rect.y - (right_16x9.y + 4.0)).abs() <= 2.0,
+        "16:9 Floating PiP must sit at the top of the right recommendation column: pip={:?}, right={:?}",
         lay_16x9_pip.player_rect,
         right_16x9
     );
@@ -1057,8 +1059,9 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
     );
     assert!(
         ((lay_1x1_pip.player_rect.w / lay_1x1_pip.player_rect.h) - 1.0).abs() <= 0.03
-            && right_1x1.x - lay_1x1_pip.player_rect.right() >= 20.0,
-        "1:1 Floating PiP must preserve 1:1 ratio and stay clear of right column: pip={:?}, right={:?}",
+            && lay_1x1_pip.player_rect.x >= right_1x1.x + 2.0
+            && lay_1x1_pip.player_rect.right() <= right_1x1.right() - 2.0,
+        "1:1 Floating PiP must preserve 1:1 ratio at the top of the right column: pip={:?}, right={:?}",
         lay_1x1_pip.player_rect,
         right_1x1
     );
@@ -1074,8 +1077,9 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
     );
     assert!(
         ((lay_4x3_pip.player_rect.w / lay_4x3_pip.player_rect.h) - (4.0 / 3.0)).abs() <= 0.06
-            && right_4x3.x - lay_4x3_pip.player_rect.right() >= 20.0,
-        "4:3 Floating PiP must preserve 4:3 ratio and stay clear of right column: pip={:?}, right={:?}",
+            && lay_4x3_pip.player_rect.x >= right_4x3.x + 2.0
+            && lay_4x3_pip.player_rect.right() <= right_4x3.right() - 2.0,
+        "4:3 Floating PiP must preserve 4:3 ratio at the top of the right column: pip={:?}, right={:?}",
         lay_4x3_pip.player_rect,
         right_4x3
     );
@@ -1193,28 +1197,63 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
         ui.bili_video_engine
             .inject_test_frame(640, 360, synthetic_video_frame_bgra(640, 360, 0));
 
-        // Proof 2: Scroll comments down to trigger proportional Floating PiP at top-right of left column!
-        ui.bili_video_stage.left_scroll_target_y = 470.0;
-        ui.bili_video_stage.left_scroll_y = 470.0;
+        // Proof 2: The scroll-controlled PiP morph can rest halfway and finishes at the top of the
+        // right recommendation column, pushing the related list down while comments stay full width.
+        let trans_end = bili_pip_transition_distance(
+            h_full,
+            ui.bili_video_stage.left_meta_block_h,
+            ui.bili_video_stage.left_max_scroll_y,
+        );
+        let half_scroll = trans_end * 0.5;
+        ui.bili_video_stage.left_scroll_target_y = half_scroll;
+        ui.bili_video_stage.left_scroll_y = half_scroll;
+        for _ in 0..2 {
+            ui.step_and_render_ex(r, 0.016, false);
+        }
+        let mid_t = ui.bili_video_stage.pip_visual_t;
+        let mid_r = ui.bili_video_stage.player_rect;
+        assert!(
+            (mid_t - 0.5).abs() <= 0.08,
+            "stopping the scroll halfway must leave the PiP morph halfway (trans_end={trans_end:.1}, t={mid_t:.3})"
+        );
+        assert!(
+            mid_r.w < h_full * (16.0 / 9.0) - 20.0 && mid_r.w > 0.0,
+            "halfway scroll must show a mid-size player: mid={mid_r:?}, full_h={h_full}"
+        );
+
+        ui.bili_video_stage.left_scroll_target_y = trans_end;
+        ui.bili_video_stage.left_scroll_y = trans_end;
         for _ in 0..4 {
             ui.step_and_render_ex(r, 0.016, false);
         }
         let pip_r = ui.bili_video_stage.player_rect;
         let right_r = ui.bili_video_stage.right_scroll_rect;
         let pip_info_r = ui.bili_video_stage.pip_info_rect;
-        assert!(ui.bili_video_stage.pip_active, "scrolling past metadata must activate Floating PiP");
+        assert!(ui.bili_video_stage.pip_active, "scrolling through metadata must settle into the right-column Floating PiP");
         assert!(
             pip_r.h <= h_full * 0.56 + 1.0
                 && ((pip_r.w / pip_r.h) - (16.0 / 9.0)).abs() <= 0.06,
             "16:9 Floating PiP must preserve aspect ratio (zero black bars): full_h={h_full}, pip={pip_r:?}"
         );
         assert!(
-            right_r.x - pip_r.right() >= 20.0,
-            "Floating PiP must not touch right recommendation column: pip={pip_r:?}, right={right_r:?}"
+            pip_r.x >= right_r.x + 2.0 && pip_r.right() <= right_r.right() - 2.0
+                && (pip_r.y - (right_r.y + 4.0)).abs() <= 2.0,
+            "Floating PiP must occupy the top of the right recommendation column: pip={pip_r:?}, right={right_r:?}"
         );
         assert!(
-            pip_info_r.w >= 240.0 && pip_info_r.y >= pip_r.bottom() + 4.0 && pip_info_r.h >= 200.0,
-            "video info/description/actions must move into right-side blank area under PiP: pip={pip_r:?}, pip_info={pip_info_r:?}"
+            pip_info_r.w >= 240.0 && pip_info_r.y >= pip_r.bottom() + 2.0
+                && pip_info_r.y <= pip_r.bottom() + 18.0
+                && pip_info_r.right() <= right_r.right() + 1.0,
+            "video info/description/actions must sit under the PiP in the right column: pip={pip_r:?}, pip_info={pip_info_r:?}"
+        );
+        assert!(
+            ui.bili_video_stage.left_scroll_rect.w > 0.0
+                && ui.bili_video_stage.left_scroll_rect.right() <= right_r.x + 1.0,
+            "comments must keep their full left-column width, strictly left of the PiP/meta column"
+        );
+        assert!(
+            ui.bili_video_stage.left_max_scroll_y > 0.0,
+            "the full-width left comment flow must remain scrollable"
         );
         assert!(
             ui.hit_regions.iter().any(|hr| matches!(hr.action, UiAction::ToggleBiliVideoLike)
@@ -1244,12 +1283,13 @@ fn bili_aspect_layouts_scroll_shrink_portrait_swipe_and_rich_comments_proof() {
                 .any(|hr| matches!(hr.action, UiAction::OpenCommentLink(CommentLinkTarget::Url(_)))),
             "URL / jump_url comment link must be clickable"
         );
-        // Verify comment links are strictly compressed to the left of pip_info_rect (no overlap!)
+        // Comment links stay in the full-width left column; only the right column holds the PiP/meta.
         for hr in &ui.hit_regions {
             if matches!(hr.action, UiAction::OpenCommentLink(_)) {
                 assert!(
-                    hr.rect.right() <= pip_info_r.x + 2.0,
-                    "compressed comment lane must stay left of pip_info_rect: comment={:?}, pip_info={pip_info_r:?}",
+                    hr.rect.right() <= ui.bili_video_stage.left_scroll_rect.right() + 1.0
+                        && hr.rect.right() <= right_r.x + 1.0,
+                    "comment links must stay in the full-width left column without overlapping the right PiP/meta: comment={:?}, right={right_r:?}",
                     hr.rect
                 );
             }
@@ -1605,6 +1645,7 @@ fn hidpi_175_settings_backdrop_blur_full_viewport_proof() {
 /// outlined danmaku + 20 rich comments (inline emotes, timestamps, BV links, URLs) + live video.
 #[test]
 fn bili_comments_scroll_perf_benchmark_48dm_20rich() {
+    use super::page_bili_video::bili_pip_transition_distance;
     with_renderer(|r| {
         let mut ui = AppUi::new(0);
         ui.settings.theme_mode = AppThemeMode::Dark;
@@ -1644,9 +1685,15 @@ fn bili_comments_scroll_perf_benchmark_48dm_20rich() {
         for _ in 0..2 {
             ui.step_and_render_ex(r, 0.016, true);
         }
-        // Scroll past PiP entry and warm up caches (danmaku sprites + rich comment layout cache + PiP spring)
-        ui.bili_video_stage.left_scroll_target_y = 320.0;
-        ui.bili_video_stage.left_scroll_y = 320.0;
+        // Scroll to the lowered PiP position and warm up caches (danmaku sprites + rich comment layout cache)
+        let full_h = ui.bili_video_stage.player_rect.h;
+        let pip_scroll = bili_pip_transition_distance(
+            full_h,
+            ui.bili_video_stage.left_meta_block_h,
+            ui.bili_video_stage.left_max_scroll_y,
+        );
+        ui.bili_video_stage.left_scroll_target_y = pip_scroll;
+        ui.bili_video_stage.left_scroll_y = pip_scroll;
         for f in 0..75 {
             ui.smtc.position_sec = 88.0 + (f as f64) * 0.016;
             ui.playhead_anchor_sec = ui.smtc.position_sec;
@@ -1656,7 +1703,7 @@ fn bili_comments_scroll_perf_benchmark_48dm_20rich() {
         assert!(ui.bili_video_stage.pip_active, "warmup must enter Floating PiP");
         assert!(
             !ui.bili_video_stage.has_active_player_layout_anim(),
-            "warmup must fully settle Floating PiP spring before benchmark measurement"
+            "warmup must fully settle the scroll-driven Floating PiP before benchmark measurement"
         );
 
         let dm_rebuilds_before = ui.bili_video_stage.danmaku_cache.rebuild_count();
@@ -1671,7 +1718,8 @@ fn bili_comments_scroll_perf_benchmark_48dm_20rich() {
             let cpu0 = thread_cpu_ms();
             for f in 0..frames_per_run {
                 let phase = ((run * frames_per_run + f) % 120) as f32;
-                let scroll_y = 320.0 + (phase * 7.5).min(600.0);
+                let scroll_y = (pip_scroll + (phase * 7.5).min(300.0))
+                    .min(ui.bili_video_stage.left_max_scroll_y.max(pip_scroll));
                 ui.bili_video_stage.left_scroll_target_y = scroll_y;
                 ui.bili_video_stage.left_scroll_y = scroll_y;
                 ui.smtc.position_sec = 88.8 + (f as f64) * 0.016;
@@ -1894,7 +1942,7 @@ fn bili_long_comment_opens_and_folds() {
             ui.bili_video_stage.left_scroll_target_y = up;
         }
         assert_eq!(more.as_deref(), Some("rc-1"));
-        // The small player makes the comments narrower, so measure at this scroll place.
+        // Measure again at this scroll place with the stable full-width comment column.
         ui.step_and_render_ex(r, 0.016, false);
         let folded = ui.bili_video_stage.left_max_scroll_y;
         ui.execute_action(UiAction::ToggleBiliCommentExpand("rc-1".to_string()));
@@ -2552,21 +2600,31 @@ fn wrapped_title_shows_every_line_in_the_height_measured_for_it() {
 }
 
 #[test]
-fn fullscreen_player_comes_to_rest_when_a_scroll_bar_was_fading() {
+fn bili_video_scroll_has_no_painted_scroll_indicators() {
     with_renderer_sized(1280, 820, 1.0, |r| {
         let mut ui = AppUi::new(0);
         open_stage(&mut ui, 1000);
-        ui.settings.reduce_motion = false;
+        ui.settings.reduce_motion = true;
         ui.smtc.status = "Paused".into();
         ui.bili_video_stage.page_info = Some(sample_rich_page_info(1920, 1080));
         ui.bili_video_stage.comments = sample_rich_comments_20();
-        ui.mouse_pos = (60.0, 780.0);
+        ui.step_and_render_ex(r, 0.016, false);
+        let max_scroll = ui.bili_video_stage.left_max_scroll_y;
+        assert!(max_scroll > 40.0);
+        ui.bili_video_stage.left_scroll_target_y = max_scroll * 0.5;
+        ui.bili_video_stage.left_scroll_y = max_scroll * 0.5;
         for _ in 0..4 {
             ui.step_and_render_ex(r, 0.016, false);
         }
-        assert!(ui.bili_video_stage.has_active_scroll(), "the scroll bar fades in");
+        assert!(
+            !ui.bili_video_stage.has_active_scroll(),
+            "removed scroll indicators must not keep painting or animating after the scroll settles"
+        );
         ui.is_window_fullscreen = true;
         ui.step_and_render_ex(r, 0.016, false);
-        assert!(!ui.bili_video_stage.has_active_scroll(), "keeps drawing in fullscreen");
+        assert!(
+            !ui.bili_video_stage.has_active_scroll(),
+            "fullscreen must stay at rest without scroll indicator animation"
+        );
     });
 }

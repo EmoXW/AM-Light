@@ -8,6 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 struct Preferences {
     hwnd: HWND,
+    main_hwnd: HWND,
     renderer: D2DRenderer,
     surface: SettingsSurface,
     language: crate::i18n::AppLanguage,
@@ -161,6 +162,7 @@ unsafe fn create(main: HWND) -> Result<Preferences, String> {
     );
     Ok(Preferences {
         hwnd,
+        main_hwnd: main,
         renderer,
         surface: SettingsSurface::detached(),
         language: crate::i18n::active_language(),
@@ -613,6 +615,18 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     SettingsWindowCmd::Close => {
                         hide(hwnd);
+                    }
+                    SettingsWindowCmd::Detach => {}
+                    SettingsWindowCmd::Attach => {
+                        let main = access(|win, _| win.main_hwnd)
+                            .filter(|h| !h.0.is_null())
+                            .unwrap_or_default();
+                        hide(hwnd);
+                        access(|_, ui| ui.dock_settings_window_to_overlay());
+                        if !main.0.is_null() {
+                            let _ = ShowWindow(main, SW_RESTORE);
+                            let _ = SetForegroundWindow(main);
+                        }
                     }
                 }
                 return LRESULT(0);

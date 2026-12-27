@@ -652,6 +652,27 @@ mod tests {
     }
 
     #[test]
+    fn quick_actions_form_one_paging_row_with_overflow_folded_to_the_right() {
+        assert_eq!(
+            AppUi::shelf_rows(HomeSectionLayout::QuickActionGrid, 5),
+            1,
+            "为你定制 / 快速开始 must stay in one row like the large poster shelf"
+        );
+        let g = ShelfGrid::new(
+            HomeSectionLayout::QuickActionGrid,
+            1016.0,
+            4,
+            AppUi::shelf_rows(HomeSectionLayout::QuickActionGrid, 5),
+            false,
+        );
+        assert_eq!(g.rows, 1);
+        assert_eq!(g.cols, 3, "1016 DIP fits three quick cards per row");
+        assert!(g.scrolls(), "the fourth card folds off to the right");
+        assert_eq!(g.cell(3), (3, 0), "all cards stay on the same row");
+        assert!(g.rect(3).x >= 1016.0, "the extra card starts past the right edge");
+    }
+
+    #[test]
     fn a_shelf_scrolls_only_when_cards_are_left_over() {
         assert!(!square(1016.0, 5, 1).scrolls());
         assert!(square(1016.0, 6, 1).scrolls());

@@ -1133,10 +1133,11 @@ impl AppUi {
     }
 
     /// How many rows a shelf shows before it scrolls sideways.
-    fn shelf_rows(layout: HomeSectionLayout, shelves_on_page: usize) -> usize {
+    pub(in crate::app_ui) fn shelf_rows(layout: HomeSectionLayout, shelves_on_page: usize) -> usize {
         match layout {
             HomeSectionLayout::TrackGrid => 4,
-            HomeSectionLayout::QuickActionGrid => 2,
+            // One row; cards past the visible columns stay collapsed to the right and page via arrows.
+            HomeSectionLayout::QuickActionGrid => 1,
             // A page with little on it can afford taller shelves.
             HomeSectionLayout::SquareShelf | HomeSectionLayout::RadioStationRow
                 if shelves_on_page < 4 =>

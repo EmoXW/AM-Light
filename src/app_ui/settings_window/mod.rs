@@ -173,6 +173,27 @@ impl AppUi {
         self.request_cache_stats_refresh(false);
     }
 
+    /// Moves the Settings overlay into its own detached window, keeping the current page.
+    pub(crate) fn detach_settings_overlay_to_window(&mut self) {
+        if self.wake_hwnd == 0 || self.is_lyrics_page_active_for_settings() {
+            return;
+        }
+        self.pending_settings_section =
+            Some(self.settings_nav.active_subpage.unwrap_or(Section::General));
+        self.pending_settings_detail = self.settings_nav.active_detail;
+        self.close_settings_overlay();
+        self.settings_overlay_open_t = 0.0;
+        Self::post_win_msg(self.wake_hwnd, WM_APP_SETTINGS_WINDOW);
+    }
+
+    /// Puts Settings back into the main window after its detached window asks to dock.
+    pub(crate) fn dock_settings_window_to_overlay(&mut self) {
+        self.pending_settings_section =
+            Some(self.settings_nav.active_subpage.unwrap_or(Section::General));
+        self.pending_settings_detail = self.settings_nav.active_detail;
+        self.open_settings_overlay(None);
+    }
+
     pub(crate) fn close_settings_overlay(&mut self) {
         if !self.show_settings_overlay {
             return;
@@ -402,8 +423,10 @@ impl AppUi {
         surface.up(self, lx, ly);
         let cmd = surface.take_window_cmd();
         self.settings_overlay_surface = Some(surface);
-        if matches!(cmd, Some(SettingsWindowCmd::Close)) {
-            self.close_settings_overlay();
+        match cmd {
+            Some(SettingsWindowCmd::Close) => self.close_settings_overlay(),
+            Some(SettingsWindowCmd::Detach) => self.detach_settings_overlay_to_window(),
+            _ => {}
         }
         true
     }
@@ -506,6 +529,23 @@ impl AppUi {
     }
 }
 
+/// Window icon for moving Settings between the main overlay and a window of its own.
+fn draw_settings_mode_icon(r: &mut D2DRenderer, rect: RectF, to_detached: bool, color: Color) {
+    let x = rect.x + 8.0;
+    let y = rect.y + 8.0;
+    let win = RectF::new(x, y + 2.5, 12.5, 10.5);
+    r.stroke_rounded_rect(win, 2.0, color, 1.35);
+    if to_detached {
+        r.draw_line(x + 7.0, y + 10.0, x + 14.0, y + 3.0, color, 1.35);
+        r.draw_line(x + 10.0, y + 3.0, x + 14.0, y + 3.0, color, 1.35);
+        r.draw_line(x + 14.0, y + 3.0, x + 14.0, y + 7.0, color, 1.35);
+    } else {
+        r.draw_line(x + 14.0, y + 3.0, x + 7.0, y + 10.0, color, 1.35);
+        r.draw_line(x + 7.0, y + 10.0, x + 11.0, y + 10.0, color, 1.35);
+        r.draw_line(x + 7.0, y + 10.0, x + 7.0, y + 6.0, color, 1.35);
+    }
+}
+
 pub(crate) const SETTINGS_TITLEBAR_H: f32 = 52.0;
 /// Height of a search result.
 const RESULT_H: f32 = 56.;
@@ -515,6 +555,10 @@ pub(crate) enum SettingsWindowCmd {
     Minimize,
     ToggleMaximize,
     Close,
+    /// Move the in-window overlay into a standalone Settings window.
+    Detach,
+    /// Return a standalone Settings window into the main window's overlay.
+    Attach,
 }
 
 /// The slider under the pointer: near its default the knob snaps to it, a double click sets it.
@@ -606,6 +650,8 @@ pub(crate) struct SettingsSurface {
     pub(crate) animating: bool,
     /// Shown in a window of its own, which therefore asks its own questions.
     detached: bool,
+    /// The overlay/window toggle is offered unless Settings was opened over the Lyrics page.
+    mode_toggle_allowed: bool,
     prompt: Option<ConfirmPrompt>,
     prompt_open: bool,
     /// The control the keyboard is on; hidden again once the pointer is used.
@@ -649,6 +695,7 @@ impl SettingsSurface {
     pub(crate) fn detached() -> Self {
         Self {
             detached: true,
+            mode_toggle_allowed: true,
             ..Self::default()
         }
     }
@@ -657,6 +704,8 @@ impl SettingsSurface {
     // to this HWND only. The same typed actions still have a single settings writer.
     fn scoped<T>(&mut self, ui: &mut AppUi, run: impl FnOnce(&mut Self, &mut AppUi) -> T) -> T {
         use std::mem::{replace, swap};
+        let lyrics_page_active = ui.is_lyrics_page_active_for_settings();
+        self.mode_toggle_allowed = !lyrics_page_active;
         let route = replace(&mut ui.route, PageRoute::Settings);
         let previous_scroll = (ui.scroll_target_y, ui.scroll_vel_y);
         let main_search = std::mem::take(&mut ui.search_box_rect);
@@ -1452,6 +1501,7 @@ impl SettingsSurface {
         let bg = Theme::settings_canvas_bg().with_alpha(1.);
         let ink = Theme::text_primary();
         let muted = Theme::text_secondary();
+        let show_mode_toggle = self.mode_toggle_allowed;
         self.links.clear();
         self.body_h = body.h;
         ui.hit_regions.clear();
@@ -1475,7 +1525,14 @@ impl SettingsSurface {
             Some(page) => page.title_text(),
             None => section.title_text(),
         };
-        let title_right_limit = (w - 134.).max(x + 120.);
+        let controls_reserve = if embedded_overlay {
+            if show_mode_toggle { 100. } else { 62. }
+        } else if show_mode_toggle {
+            172.
+        } else {
+            134.
+        };
+        let title_right_limit = (w - controls_reserve).max(x + 120.);
         // With a back control in front of it, a long title gets smaller before it is cut.
         let back = detail.map(|page| page.parent().title_text());
         let title_x = match &back {
@@ -1792,29 +1849,64 @@ impl SettingsSurface {
                 );
             }
         }
-        // Custom frameless controls: Close-only in floating overlay; Min/Max/Close in standalone window.
+        // Custom frameless controls: Close and window-mode toggle in the floating overlay;
+        // window-mode toggle, Min, Max and Close in the standalone window.
         let ctrl_size = 32.;
         let ctrl_gap = 6.;
         let ctrl_y = 10.;
         let close_x = w - 14. - ctrl_size;
-        let max_x = close_x - ctrl_gap - ctrl_size;
-        let min_x = max_x - ctrl_gap - ctrl_size;
-        let win_controls = [
-            (min_x, SfIcon::WinMinimize, SettingsWindowCmd::Minimize, false),
-            (
-                max_x,
-                if maximized {
+        enum ControlGlyph {
+            Sf(SfIcon),
+            /// `true` when clicking moves the overlay into a separate window.
+            WindowMode(bool),
+        }
+        let mut win_controls: Vec<(f32, ControlGlyph, SettingsWindowCmd, bool)> =
+            Vec::with_capacity(4);
+        let mut cx = close_x;
+        win_controls.push((
+            cx,
+            ControlGlyph::Sf(SfIcon::WinClose),
+            SettingsWindowCmd::Close,
+            true,
+        ));
+        if !embedded_overlay {
+            cx -= ctrl_gap + ctrl_size;
+            win_controls.push((
+                cx,
+                ControlGlyph::Sf(if maximized {
                     SfIcon::WinRestore
                 } else {
                     SfIcon::WinMaximize
-                },
+                }),
                 SettingsWindowCmd::ToggleMaximize,
                 false,
-            ),
-            (close_x, SfIcon::WinClose, SettingsWindowCmd::Close, true),
-        ];
-        let start_idx = if embedded_overlay { 2 } else { 0 };
-        for (cx, icon, cmd, is_close) in &win_controls[start_idx..] {
+            ));
+            cx -= ctrl_gap + ctrl_size;
+            win_controls.push((
+                cx,
+                ControlGlyph::Sf(SfIcon::WinMinimize),
+                SettingsWindowCmd::Minimize,
+                false,
+            ));
+            if show_mode_toggle {
+                cx -= ctrl_gap + ctrl_size;
+                win_controls.push((
+                    cx,
+                    ControlGlyph::WindowMode(false),
+                    SettingsWindowCmd::Attach,
+                    false,
+                ));
+            }
+        } else if show_mode_toggle {
+            cx -= ctrl_gap + ctrl_size;
+            win_controls.push((
+                cx,
+                ControlGlyph::WindowMode(true),
+                SettingsWindowCmd::Detach,
+                false,
+            ));
+        }
+        for (cx, glyph, cmd, is_close) in &win_controls {
             let rect = RectF::new(*cx, ctrl_y, ctrl_size, ctrl_size);
             let hovered = rect.contains(mx, my);
             if hovered {
@@ -1830,7 +1922,12 @@ impl SettingsSurface {
             } else {
                 ink.with_alpha(if hovered { 0.96 } else { 0.72 })
             };
-            r.draw_icon(*icon, rect.inset(9.5, 9.5), icon_col);
+            match *glyph {
+                ControlGlyph::Sf(icon) => r.draw_icon(icon, rect.inset(9.5, 9.5), icon_col),
+                ControlGlyph::WindowMode(to_detached) => {
+                    draw_settings_mode_icon(r, rect, to_detached, icon_col);
+                }
+            }
             self.links.push((rect, Link::WindowControl(*cmd)));
         }
         let scrubbing = matches!(ui.active_drag, Some(ActiveDrag::PageScrollbar { .. }));
@@ -2221,6 +2318,93 @@ mod tests {
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
         Theme::set_light_mode(light);
         i18n::set_active_language(old_language);
+        drop(ui);
+        drop(r);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            if com {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn window_mode_button_switches_overlay_and_detached_window_and_hides_on_lyrics() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("settings-mode-toggle");
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("Settings mode toggle proof"),
+                WS_POPUP,
+                0,
+                0,
+                980,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut r = D2DRenderer::new(hwnd, 980, 720, 1.).unwrap();
+        let mut ui = AppUi::new(0);
+        ui.settings.reduce_motion = true;
+        ui.settings.playback_backend = PlaybackBackend::Local;
+        ui.route = PageRoute::LibSongs;
+        ui.show_lyrics_overlay = false;
+        ui.lyrics_open_spring.snap(0.0);
+
+        // Detached window: the toggle offers to return to the main-window overlay.
+        let mut detached = SettingsSurface::detached();
+        detached.open(&mut ui);
+        detached.draw(&mut ui, &mut r);
+        let attach = detached
+            .links
+            .iter()
+            .find(|(_, link)| matches!(link, Link::WindowControl(SettingsWindowCmd::Attach)))
+            .expect("standalone window must draw the return-to-overlay button")
+            .0;
+        assert!(detached.interactive(attach.center_x(), attach.center_y()));
+        detached.motion(&mut ui, attach.center_x(), attach.center_y());
+        detached.down(&mut ui, attach.center_x(), attach.center_y());
+        detached.up(&mut ui, attach.center_x(), attach.center_y());
+        assert_eq!(detached.take_window_cmd(), Some(SettingsWindowCmd::Attach));
+
+        // Floating overlay: the toggle offers to detach into its own window.
+        let mut overlay = SettingsSurface::default();
+        overlay.open(&mut ui);
+        r.begin_draw(Color::rgb(0, 0, 0));
+        overlay.draw_embedded(&mut ui, &mut r, 980., 720., 1.0 / 60.0);
+        r.end_draw_and_present(false);
+        let detach = overlay
+            .links
+            .iter()
+            .find(|(_, link)| matches!(link, Link::WindowControl(SettingsWindowCmd::Detach)))
+            .expect("overlay must draw the detach-to-window button")
+            .0;
+        assert!(overlay.interactive(detach.center_x(), detach.center_y()));
+        overlay.motion(&mut ui, detach.center_x(), detach.center_y());
+        overlay.down(&mut ui, detach.center_x(), detach.center_y());
+        overlay.up(&mut ui, detach.center_x(), detach.center_y());
+        assert_eq!(overlay.take_window_cmd(), Some(SettingsWindowCmd::Detach));
+
+        // Lyrics page open: neither surface offers the mode toggle.
+        ui.show_lyrics_overlay = true;
+        ui.lyrics_open_spring.snap(1.0);
+        let mut lyrics_detached = SettingsSurface::detached();
+        lyrics_detached.open(&mut ui);
+        lyrics_detached.draw(&mut ui, &mut r);
+        assert!(
+            !lyrics_detached.links.iter().any(|(_, link)| matches!(
+                link,
+                Link::WindowControl(SettingsWindowCmd::Attach | SettingsWindowCmd::Detach)
+            )),
+            "settings opened over the lyrics page must not show the overlay/window toggle"
+        );
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
         drop(ui);
         drop(r);
         unsafe {

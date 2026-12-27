@@ -138,50 +138,6 @@ fn hash_str_sig(s: &str) -> u64 {
     h
 }
 
-/// Overdamped scalar spring (`zeta = 1.15`, `omega = 18.0`, clamped `[0.0, 1.0]`) for strictly
-/// zero-overshoot docked <-> PiP interpolation even across rapid scroll reversals.
-fn step_overdamped_scalar_01(
-    pos: &mut f32,
-    vel: &mut f32,
-    target: f32,
-    omega: f32,
-    zeta: f32,
-    dt_sec: f32,
-) {
-    let dt = dt_sec.clamp(0.001, 0.05);
-    let tgt = target.clamp(0.0, 1.0);
-    if (*pos - tgt).abs() < 0.002 && vel.abs() < 0.01 {
-        *pos = tgt;
-        *vel = 0.0;
-        return;
-    }
-    let steps = ((dt / 0.004).ceil() as usize).clamp(1, 16);
-    let h = dt / (steps as f32);
-    let k = omega * omega;
-    let c = 2.0 * zeta * omega;
-    for _ in 0..steps {
-        let err = *pos - tgt;
-        let acc = -k * err - c * (*vel);
-        *vel += acc * h;
-        *pos += (*vel) * h;
-        if *pos <= 0.0 {
-            *pos = 0.0;
-            if *vel < 0.0 {
-                *vel = 0.0;
-            }
-        } else if *pos >= 1.0 {
-            *pos = 1.0;
-            if *vel > 0.0 {
-                *vel = 0.0;
-            }
-        }
-    }
-    if (*pos - tgt).abs() < 0.002 && vel.abs() < 0.01 {
-        *pos = tgt;
-        *vel = 0.0;
-    }
-}
-
 /// Hard containment invariant ensuring the video player rect never clips outside `bounds`.
 fn clamp_rect_inside_bounds(rect: RectF, bounds: RectF) -> (RectF, [bool; 4]) {
     let w = rect.w.max(64.0).min(bounds.w.max(64.0));
@@ -278,6 +234,8 @@ pub struct BiliVideoStageState {
     pub pip_info_scroll_target_y: f32,
     pub pip_info_scroll_vel_y: f32,
     pub pip_info_max_scroll_y: f32,
+    /// Height of the full metadata block above the left-column comments, measured last frame.
+    pub left_meta_block_h: f32,
     pub left_scroll_hold_sec: f32,
     pub right_scroll_hold_sec: f32,
     pub left_scroll_active_t: f32,
@@ -441,6 +399,7 @@ impl Default for BiliVideoStageState {
             pip_info_scroll_target_y: 0.0,
             pip_info_scroll_vel_y: 0.0,
             pip_info_max_scroll_y: 0.0,
+            left_meta_block_h: 180.0,
             left_scroll_hold_sec: 0.0,
             right_scroll_hold_sec: 0.0,
             left_scroll_active_t: 0.0,
@@ -566,16 +525,16 @@ impl BiliVideoStageState {
         if !self.open || !self.anim_player_seeded {
             return false;
         }
-        let pip_target = if self.pip_active { 1.0 } else { 0.0 };
-        let (at, to, vel) = (self.anim_player_rect, self.target_player_rect, self.anim_player_vel);
+        // The scroll-driven PiP follows `left_scroll_y` directly (no independent spring), so only
+        // aspect-ratio switches and layout-mode fades still animate on their own.
+        let spring_running = self.aspect_rect_anim_active
+            && self
+                .anim_player_vel
+                .iter()
+                .any(|v| v.abs() > 0.01);
         self.aspect_rect_anim_active
-            || scroll_is_moving(at.x, vel[0], to.x)
-            || scroll_is_moving(at.y, vel[1], to.y)
-            || scroll_is_moving(at.w, vel[2], to.w)
-            || scroll_is_moving(at.h, vel[3], to.h)
-            || (self.pip_morph_t - pip_target).abs() > 0.002
+            || spring_running
             || self.pip_morph_vel.abs() > 0.01
-            || (self.pip_visual_t - pip_target).abs() > 0.005
             || self.layout_mode_transition_t < 0.995
     }
 
@@ -872,38 +831,6 @@ fn compute_bili_video_layout_detail(
             let player_x = origin_x + ((left_col_w - base_player_w) * 0.5).floor();
             let docked_player_rect = RectF::new(player_x, body_y + 10.0, base_player_w, base_player_h);
 
-            // Exact natural-ratio Floating PiP pinned to top-right of left column, strictly clear
-            // of right_scroll_rect (30..34 DIP clearance) and zero black bars.
-            let max_pip_w = (left_col_w * 0.38)
-                .clamp(200.0, 384.0)
-                .min((left_col_w - 24.0).max(160.0));
-            let max_pip_h = (body_h * 0.28)
-                .clamp(144.0, 224.0)
-                .min(base_player_h * 0.56);
-            let (pip_w, pip_h) = if max_pip_w / nat_ratio <= max_pip_h {
-                let ph = (max_pip_w / nat_ratio).round().max(110.0);
-                ((ph * nat_ratio).round().min(max_pip_w), ph)
-            } else {
-                let ph = max_pip_h.round().max(110.0);
-                ((ph * nat_ratio).round().min(max_pip_w), ph)
-            };
-            let pip_x = origin_x + left_col_w - pip_w - 12.0;
-            let pip_y = body_y + 12.0;
-            let pip_player_rect = RectF::new(pip_x, pip_y, pip_w, pip_h);
-
-            let player_rect = if shrink <= 0.001 {
-                docked_player_rect
-            } else if shrink >= 0.999 {
-                pip_player_rect
-            } else {
-                RectF::new(
-                    docked_player_rect.x + (pip_player_rect.x - docked_player_rect.x) * shrink,
-                    docked_player_rect.y + (pip_player_rect.y - docked_player_rect.y) * shrink,
-                    docked_player_rect.w + (pip_player_rect.w - docked_player_rect.w) * shrink,
-                    docked_player_rect.h + (pip_player_rect.h - docked_player_rect.h) * shrink,
-                )
-            };
-
             let left_scroll_rect = RectF::new(
                 origin_x - 4.0,
                 body_y + 10.0,
@@ -918,6 +845,50 @@ fn compute_bili_video_layout_detail(
                     (win_rect.bottom() - (body_y + 10.0)).max(120.0),
                 )
             });
+
+            // Floating PiP occupies the top of the right recommendation column (the related list
+            // moves down below it), keeping the left comments column full width and stable.
+            let pip_player_rect = if let Some(rsr) = right_scroll_rect.as_ref() {
+                let pip_x = rsr.x + 4.0;
+                let pip_w = (rsr.w - 8.0).max(160.0);
+                let max_pip_h = (rsr.h * 0.38).clamp(120.0, 280.0);
+                let mut pip_h = (pip_w / nat_ratio).round().max(110.0);
+                let mut final_w = pip_w;
+                if pip_h > max_pip_h {
+                    pip_h = max_pip_h.round().max(110.0);
+                    final_w = (pip_h * nat_ratio).round().min(pip_w);
+                }
+                RectF::new(pip_x, rsr.y + 4.0, final_w, pip_h)
+            } else {
+                // Single-column narrow fallback: keep the mini player at the top-right.
+                let max_pip_w = (container_w * 0.34)
+                    .clamp(180.0, 340.0)
+                    .min((container_w - 24.0).max(160.0));
+                let max_pip_h = (body_h * 0.28)
+                    .clamp(120.0, 210.0)
+                    .min(base_player_h * 0.56);
+                let (pip_w, pip_h) = if max_pip_w / nat_ratio <= max_pip_h {
+                    let ph = (max_pip_w / nat_ratio).round().max(110.0);
+                    ((ph * nat_ratio).round().min(max_pip_w), ph)
+                } else {
+                    let ph = max_pip_h.round().max(110.0);
+                    ((ph * nat_ratio).round().min(max_pip_w), ph)
+                };
+                RectF::new(origin_x + container_w - pip_w - 12.0, body_y + 12.0, pip_w, pip_h)
+            };
+
+            let player_rect = if shrink <= 0.001 {
+                docked_player_rect
+            } else if shrink >= 0.999 {
+                pip_player_rect
+            } else {
+                RectF::new(
+                    docked_player_rect.x + (pip_player_rect.x - docked_player_rect.x) * shrink,
+                    docked_player_rect.y + (pip_player_rect.y - docked_player_rect.y) * shrink,
+                    docked_player_rect.w + (pip_player_rect.w - docked_player_rect.w) * shrink,
+                    docked_player_rect.h + (pip_player_rect.h - docked_player_rect.h) * shrink,
+                )
+            };
 
             BiliVideoLayoutDetail {
                 layout: BiliVideoWindowLayout {
@@ -935,6 +906,36 @@ fn compute_bili_video_layout_detail(
             }
         }
     }
+}
+
+/// Distance the left column scrolls before the docked player has fully become the right-column
+/// mini player (video block + full metadata block above the comments). The PiP morph is driven
+/// directly by this progress so stopping the wheel halfway leaves the transition halfway too.
+pub fn bili_pip_transition_distance(
+    base_player_h: f32,
+    left_meta_h: f32,
+    max_scroll_y: f32,
+) -> f32 {
+    let full = (base_player_h + 14.0 + left_meta_h.max(0.0)).max(120.0);
+    if max_scroll_y > 1.0 {
+        full.min(max_scroll_y.max(120.0))
+    } else {
+        full
+    }
+}
+
+/// Continuous `0..=1` Floating PiP progress for a left-column scroll position. No latch or
+/// independent spring: every pixel scrolled moves the player and the right column by the same
+/// fraction, and the transition can rest at any intermediate point.
+pub fn bili_pip_progress(
+    left_scroll_y: f32,
+    base_player_h: f32,
+    left_meta_h: f32,
+    max_scroll_y: f32,
+) -> f32 {
+    (left_scroll_y.max(0.0)
+        / bili_pip_transition_distance(base_player_h, left_meta_h, max_scroll_y))
+        .clamp(0.0, 1.0)
 }
 
 /// Computes balanced windowed layout geometry across all three Bilibili aspect-ratio modes:
@@ -2858,34 +2859,27 @@ impl AppUi {
             );
         }
 
-        // Hysteresis latch for Floating PiP on comment scroll (Widescreen & Square/4:3).
-        let allow_pip = !self.is_window_fullscreen && cur_aspect != BiliVideoAspectClass::Portrait;
-        if allow_pip {
-            let pip_enter_y = (layout_detail.layout.base_player_h * 0.16).clamp(56.0, 96.0);
-            let pip_exit_y = (pip_enter_y * 0.45).max(24.0);
-            let can_enter_pip = self.bili_video_stage.left_max_scroll_y >= pip_enter_y + 40.0
-                || !self.bili_video_stage.comments.is_empty();
-            if !self.bili_video_stage.pip_active {
-                if can_enter_pip
-                    && self.bili_video_stage.left_scroll_y >= pip_enter_y
-                    && self.bili_video_stage.left_scroll_target_y >= pip_enter_y
-                {
-                    self.bili_video_stage.pip_active = true;
-                    self.bili_video_stage.pip_info_scroll_y = 0.0;
-                    self.bili_video_stage.pip_info_scroll_target_y = 0.0;
-                    self.bili_video_stage.pip_info_scroll_vel_y = 0.0;
-                }
-            } else if self.bili_video_stage.left_scroll_y <= pip_exit_y
-                || self.bili_video_stage.left_scroll_target_y <= pip_exit_y
-            {
-                self.bili_video_stage.pip_active = false;
-                self.bili_video_stage.pip_info_scroll_y = 0.0;
-                self.bili_video_stage.pip_info_scroll_target_y = 0.0;
-                self.bili_video_stage.pip_info_scroll_vel_y = 0.0;
-            }
+        // Scroll-driven Floating PiP progress (Widescreen & Square/4:3 two-column layouts).
+        // This is derived from the current scroll offset every frame, never a latched state or a
+        // free-running spring: stopping the wheel halfway leaves the whole morph halfway.
+        let allow_pip = !self.is_window_fullscreen
+            && cur_aspect != BiliVideoAspectClass::Portrait
+            && layout_detail.layout.right_scroll_rect.is_some();
+        let pip_t = if allow_pip {
+            bili_pip_progress(
+                self.bili_video_stage.left_scroll_y,
+                layout_detail.layout.base_player_h,
+                self.bili_video_stage.left_meta_block_h,
+                self.bili_video_stage.left_max_scroll_y,
+            )
         } else {
-            self.bili_video_stage.pip_active = false;
-        }
+            0.0
+        };
+        self.bili_video_stage.pip_visual_t = pip_t;
+        self.bili_video_stage.pip_morph_t = pip_t;
+        self.bili_video_stage.pip_morph_vel = 0.0;
+        self.bili_video_stage.pip_active = pip_t >= 0.5;
+        self.bili_video_stage.comment_scroll_shrink_t = pip_t;
 
         let body_y = win_rect.y + top_h;
         let safe_body = RectF::new(
@@ -2922,11 +2916,6 @@ impl AppUi {
         let prev_three_col = self.bili_video_stage.prev_portrait_three_col;
         let (last_w, last_h) = self.bili_video_stage.last_layout_win_size;
         let win_resized = (win_rect.w - last_w).abs() > 0.5 || (win_rect.h - last_h).abs() > 0.5;
-        let pip_target = if self.bili_video_stage.pip_active {
-            1.0f32
-        } else {
-            0.0f32
-        };
         let rad_target = 0.0f32;
         let launch_active = launch_frame.is_some();
         let three_col_now = !self.is_window_fullscreen && layout_detail.layout.portrait_three_col;
@@ -2951,13 +2940,24 @@ impl AppUi {
         self.bili_video_stage.prev_portrait_three_col = three_col_now;
 
         if must_snap {
-            self.bili_video_stage.anim_player_rect = target_player_rect;
+            self.bili_video_stage.anim_player_rect = if self.is_window_fullscreen
+                || cur_aspect == BiliVideoAspectClass::Portrait
+            {
+                target_player_rect
+            } else {
+                RectF::new(
+                    clamped_docked_rect.x + (clamped_pip_rect.x - clamped_docked_rect.x) * pip_t,
+                    clamped_docked_rect.y + (clamped_pip_rect.y - clamped_docked_rect.y) * pip_t,
+                    clamped_docked_rect.w + (clamped_pip_rect.w - clamped_docked_rect.w) * pip_t,
+                    clamped_docked_rect.h + (clamped_pip_rect.h - clamped_docked_rect.h) * pip_t,
+                )
+            };
             self.bili_video_stage.anim_player_vel = [0.0; 4];
             self.bili_video_stage.anim_player_rad = rad_target;
             self.bili_video_stage.anim_player_seeded = true;
-            self.bili_video_stage.pip_morph_t = pip_target;
+            self.bili_video_stage.pip_morph_t = pip_t;
             self.bili_video_stage.pip_morph_vel = 0.0;
-            self.bili_video_stage.pip_visual_t = pip_target;
+            self.bili_video_stage.pip_visual_t = pip_t;
             self.bili_video_stage.aspect_rect_anim_active = false;
             self.bili_video_stage.layout_mode_transition_t = 1.0;
         } else {
@@ -2967,17 +2967,10 @@ impl AppUi {
             if aspect_switched {
                 self.bili_video_stage.aspect_rect_anim_active = true;
             }
-            // Overdamped zero-overshoot scalar for docked <-> PiP morphing (`zeta = 1.15, omega = 18.0`).
-            step_overdamped_scalar_01(
-                &mut self.bili_video_stage.pip_morph_t,
-                &mut self.bili_video_stage.pip_morph_vel,
-                pip_target,
-                18.0,
-                1.15,
-                dt,
-            );
-            let mt = self.bili_video_stage.pip_morph_t.clamp(0.0, 1.0);
-            self.bili_video_stage.pip_visual_t = mt;
+            let mt = pip_t.clamp(0.0, 1.0);
+            self.bili_video_stage.pip_morph_t = pip_t;
+            self.bili_video_stage.pip_morph_vel = 0.0;
+            self.bili_video_stage.pip_visual_t = pip_t;
 
             if self.bili_video_stage.aspect_rect_anim_active
                 || cur_aspect == BiliVideoAspectClass::Portrait
@@ -3844,63 +3837,6 @@ impl AppUi {
             }
         }
 
-        // Compute full-window left/right half-zone hover + scroll feedback activity.
-        let in_stage_body = !self.is_window_fullscreen
-            && mx >= 0.0
-            && my >= top_h
-            && !drawn_player_r.contains(mx, my);
-        let in_right_half = if !in_stage_body {
-            false
-        } else if let Some(rr) = right_scroll_rect_opt {
-            if aspect_class == BiliVideoAspectClass::Portrait {
-                mx >= drawn_player_r.right()
-            } else {
-                mx >= (left_scroll_rect.right() + rr.x) * 0.5
-            }
-        } else {
-            false
-        };
-        let in_left_half = in_stage_body && !in_right_half;
-        let left_scrolling_hot = if self.bili_video_stage.left_scroll_vel_y.abs() > 2.0 {
-            1.0f32
-        } else {
-            (self.bili_video_stage.left_scroll_hold_sec / 1.05).clamp(0.0, 1.0)
-        };
-        let right_scrolling_hot = if self.bili_video_stage.right_scroll_vel_y.abs() > 2.0 {
-            1.0f32
-        } else {
-            (self.bili_video_stage.right_scroll_hold_sec / 1.05).clamp(0.0, 1.0)
-        };
-        let left_active_target = if in_left_half || left_scrolling_hot > 0.01 {
-            1.0
-        } else {
-            0.0
-        };
-        let right_active_target = if in_right_half || right_scrolling_hot > 0.01 {
-            1.0
-        } else {
-            0.0
-        };
-        self.bili_video_stage.left_scroll_active_target = left_active_target;
-        self.bili_video_stage.right_scroll_active_target = right_active_target;
-        let sb_dt = self.frame_dt.clamp(0.001, 0.05);
-        if reduce_motion {
-            self.bili_video_stage.left_scroll_active_t = left_active_target;
-            self.bili_video_stage.right_scroll_active_t = right_active_target;
-        } else {
-            let k_sb = 1.0 - (-16.0 * sb_dt).exp();
-            self.bili_video_stage.left_scroll_active_t +=
-                (left_active_target - self.bili_video_stage.left_scroll_active_t) * k_sb;
-            if (self.bili_video_stage.left_scroll_active_t - left_active_target).abs() < 0.01 {
-                self.bili_video_stage.left_scroll_active_t = left_active_target;
-            }
-            self.bili_video_stage.right_scroll_active_t +=
-                (right_active_target - self.bili_video_stage.right_scroll_active_t) * k_sb;
-            if (self.bili_video_stage.right_scroll_active_t - right_active_target).abs() < 0.01 {
-                self.bili_video_stage.right_scroll_active_t = right_active_target;
-            }
-        }
-
         // Lent to the draw calls below and put back at the end, so a 500-episode collection is not
         // copied every frame.
         let mut page_info = self.bili_video_stage.page_info.take();
@@ -3915,253 +3851,171 @@ impl AppUi {
         let left_w = (left_scroll_rect.w - 8.0).max(200.0);
         self.bili_video_stage.left_scroll_rect = left_scroll_rect;
 
-        // Discrete PiP comment-lane compression (switches once on `pip_active` latch = 0 steady-state
-        // scroll rebuilds!). Moves video metadata, description, and 5 actions below shrunk PiP.
-        let pip_enter_y = (layout.base_player_h * 0.16).clamp(56.0, 96.0);
-        let pip_w = detail.pip_player_rect.w;
-        let pip_panel_w = pip_w.max(248.0).min((left_w - 340.0 - 28.0).max(pip_w));
-        let pip_lane_w = left_w - pip_panel_w - 28.0;
-        let pip_lane_active = two_cols
-            && aspect_class != BiliVideoAspectClass::Portrait
-            && self.bili_video_stage.pip_active
-            && pip_lane_w >= 340.0;
-
-        let (left_content_h, left_sb_scroll_y, left_sb_max_y, left_sb_rect) = if pip_lane_active {
-            let left_lane_clip =
-                RectF::new(left_scroll_rect.x, left_scroll_rect.y, pip_lane_w + 8.0, left_scroll_rect.h);
-            r.push_clip(left_lane_clip);
-            let pip_doc_top = left_scroll_rect.y + 8.0
-                - (self.bili_video_stage.left_scroll_y - pip_enter_y).max(0.0);
-            let mut cy = pip_doc_top;
-            if cy + 32.0 >= left_lane_clip.y - 24.0 && cy <= left_lane_clip.bottom() + 24.0 {
-                self.draw_bili_danmaku_input(
-                    r,
-                    RectF::new(left_x, cy, pip_lane_w, 30.0),
-                    left_lane_clip,
-                    11.8,
-                    is_light,
-                );
-            }
-            cy += 40.0;
-            cy = self.draw_bili_comments_section(
+        // Left column: metadata + comments keep one stable, full-width document flow. The video
+        // and metadata move to the right column instead of narrowing the comments lane, so the
+        // comment width never changes while scrolling.
+        self.bili_video_stage.pip_info_rect = RectF::default();
+        self.bili_video_stage.pip_info_max_scroll_y = 0.0;
+        r.push_clip(left_scroll_rect);
+        let (doc_origin_y, start_y) = if layout.portrait_three_col
+            || aspect_class == BiliVideoAspectClass::Portrait
+        {
+            let sy = left_scroll_rect.y + 4.0 - self.bili_video_stage.left_scroll_y;
+            (sy, sy)
+        } else {
+            let doc_y = left_scroll_rect.y - self.bili_video_stage.left_scroll_y;
+            (doc_y, doc_y + layout.base_player_h + 14.0)
+        };
+        let mut cy = if layout.portrait_three_col {
+            self.draw_bili_portrait_left_comments_column(
                 r,
                 left_x,
-                cy,
-                pip_lane_w,
-                left_lane_clip,
+                start_y,
+                left_w,
+                left_scroll_rect,
                 page_info.as_ref(),
                 &comments_snap,
                 is_light,
-            );
-            r.pop_clip();
-
-            let content_h = (cy - pip_doc_top + 24.0).max(0.0);
-            let comments_overflow = (content_h - left_scroll_rect.h).max(0.0);
-            self.bili_video_stage.left_max_scroll_y =
-                (pip_enter_y + comments_overflow).max(pip_enter_y + 40.0);
-            self.bili_video_stage.left_scroll_target_y = self
-                .bili_video_stage
-                .left_scroll_target_y
-                .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
-            self.bili_video_stage.left_scroll_y = self
-                .bili_video_stage
-                .left_scroll_y
-                .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
-
-            let pip_panel_x = (detail.pip_player_rect.right() - pip_panel_w)
-                .max(left_x + pip_lane_w + 16.0);
-            let pip_info_y = detail.pip_player_rect.bottom() + 12.0;
-            let pip_info_h = (win_rect.bottom() - 12.0 - pip_info_y).max(0.0);
-            let pip_info_rect = RectF::new(pip_panel_x, pip_info_y, pip_panel_w, pip_info_h);
-            if pip_info_rect.h >= 80.0 {
-                self.bili_video_stage.pip_info_rect = pip_info_rect;
-                let pip_panel_a = if reduce_motion {
-                    1.0
-                } else {
-                    smoothstep(0.25, 1.0, pip_t)
-                };
-                if pip_panel_a > 0.02 {
-                    let pushed_panel = !pushed_cols
-                        && pip_panel_a < 0.995
-                        && r.push_opacity_layer(pip_info_rect, pip_panel_a);
-                    let inner_clip = pip_info_rect;
-                    r.push_clip(inner_clip);
-                    let p_start_y =
-                        pip_info_rect.y + 4.0 - self.bili_video_stage.pip_info_scroll_y;
-                    let register_pip_hits = self.bili_video_stage.pip_morph_t >= 0.5;
-                    let p_end_y = self.draw_bili_video_meta_block(
-                        r,
-                        pip_info_rect.x,
-                        p_start_y,
-                        pip_info_rect.w.max(160.0),
-                        inner_clip,
-                        page_info.as_ref(),
-                        is_light,
-                        true,
-                        register_pip_hits,
-                    );
-                    r.pop_clip();
-                    let pip_info_content_h = (p_end_y - p_start_y + 16.0).max(0.0);
-                    self.bili_video_stage.pip_info_max_scroll_y =
-                        (pip_info_content_h - pip_info_rect.h).max(0.0);
-                    self.bili_video_stage.pip_info_scroll_target_y = self
-                        .bili_video_stage
-                        .pip_info_scroll_target_y
-                        .clamp(0.0, self.bili_video_stage.pip_info_max_scroll_y);
-                    self.bili_video_stage.pip_info_scroll_y = self
-                        .bili_video_stage
-                        .pip_info_scroll_y
-                        .clamp(0.0, self.bili_video_stage.pip_info_max_scroll_y);
-                    let moving = self.bili_video_stage.pip_info_scroll_vel_y.abs() > 2.0;
-                    let pip_sb_active = self.eval_hover_alpha(
-                        fnv1a_hover_key("bv_page", "info_bar"),
-                        moving || pip_info_rect.contains(mx, my),
-                    );
-                    let pip_sb_hot =
-                        self.eval_hover_alpha(fnv1a_hover_key("bv_page", "info_bar_hot"), moving);
-                    draw_bili_column_scrollbar(
-                        r,
-                        pip_info_rect,
-                        self.bili_video_stage.pip_info_scroll_y,
-                        self.bili_video_stage.pip_info_max_scroll_y,
-                        pip_info_content_h,
-                        pip_sb_active,
-                        pip_sb_hot,
-                        is_light,
-                    );
-                    if pushed_panel {
-                        r.pop_layer();
-                    }
-                }
-            } else {
-                self.bili_video_stage.pip_info_rect = RectF::default();
-                self.bili_video_stage.pip_info_max_scroll_y = 0.0;
-            }
-            (
-                content_h,
-                (self.bili_video_stage.left_scroll_y - pip_enter_y).max(0.0),
-                comments_overflow,
-                left_lane_clip,
             )
         } else {
-            self.bili_video_stage.pip_info_rect = RectF::default();
-            self.bili_video_stage.pip_info_max_scroll_y = 0.0;
-            r.push_clip(left_scroll_rect);
-            let (doc_origin_y, start_y) = if layout.portrait_three_col
-                || aspect_class == BiliVideoAspectClass::Portrait
-            {
-                let sy = left_scroll_rect.y + 4.0 - self.bili_video_stage.left_scroll_y;
-                (sy, sy)
-            } else {
-                let doc_y = left_scroll_rect.y - self.bili_video_stage.left_scroll_y;
-                (doc_y, doc_y + layout.base_player_h + 14.0)
-            };
-            let mut cy = if layout.portrait_three_col {
-                self.draw_bili_portrait_left_comments_column(
-                    r,
-                    left_x,
-                    start_y,
-                    left_w,
-                    left_scroll_rect,
-                    page_info.as_ref(),
-                    &comments_snap,
-                    is_light,
-                )
-            } else {
-                let mut my_y = self.draw_bili_video_meta_block(
-                    r,
-                    left_x,
-                    start_y,
-                    left_w,
-                    left_scroll_rect,
-                    page_info.as_ref(),
-                    is_light,
-                    false,
-                    true,
-                );
-                if my_y >= left_scroll_rect.y - 24.0 && my_y <= left_scroll_rect.bottom() + 24.0 {
-                    r.draw_line(left_x, my_y, left_x + left_w, my_y, bili_border(is_light), 1.0);
-                }
-                my_y += 12.0;
-                self.draw_bili_comments_section(
-                    r,
-                    left_x,
-                    my_y,
-                    left_w,
-                    left_scroll_rect,
-                    page_info.as_ref(),
-                    &comments_snap,
-                    is_light,
-                )
-            };
-            if !two_cols {
-                self.bili_video_stage.right_scroll_rect = RectF::default();
-                self.bili_video_stage.right_max_scroll_y = 0.0;
-                cy += 12.0;
-                cy = self.draw_bili_video_right_column_contents(
-                    r,
-                    left_x,
-                    cy,
-                    left_w,
-                    left_scroll_rect,
-                    page_info.as_ref(),
-                    is_light,
-                );
-            }
-            r.pop_clip();
-
-            let content_h = (cy - doc_origin_y + 24.0).max(0.0);
-            self.bili_video_stage.left_max_scroll_y =
-                (content_h - left_scroll_rect.h).max(0.0);
-            self.bili_video_stage.left_scroll_target_y = self
-                .bili_video_stage
-                .left_scroll_target_y
-                .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
-            self.bili_video_stage.left_scroll_y = self
-                .bili_video_stage
-                .left_scroll_y
-                .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
-            (
-                content_h,
-                self.bili_video_stage.left_scroll_y,
-                self.bili_video_stage.left_max_scroll_y,
+            let mut my_y = self.draw_bili_video_meta_block(
+                r,
+                left_x,
+                start_y,
+                left_w,
                 left_scroll_rect,
+                page_info.as_ref(),
+                is_light,
+                false,
+                true,
+            );
+            self.bili_video_stage.left_meta_block_h = (my_y - start_y).clamp(0.0, 2000.0);
+            if my_y >= left_scroll_rect.y - 24.0 && my_y <= left_scroll_rect.bottom() + 24.0 {
+                r.draw_line(left_x, my_y, left_x + left_w, my_y, bili_border(is_light), 1.0);
+            }
+            my_y += 12.0;
+            self.draw_bili_comments_section(
+                r,
+                left_x,
+                my_y,
+                left_w,
+                left_scroll_rect,
+                page_info.as_ref(),
+                &comments_snap,
+                is_light,
             )
         };
-        draw_bili_column_scrollbar(
-            r,
-            left_sb_rect,
-            left_sb_scroll_y,
-            left_sb_max_y,
-            left_content_h,
-            self.bili_video_stage.left_scroll_active_t,
-            left_scrolling_hot,
-            is_light,
-        );
+        if !two_cols {
+            self.bili_video_stage.right_scroll_rect = RectF::default();
+            self.bili_video_stage.right_max_scroll_y = 0.0;
+            cy += 12.0;
+            cy = self.draw_bili_video_right_column_contents(
+                r,
+                left_x,
+                cy,
+                left_w,
+                left_scroll_rect,
+                page_info.as_ref(),
+                is_light,
+            );
+        }
+        r.pop_clip();
 
-        // Right Independently Scrollable Column (Collection/Parts playlist + Related videos)
-        let mut right_content_h = 0.0f32;
+        let content_h = (cy - doc_origin_y + 24.0).max(0.0);
+        self.bili_video_stage.left_max_scroll_y = (content_h - left_scroll_rect.h).max(0.0);
+        self.bili_video_stage.left_scroll_target_y = self
+            .bili_video_stage
+            .left_scroll_target_y
+            .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
+        self.bili_video_stage.left_scroll_y = self
+            .bili_video_stage
+            .left_scroll_y
+            .clamp(0.0, self.bili_video_stage.left_max_scroll_y);
+
+        // Right column: the mini player reserves space at the top and the shrunk metadata panel
+        // pushes the collection/related list down smoothly. The related list remains scrollable
+        // below the reserved mini-player area.
         if let Some(right_scroll_rect) = right_scroll_rect_opt {
             let right_x = right_scroll_rect.x + 4.0;
             let right_w = (right_scroll_rect.w - 8.0).max(240.0);
             self.bili_video_stage.right_scroll_rect = right_scroll_rect;
 
-            r.push_clip(right_scroll_rect);
-            let r_start_y = right_scroll_rect.y - self.bili_video_stage.right_scroll_y;
+            let pip_block_h =
+                (detail.pip_player_rect.bottom() + 10.0 - right_scroll_rect.y).max(0.0);
+            let pip_reserve = if aspect_class != BiliVideoAspectClass::Portrait {
+                pip_block_h * pip_t
+            } else {
+                0.0
+            };
+            let viewport_top = right_scroll_rect.y + pip_reserve;
+            let viewport_h = (right_scroll_rect.h - pip_reserve).max(60.0);
+            let clip_r = RectF::new(
+                right_scroll_rect.x,
+                viewport_top,
+                right_scroll_rect.w,
+                viewport_h,
+            );
+            let r_start_y = viewport_top - self.bili_video_stage.right_scroll_y;
+            let mut related_y = r_start_y;
+
+            r.push_clip(clip_r);
+            if pip_t > 0.001 && aspect_class != BiliVideoAspectClass::Portrait {
+                let meta_x = right_x;
+                let meta_y = r_start_y;
+                let meta_w = right_w;
+                // Measure without drawing so the related list below moves continuously with the
+                // exact height of the compact metadata panel.
+                let measure_clip = RectF::new(meta_x, -100_000.0, meta_w, 1.0);
+                let measured_end = self.draw_bili_video_meta_block(
+                    r,
+                    meta_x,
+                    meta_y,
+                    meta_w,
+                    measure_clip,
+                    page_info.as_ref(),
+                    is_light,
+                    true,
+                    false,
+                );
+                let meta_h = (measured_end - meta_y).max(0.0);
+                let visible_h = meta_h * pip_t;
+                if visible_h > 1.0 {
+                    if let Some(meta_clip) = intersect_rect(
+                        RectF::new(meta_x, meta_y, meta_w, visible_h),
+                        clip_r,
+                    ) {
+                        self.bili_video_stage.pip_info_rect = meta_clip;
+                        r.push_clip(meta_clip);
+                        self.draw_bili_video_meta_block(
+                            r,
+                            meta_x,
+                            meta_y,
+                            meta_w,
+                            meta_clip,
+                            page_info.as_ref(),
+                            is_light,
+                            true,
+                            true,
+                        );
+                        r.pop_clip();
+                    }
+                }
+                related_y = meta_y + visible_h + 12.0 * pip_t;
+            }
             let r_end_y = self.draw_bili_video_right_column_contents(
                 r,
                 right_x,
-                r_start_y,
+                related_y,
                 right_w,
-                right_scroll_rect,
+                clip_r,
                 page_info.as_ref(),
                 is_light,
             );
             r.pop_clip();
 
-            right_content_h = r_end_y - r_start_y + 24.0;
+            let right_content_h = (r_end_y - r_start_y + 24.0).max(0.0);
             self.bili_video_stage.right_max_scroll_y =
-                (right_content_h - right_scroll_rect.h).max(0.0);
+                (right_content_h - viewport_h).max(0.0);
             self.bili_video_stage.right_scroll_target_y = self
                 .bili_video_stage
                 .right_scroll_target_y
@@ -4170,51 +4024,6 @@ impl AppUi {
                 .bili_video_stage
                 .right_scroll_y
                 .clamp(0.0, self.bili_video_stage.right_max_scroll_y);
-            draw_bili_column_scrollbar(
-                r,
-                right_scroll_rect,
-                self.bili_video_stage.right_scroll_y,
-                self.bili_video_stage.right_max_scroll_y,
-                right_content_h,
-                self.bili_video_stage.right_scroll_active_t,
-                right_scrolling_hot,
-                is_light,
-            );
-        }
-
-        // Subtle luminous edge scroll indicator when wheeling inside the right outer blank margin.
-        if self.bili_video_stage.right_margin_flash_t > 0.01 {
-            if let Some(rr) = right_scroll_rect_opt {
-                let right_margin_w = win_rect.right() - rr.right();
-                if right_margin_w >= 12.0 {
-                    draw_bili_margin_edge_indicator(
-                        r,
-                        win_rect.right() - 8.5,
-                        body_rect.y + 18.0,
-                        (body_rect.h - 36.0).max(40.0),
-                        self.bili_video_stage.right_scroll_y,
-                        self.bili_video_stage.right_max_scroll_y,
-                        rr.h,
-                        right_content_h,
-                        self.bili_video_stage.right_margin_flash_t,
-                    );
-                }
-            } else {
-                let right_margin_w = win_rect.right() - left_scroll_rect.right();
-                if right_margin_w >= 12.0 {
-                    draw_bili_margin_edge_indicator(
-                        r,
-                        win_rect.right() - 8.5,
-                        body_rect.y + 18.0,
-                        (body_rect.h - 36.0).max(40.0),
-                        left_sb_scroll_y,
-                        left_sb_max_y,
-                        left_scroll_rect.h,
-                        left_content_h,
-                        self.bili_video_stage.right_margin_flash_t,
-                    );
-                }
-            }
         }
 
         // Exterior Portrait 50px Action Dock (outside video frame so subtitles are never overlapped)
@@ -8006,77 +7815,6 @@ impl AppUi {
             ry += 18.0;
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_bili_column_scrollbar(
-    r: &mut D2DRenderer,
-    rect: RectF,
-    scroll_y: f32,
-    max_scroll_y: f32,
-    content_h: f32,
-    active_t: f32,
-    scrolling_hot: f32,
-    is_light: bool,
-) {
-    let vis = active_t.clamp(0.0, 1.0);
-    if vis <= 0.01 || max_scroll_y <= 1.0 || content_h <= rect.h + 1.0 {
-        return;
-    }
-    let hot = scrolling_hot.clamp(0.0, 1.0);
-    let width = 3.5 + 2.5 * vis;
-    let rad = width * 0.5;
-    let track_h = (rect.h - 12.0).max(24.0);
-    let track_x = rect.right() - width - 1.5;
-    let track_r = RectF::new(track_x, rect.y + 6.0, width, track_h);
-    let track_col = if is_light {
-        Color::rgba(15, 23, 42, 0.07 * vis)
-    } else {
-        Color::rgba(255, 255, 255, 0.07 * vis)
-    };
-    r.fill_rounded_rect(track_r, rad, track_col);
-
-    let thumb_h = ((rect.h / content_h) * track_h).clamp(28.0, track_h);
-    let frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
-    let thumb_y = rect.y + 6.0 + (track_h - thumb_h) * frac;
-    let thumb_r = RectF::new(track_x, thumb_y, width, thumb_h);
-    let base_col = if is_light {
-        Color::rgba(15, 23, 42, 0.30 * vis)
-    } else {
-        Color::rgba(235, 240, 250, 0.34 * vis)
-    };
-    let hot_col = BILI_PINK.with_alpha((if is_light { 0.72 } else { 0.78 }) * vis);
-    let thumb_col = base_col.lerp(hot_col, hot);
-    r.fill_rounded_rect(thumb_r, rad, thumb_col);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_bili_margin_edge_indicator(
-    r: &mut D2DRenderer,
-    x: f32,
-    y: f32,
-    rail_h: f32,
-    scroll_y: f32,
-    max_scroll_y: f32,
-    viewport_h: f32,
-    content_h: f32,
-    flash_t: f32,
-) {
-    let f = flash_t.clamp(0.0, 1.0);
-    if f <= 0.01 || max_scroll_y <= 1.0 || content_h <= viewport_h + 1.0 || rail_h < 28.0 {
-        return;
-    }
-    let w = 3.5f32;
-    let rad = w * 0.5;
-    r.fill_rounded_rect(RectF::new(x, y, w, rail_h), rad, BILI_PINK.with_alpha(0.14 * f));
-    let thumb_h = ((viewport_h / content_h) * rail_h).clamp(32.0, rail_h);
-    let frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
-    let thumb_y = y + (rail_h - thumb_h) * frac;
-    r.fill_rounded_rect(
-        RectF::new(x, thumb_y, w, thumb_h),
-        rad,
-        BILI_PINK.with_alpha(0.82 * f),
-    );
 }
 
 // ============================================================================
