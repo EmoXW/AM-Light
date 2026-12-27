@@ -9,6 +9,35 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/N20xDuli/AM-Light/releases/latest";
+pub const GITHUB_RELEASES_LIST_API: &str =
+    "https://api.github.com/repos/N20xDuli/AM-Light/releases?per_page=20";
+
+/// Release channel selected by the user in Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Official GitHub latest non-prerelease release (`vMAJOR.MINOR.PATCH`).
+    #[default]
+    Stable,
+    /// Pre-releases (beta/rc or rolling `dev` builds) and newer stable releases.
+    Prerelease,
+}
+
+impl UpdateChannel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "稳定版",
+            Self::Prerelease => "抢鲜体验",
+        }
+    }
+
+    pub const fn status_fallback(self) -> &'static str {
+        match self {
+            Self::Stable => "GitHub Releases · 稳定版",
+            Self::Prerelease => "GitHub Releases · 抢鲜体验",
+        }
+    }
+}
 
 /// Minimum byte length required for a valid Windows PE installer file (`MZ` header).
 pub const MIN_PE_BYTES: u64 = 64;
@@ -114,6 +143,128 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver(current), parse_semver(candidate)) {
         (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Parses an optional `-beta.N` / `-rc.N` / `-alpha.N` suffix into a comparable rank `(stage, num)`.
+fn prerelease_rank(raw: &str) -> Option<(u8, u64)> {
+    let trimmed = raw.trim();
+    let (_, suffix) = trimmed.split_once('-')?;
+    let suffix = suffix.split('+').next()?.split([' ', '(']).next()?.trim();
+    if suffix.is_empty() {
+        return None;
+    }
+    let lower = suffix.to_ascii_lowercase();
+    let (stage_str, num_str) = match lower.split_once('.') {
+        Some((s, n)) => (s, n),
+        None => (lower.as_str(), "0"),
+    };
+    let stage = match stage_str {
+        "dev" => 0,
+        "alpha" => 1,
+        "beta" => 2,
+        "rc" => 3,
+        _ => 1,
+    };
+    let num = num_str
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((stage, num))
+}
+
+/// Extracts a lexicographically comparable `YYYY-MM-DD HH:MM` timestamp from a build string or title.
+pub fn extract_dev_build_timestamp(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 16 {
+        let s = &bytes[i..i + 16];
+        let is_ts = s[0..4].iter().all(|b| b.is_ascii_digit())
+            && s[4] == b'-'
+            && s[5..7].iter().all(|b| b.is_ascii_digit())
+            && s[7] == b'-'
+            && s[8..10].iter().all(|b| b.is_ascii_digit())
+            && (s[10] == b' ' || s[10] == b'T')
+            && s[11..13].iter().all(|b| b.is_ascii_digit())
+            && s[13] == b':'
+            && s[14..16].iter().all(|b| b.is_ascii_digit());
+        if is_ts {
+            let mut normalized = s.to_vec();
+            normalized[10] = b' ';
+            return String::from_utf8(normalized).ok();
+        }
+    }
+    None
+}
+
+/// Extracts a `vMAJOR.MINOR.PATCH` prefix embedded inside a release title (e.g. `"AM Light v0.4.1-dev (2026-12-27 12:11)"`).
+fn extract_embedded_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    for tok in raw.split(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+        let t = tok.trim();
+        if t.starts_with('v') || t.starts_with('V') {
+            if let Some(sv) = parse_semver(t) {
+                return Some(sv);
+            }
+        }
+    }
+    parse_semver(raw)
+}
+
+/// Channel-aware update comparison supporting stable SemVer releases, `-alpha/-beta/-rc` pre-releases,
+/// and rolling `dev` builds distinguished by their `YYYY-MM-DD HH:MM` build timestamp.
+pub fn is_newer_version_for_channel(
+    current_pkg_version: &str,
+    current_build_channel: &str,
+    current_build_time: &str,
+    candidate_tag: &str,
+    candidate_version: &str,
+    channel: UpdateChannel,
+) -> bool {
+    if channel == UpdateChannel::Stable {
+        return is_newer_version(current_pkg_version, candidate_tag)
+            || is_newer_version(current_pkg_version, candidate_version);
+    }
+    let cur_is_dev = current_build_channel.trim().eq_ignore_ascii_case("dev");
+    let cand_is_dev = candidate_tag.trim().eq_ignore_ascii_case("dev")
+        || candidate_version.to_ascii_lowercase().contains("-dev");
+    let cur_sv = parse_semver(current_pkg_version);
+    let cand_sv = extract_embedded_semver(candidate_version)
+        .or_else(|| parse_semver(candidate_tag));
+
+    match (cur_sv, cand_sv) {
+        (Some(cur), Some(cand)) => {
+            if cand > cur {
+                return true;
+            }
+            if cand < cur {
+                return false;
+            }
+            if cand_is_dev {
+                if !cur_is_dev {
+                    return true;
+                }
+                let cur_ts = extract_dev_build_timestamp(current_build_time);
+                let cand_ts = extract_dev_build_timestamp(candidate_version);
+                return match (cur_ts, cand_ts) {
+                    (Some(ct), Some(kt)) => kt > ct,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+            }
+            if cur_is_dev {
+                return false;
+            }
+            match (prerelease_rank(current_pkg_version), prerelease_rank(candidate_version)) {
+                (Some(cr), Some(kr)) => kr > cr,
+                (Some(_), None) => true,
+                (None, None) => false,
+                (None, Some(_)) => false,
+            }
+        }
         _ => false,
     }
 }
@@ -466,6 +617,20 @@ pub fn extract_installer_sha256_from_body(body: &str, installer_name: &str) -> O
 }
 
 pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, String> {
+    parse_github_release_json_with_mode(json, false)
+}
+
+pub fn parse_github_release_json_for_channel(
+    json: &Value,
+    channel: UpdateChannel,
+) -> Result<ReleaseUpdateInfo, String> {
+    parse_github_release_json_with_mode(json, channel == UpdateChannel::Prerelease)
+}
+
+fn parse_github_release_json_with_mode(
+    json: &Value,
+    allow_prerelease_dev: bool,
+) -> Result<ReleaseUpdateInfo, String> {
     let tag = json
         .get("tag_name")
         .and_then(Value::as_str)
@@ -473,10 +638,6 @@ pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, Stri
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "GitHub Release 响应缺少 tag_name".to_string())?
         .to_string();
-    if parse_semver(&tag).is_none() {
-        return Err(format!("无效的版本号标签: {tag}"));
-    }
-    let version = normalize_version(&tag);
     let name = json
         .get("name")
         .and_then(Value::as_str)
@@ -484,6 +645,30 @@ pub fn parse_github_release_json(json: &Value) -> Result<ReleaseUpdateInfo, Stri
         .filter(|s| !s.is_empty())
         .unwrap_or(&tag)
         .to_string();
+    let is_rolling_dev = allow_prerelease_dev && tag.eq_ignore_ascii_case("dev");
+    let version = if parse_semver(&tag).is_some() {
+        normalize_version(&tag)
+    } else if is_rolling_dev {
+        let semver = extract_embedded_semver(&name)
+            .map(|(ma, mi, pa)| format!("{ma}.{mi}.{pa}-dev"))
+            .unwrap_or_else(|| "0.0.0-dev".to_string());
+        let ts = extract_dev_build_timestamp(&name).or_else(|| {
+            json.get("assets")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("updated_at").and_then(Value::as_str))
+                        .filter_map(extract_dev_build_timestamp)
+                        .max()
+                })
+        });
+        match ts {
+            Some(ts) => format!("{semver} ({ts})"),
+            None => semver,
+        }
+    } else {
+        return Err(format!("无效的版本号标签: {tag}"));
+    };
     let notes = json
         .get("body")
         .and_then(Value::as_str)
@@ -578,7 +763,7 @@ pub fn shared_http_client() -> Result<std::sync::Arc<reqwest::Client>, String> {
     crate::http_client::updater_client()
 }
 
-fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
+fn cleanup_stale_updates_on_check_for_channel(info: &ReleaseUpdateInfo, channel: UpdateChannel) {
     if DOWNLOADS_RUNNING.load(Ordering::Acquire) > 0 {
         return;
     }
@@ -588,14 +773,28 @@ fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
     if !dir.is_dir() {
         return;
     }
-    if is_newer_version(env!("CARGO_PKG_VERSION"), &info.version) {
+    if is_newer_version_for_channel(
+        env!("CARGO_PKG_VERSION"),
+        BUILD_CHANNEL,
+        BUILD_TIME,
+        &info.tag,
+        &info.version,
+        channel,
+    ) {
         let keep = sanitize_installer_filename(info);
         let _ = cleanup_stale_installers_in_dir(&dir, Some(&keep));
     } else {
         let manifest_path = dir.join(PENDING_MANIFEST_FILE);
         if let Ok(txt) = fs::read_to_string(&manifest_path) {
             if let Ok(manifest) = serde_json::from_str::<PendingUpdateManifest>(&txt) {
-                if !is_newer_version(env!("CARGO_PKG_VERSION"), &manifest.version) {
+                if !is_newer_version_for_channel(
+                    env!("CARGO_PKG_VERSION"),
+                    BUILD_CHANNEL,
+                    BUILD_TIME,
+                    &manifest.tag,
+                    &manifest.version,
+                    channel,
+                ) {
                     let _ = fs::remove_file(&manifest_path);
                 }
             }
@@ -604,10 +803,67 @@ fn cleanup_stale_updates_on_check(info: &ReleaseUpdateInfo) {
     }
 }
 
+/// Picks the best release candidate from GitHub `/releases` array for the selected channel.
+pub fn select_latest_release_from_list(
+    json: &Value,
+    channel: UpdateChannel,
+) -> Result<ReleaseUpdateInfo, String> {
+    let arr = json
+        .as_array()
+        .ok_or_else(|| "GitHub Releases 列表格式无效".to_string())?;
+    let mut best: Option<ReleaseUpdateInfo> = None;
+    for entry in arr {
+        if entry.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = entry
+            .get("prerelease")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if channel == UpdateChannel::Stable && is_pre {
+            continue;
+        }
+        let Ok(cand) = parse_github_release_json_for_channel(entry, channel) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                let cur_is_dev = cur.tag.eq_ignore_ascii_case("dev");
+                is_newer_version_for_channel(
+                    &cur.version,
+                    if cur_is_dev { "dev" } else { "stable" },
+                    &cur.version,
+                    &cand.tag,
+                    &cand.version,
+                    channel,
+                )
+            }
+        };
+        if replace {
+            best = Some(cand);
+        }
+    }
+    best.ok_or_else(|| match channel {
+        UpdateChannel::Stable => "未找到可用的稳定版 Release".to_string(),
+        UpdateChannel::Prerelease => "未找到可用的抢鲜体验版 Release".to_string(),
+    })
+}
+
 pub async fn fetch_latest_release_info() -> Result<ReleaseUpdateInfo, String> {
+    fetch_latest_release_info_for_channel(UpdateChannel::Stable).await
+}
+
+pub async fn fetch_latest_release_info_for_channel(
+    channel: UpdateChannel,
+) -> Result<ReleaseUpdateInfo, String> {
     let client = shared_http_client()?;
+    let url = match channel {
+        UpdateChannel::Stable => GITHUB_LATEST_RELEASE_API,
+        UpdateChannel::Prerelease => GITHUB_RELEASES_LIST_API,
+    };
     let resp = client
-        .get(GITHUB_LATEST_RELEASE_API)
+        .get(url)
         .timeout(Duration::from_secs(12))
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -620,8 +876,11 @@ pub async fn fetch_latest_release_info() -> Result<ReleaseUpdateInfo, String> {
         .json::<Value>()
         .await
         .map_err(|e| format!("解析更新信息失败: {e}"))?;
-    let info = parse_github_release_json(&json)?;
-    cleanup_stale_updates_on_check(&info);
+    let info = match channel {
+        UpdateChannel::Stable => parse_github_release_json(&json)?,
+        UpdateChannel::Prerelease => select_latest_release_from_list(&json, channel)?,
+    };
+    cleanup_stale_updates_on_check_for_channel(&info, channel);
     Ok(info)
 }
 
@@ -1150,6 +1409,32 @@ pub fn read_update_settings_from_paths(paths: &[PathBuf]) -> (bool, String) {
     best.map(|(_, b)| b).unwrap_or_default()
 }
 
+pub fn read_update_channel_from_paths(paths: &[PathBuf]) -> UpdateChannel {
+    let mut best: Option<(SystemTime, UpdateChannel)> = None;
+    for p in paths {
+        let Ok(txt) = fs::read_to_string(p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let channel = obj
+            .get("update_channel")
+            .and_then(|v| serde_json::from_value::<UpdateChannel>(v.clone()).ok())
+            .unwrap_or(UpdateChannel::Stable);
+        let mtime = fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _)| mtime >= *bt) {
+            best = Some((mtime, channel));
+        }
+    }
+    best.map(|(_, ch)| ch).unwrap_or(UpdateChannel::Stable)
+}
+
 pub fn read_auto_download_silent_install_from_paths(paths: &[PathBuf]) -> bool {
     read_update_settings_from_paths(paths).0
 }
@@ -1217,8 +1502,16 @@ pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> boo
         return false;
     };
 
+    let channel = read_update_channel_from_paths(&app_settings_paths());
     // Clean up obsolete pending manifests and old staged installers once current version has caught up or surpassed it.
-    if !is_newer_version(current_version, &manifest.version) {
+    if !is_newer_version_for_channel(
+        current_version,
+        BUILD_CHANNEL,
+        BUILD_TIME,
+        &manifest.tag,
+        &manifest.version,
+        channel,
+    ) {
         let _ = fs::remove_file(&manifest_path);
         if let Some(dir) = manifest_path.parent() {
             let _ = cleanup_stale_installers_in_dir(dir, None);
@@ -1226,7 +1519,11 @@ pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> boo
         return false;
     }
 
-    if !should_trigger_pending_update(enabled, &skipped, current_version, &manifest) {
+    if !enabled
+        || is_skipped_version(&skipped, &manifest.version)
+        || manifest.startup_attempts >= MAX_STARTUP_UPDATE_ATTEMPTS
+        || verify_staged_installer(Path::new(&manifest.installer_path), manifest.expected_sha256.as_deref()).is_err()
+    {
         return false;
     }
     // Counted before the launch, and no launch without it: otherwise a failing update would
@@ -2192,5 +2489,152 @@ AM Light v0.4.1 更新概要 / What's New:
         assert_eq!(auto[1].category, ChangelogCategory::BugFixes);
         assert_eq!(auto[2].category, ChangelogCategory::OtherChanges);
         assert_eq!(auto[3].category, ChangelogCategory::Experimental);
+    }
+
+    #[test]
+    fn update_channel_serde_and_file_reader_default_to_stable() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[serde(default)]
+            update_channel: UpdateChannel,
+        }
+        let missing: Wrapper = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.update_channel, UpdateChannel::Stable);
+        let pre: Wrapper = serde_json::from_str(r#"{"update_channel":"prerelease"}"#).unwrap();
+        assert_eq!(pre.update_channel, UpdateChannel::Prerelease);
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Prerelease).unwrap(),
+            r#""prerelease""#
+        );
+
+        let dir = crate::paths::ScopedTestDataDir::temp_unique("update_channel_read");
+        let p = dir.root().join("settings.json");
+        fs::write(&p, r#"{"update_channel":"prerelease"}"#).unwrap();
+        assert_eq!(read_update_channel_from_paths(&[p.clone()]), UpdateChannel::Prerelease);
+        fs::write(&p, r#"{}"#).unwrap();
+        assert_eq!(read_update_channel_from_paths(&[p]), UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn prerelease_channel_parses_and_ranks_rolling_dev_and_semver() {
+        let dev_json = serde_json::json!({
+            "tag_name": "dev",
+            "name": "AM Light v0.4.1-dev (2026-12-27 12:11)",
+            "prerelease": true,
+            "draft": false,
+            "body": "dev notes",
+            "html_url": "https://github.com/N20xDuli/AM-Light/releases/tag/dev",
+            "assets": [{
+                "name": "AM-Light-Setup-dev-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-dev-x64.exe",
+                "updated_at": "2026-12-27T04:22:09Z"
+            }]
+        });
+        assert!(parse_github_release_json_for_channel(&dev_json, UpdateChannel::Stable).is_err());
+        let dev = parse_github_release_json_for_channel(&dev_json, UpdateChannel::Prerelease).unwrap();
+        assert_eq!(dev.tag, "dev");
+        assert_eq!(dev.version, "0.4.1-dev (2026-12-27 12:11)");
+
+        let dev_asset_ts = serde_json::json!({
+            "tag_name": "dev",
+            "name": "AM Light Dev",
+            "prerelease": true,
+            "draft": false,
+            "assets": [{
+                "name": "AM-Light-Setup-dev-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-dev-x64.exe",
+                "updated_at": "2026-12-27T04:22:09Z"
+            }]
+        });
+        let dev_fb =
+            parse_github_release_json_for_channel(&dev_asset_ts, UpdateChannel::Prerelease).unwrap();
+        assert_eq!(dev_fb.version, "0.0.0-dev (2026-12-27 04:22)");
+
+        let stable_041 = serde_json::json!({
+            "tag_name": "v0.4.1",
+            "name": "AM Light v0.4.1",
+            "prerelease": false,
+            "draft": false,
+            "assets": [{
+                "name": "AM-Light-Setup-v0.4.1-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-v0.4.1-x64.exe"
+            }]
+        });
+        let draft_050 = serde_json::json!({
+            "tag_name": "v0.5.0",
+            "name": "AM Light v0.5.0",
+            "prerelease": false,
+            "draft": true,
+            "assets": [{
+                "name": "AM-Light-Setup-v0.5.0-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-v0.5.0-x64.exe"
+            }]
+        });
+        let beta_1 = serde_json::json!({
+            "tag_name": "v0.4.2-beta.1",
+            "name": "AM Light v0.4.2-beta.1",
+            "prerelease": true,
+            "draft": false,
+            "assets": [{
+                "name": "AM-Light-Setup-v0.4.2-beta.1-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-v0.4.2-beta.1-x64.exe"
+            }]
+        });
+        let beta_2 = serde_json::json!({
+            "tag_name": "v0.4.2-beta.2",
+            "name": "AM Light v0.4.2-beta.2",
+            "prerelease": true,
+            "draft": false,
+            "assets": [{
+                "name": "AM-Light-Setup-v0.4.2-beta.2-x64.exe",
+                "browser_download_url": "https://example.com/AM-Light-Setup-v0.4.2-beta.2-x64.exe"
+            }]
+        });
+
+        let list = serde_json::json!([draft_050, dev_json, stable_041]);
+        assert_eq!(
+            select_latest_release_from_list(&list, UpdateChannel::Stable).unwrap().tag,
+            "v0.4.1"
+        );
+        assert_eq!(
+            select_latest_release_from_list(&list, UpdateChannel::Prerelease).unwrap().tag,
+            "dev"
+        );
+        let list_reversed = serde_json::json!([stable_041, dev_json]);
+        assert_eq!(
+            select_latest_release_from_list(&list_reversed, UpdateChannel::Prerelease)
+                .unwrap()
+                .tag,
+            "dev"
+        );
+        let list_with_betas = serde_json::json!([stable_041, dev_json, beta_1, beta_2]);
+        assert_eq!(
+            select_latest_release_from_list(&list_with_betas, UpdateChannel::Prerelease)
+                .unwrap()
+                .tag,
+            "v0.4.2-beta.2"
+        );
+
+        assert!(is_newer_version_for_channel(
+            "0.4.1", "release", "", "dev", "0.4.1-dev (2026-12-27 12:11)", UpdateChannel::Prerelease
+        ));
+        assert!(!is_newer_version_for_channel(
+            "0.4.1", "release", "", "dev", "0.4.1-dev (2026-12-27 12:11)", UpdateChannel::Stable
+        ));
+        assert!(is_newer_version_for_channel(
+            "0.4.1", "dev", "2026-12-27 12:11", "dev", "0.4.1-dev (2026-12-27 14:00)", UpdateChannel::Prerelease
+        ));
+        assert!(!is_newer_version_for_channel(
+            "0.4.1", "dev", "2026-12-27 12:11", "dev", "0.4.1-dev (2026-12-27 12:11)", UpdateChannel::Prerelease
+        ));
+        assert!(!is_newer_version_for_channel(
+            "0.4.1", "dev", "2026-12-27 12:11", "v0.4.1", "0.4.1", UpdateChannel::Prerelease
+        ));
+        assert!(is_newer_version_for_channel(
+            "0.4.2-beta.1", "release", "", "v0.4.2-beta.2", "0.4.2-beta.2", UpdateChannel::Prerelease
+        ));
+        assert!(is_newer_version_for_channel(
+            "0.4.2-beta.2", "release", "", "v0.4.2", "0.4.2", UpdateChannel::Prerelease
+        ));
     }
 }

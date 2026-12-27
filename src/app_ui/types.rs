@@ -736,6 +736,13 @@ pub enum AsyncMsg {
         res: Result<ContainerDetailData, String>,
         extra_meta: Option<DetailExtraMeta>,
     },
+    ArtistViewsExpanded {
+        seq: u64,
+        backend: PlaybackBackend,
+        req_kind: String,
+        expected_id: String,
+        data: ContainerDetailData,
+    },
     PlaylistBackgroundUpdated {
         backend: PlaybackBackend,
         data: ContainerDetailData,
@@ -2231,6 +2238,7 @@ pub enum UiAction {
     FocusNetworkProxyUrl(NetworkProxyTarget),
     SaveNetworkProxyUrl(NetworkProxyTarget),
     ToggleAutoCheckUpdates,
+    SetUpdateChannel(updater::UpdateChannel),
     ToggleAutoDownloadSilentInstall,
     OpenUpdateAvailableModal,
     CloseUpdateModal,

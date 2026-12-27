@@ -1,5 +1,19 @@
 use super::*;
 
+pub(in crate::app_ui) struct PendingArtistViewSlice {
+    idx: usize,
+    key: &'static str,
+    title: &'static str,
+    first_items: Vec<Value>,
+    next_href: Option<String>,
+    total_hint: Option<usize>,
+}
+
+pub(in crate::app_ui) struct PendingArtistExpandJob {
+    catalog_artist_id: String,
+    views: Vec<PendingArtistViewSlice>,
+}
+
 impl AppUi {
     pub fn fetch_library_route(&self, route: &PageRoute) {
         if matches!(route, PageRoute::LibDownloads) {
@@ -1802,6 +1816,21 @@ impl AppUi {
             self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
         }
 
+        // Reuse an already in-flight hover prefetch for this exact container instead of
+        // aborting it and restarting the network round-trip from zero.
+        let req_cache_key = Self::detail_cache_key(backend, &kind, &id);
+        if !force_refresh
+            && self
+                .hover_prefetch_in_flight
+                .as_ref()
+                .is_some_and(|(k, _)| k == &req_cache_key)
+        {
+            self.detail_loading = true;
+            self.detail_data = None;
+            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            return;
+        }
+
         let sf = self.settings.storefront.clone();
         let utok = non_empty_opt(&self.settings.user_token);
         let tx = self.tx.clone();
@@ -1809,6 +1838,61 @@ impl AppUi {
         let req_kind = kind.clone();
 
         let handle = self.rt.spawn(async move {
+            if backend.is_apple_music()
+                && (kind == "artists" || kind == "artist" || kind == "library-artists")
+            {
+                let am_locale = i18n::am_api_locale();
+                if let Some((initial_res, pending_expand)) =
+                    Self::fetch_am_artist_fast_with_pending(
+                        sf.clone(),
+                        utok.clone(),
+                        kind.clone(),
+                        id.clone(),
+                        title_hint.clone(),
+                        am_locale,
+                    )
+                    .await
+                {
+                    let _ = tx.send(AsyncMsg::ContainerLoaded {
+                        seq: req_seq,
+                        backend,
+                        req_kind: req_kind.clone(),
+                        expected_id: expected_id.clone(),
+                        res: initial_res.clone(),
+                        extra_meta: None,
+                    });
+                    Self::post_ui_wake(hwnd);
+                    if let (Ok(base_detail), Some(expand_job)) = (initial_res, pending_expand) {
+                        let tx_bg = tx.clone();
+                        let sf_bg = sf;
+                        let utok_bg = utok;
+                        let req_kind_bg = req_kind;
+                        let expected_id_bg = expected_id;
+                        tokio::spawn(async move {
+                            if get_active_playback_backend() != backend {
+                                return;
+                            }
+                            let expanded = Self::expand_catalog_artist_views(
+                                sf_bg,
+                                utok_bg,
+                                am_locale,
+                                base_detail,
+                                expand_job,
+                            )
+                            .await;
+                            let _ = tx_bg.send(AsyncMsg::ArtistViewsExpanded {
+                                seq: req_seq,
+                                backend,
+                                req_kind: req_kind_bg,
+                                expected_id: expected_id_bg,
+                                data: expanded,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        });
+                    }
+                    return;
+                }
+            }
             let (res, extra_meta) =
                 match Self::fetch_container_detail_with_meta(sf, utok, kind, id, title_hint).await {
                     Ok((det, meta)) => (Ok(det), meta),
@@ -1825,6 +1909,262 @@ impl AppUi {
             Self::post_ui_wake(hwnd);
         });
         self.detail_task_abort = Some(handle.abort_handle());
+    }
+
+    pub(in crate::app_ui) async fn fetch_am_artist_fast_with_pending(
+        sf: String,
+        utok: Option<String>,
+        kind: String,
+        id: String,
+        title_hint: String,
+        am_locale: &str,
+    ) -> Option<(
+        Result<ContainerDetailData, String>,
+        Option<PendingArtistExpandJob>,
+    )> {
+        let (catalog_artist_id, resolved_name, meta_item) = if kind == "library-artists" {
+            let meta_p = format!("v1/me/library/artists/{id}?include=catalog&l={am_locale}");
+            let meta_json = am_api::fetch_am_api(meta_p, utok.clone(), None, Some(sf.clone()))
+                .await
+                .ok();
+            let resolved_name = meta_json
+                .as_ref()
+                .and_then(|j| {
+                    j.pointer("/data/0/attributes/name")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| title_hint.clone());
+            let mut cat_id = meta_json.as_ref().and_then(|j| {
+                j.pointer("/data/0/relationships/catalog/data/0/id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            if cat_id.is_none() && !resolved_name.trim().is_empty() {
+                if let Some((cid, _)) =
+                    am_api::resolve_artist_by_name(resolved_name.trim(), &sf, utok.clone()).await
+                {
+                    if !cid.trim().is_empty() {
+                        cat_id = Some(cid);
+                    }
+                }
+            }
+            let meta_item = meta_json.and_then(|j| j.pointer("/data/0").cloned());
+            let Some(cid) = cat_id else {
+                // Fall back to standard search path when no catalog artist ID exists.
+                return None;
+            };
+            (cid, resolved_name, meta_item)
+        } else {
+            (id.clone(), title_hint, None)
+        };
+
+        let path = am_api::build_catalog_artist_fast_views_path(&sf, &catalog_artist_id, am_locale);
+        let json = match am_api::fetch_am_api(path, utok, None, Some(sf)).await {
+            Ok(j) => j,
+            Err(e) => return Some((Err(e), None)),
+        };
+        let Some(root) = json.pointer("/data/0") else {
+            return Some((Err("未找到艺人".to_string()), None));
+        };
+        let mut view_rows: Vec<(&'static str, &'static str, Vec<Value>)> =
+            Vec::with_capacity(am_api::ARTIST_RELEASE_VIEWS.len());
+        let mut pending_views: Vec<PendingArtistViewSlice> =
+            Vec::with_capacity(am_api::ARTIST_RELEASE_VIEWS.len());
+        let mut has_next = false;
+
+        for (idx, &(vk, vtitle)) in am_api::ARTIST_RELEASE_VIEWS.iter().enumerate() {
+            let view_node = root.pointer(&format!("/views/{vk}"));
+            let first_items = view_node
+                .and_then(|v| v.get("data"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let next_href = view_node
+                .and_then(|v| v.get("next"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let total_hint = view_node
+                .and_then(|v| v.pointer("/meta/total"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            if next_href.is_some() {
+                has_next = true;
+            }
+            view_rows.push((vk, vtitle, first_items.clone()));
+            pending_views.push(PendingArtistViewSlice {
+                idx,
+                key: vk,
+                title: vtitle,
+                first_items,
+                next_href,
+                total_hint,
+            });
+        }
+
+        let mut detail = Self::assemble_catalog_artist_detail(
+            root,
+            view_rows,
+            id,
+            kind,
+            &resolved_name,
+        );
+        if detail.artwork_url.is_none() {
+            let first_album_art = detail
+                .related_albums
+                .iter()
+                .find_map(|a| a.artwork_url.clone())
+                .or_else(|| detail.tracks.iter().find_map(|t| t.artwork_url.clone()));
+            if let Some(ref item) = meta_item {
+                detail.artwork_url =
+                    am_api::extract_artist_avatar_url(item, first_album_art.as_deref(), 600);
+            }
+        }
+        let expand_job = has_next.then_some(PendingArtistExpandJob {
+            catalog_artist_id,
+            views: pending_views,
+        });
+        Some((Ok(detail), expand_job))
+    }
+
+    pub(in crate::app_ui) async fn expand_catalog_artist_views(
+        sf: String,
+        utok: Option<String>,
+        am_locale: &str,
+        mut base: ContainerDetailData,
+        job: PendingArtistExpandJob,
+    ) -> ContainerDetailData {
+        let mut view_results: Vec<(&'static str, &'static str, Vec<Value>)> = job
+            .views
+            .iter()
+            .map(|v| (v.key, v.title, v.first_items.clone()))
+            .collect();
+        let mut pending_pages: tokio::task::JoinSet<(usize, Vec<Value>)> =
+            tokio::task::JoinSet::new();
+        for v in job.views {
+            if let Some(next_href) = v.next_href {
+                let page_path = am_api::build_catalog_artist_view_page_path(
+                    &sf,
+                    &job.catalog_artist_id,
+                    v.key,
+                    am_locale,
+                );
+                let utok_c = utok.clone();
+                let sf_c = sf.clone();
+                let idx = v.idx;
+                pending_pages.spawn(async move {
+                    let merged = am_api::fetch_am_remaining_pages(
+                        &page_path,
+                        v.first_items,
+                        Some(next_href),
+                        v.total_hint,
+                        utok_c,
+                        Some(sf_c),
+                        5,
+                        true,
+                    )
+                    .await;
+                    (idx, merged)
+                });
+            }
+        }
+        while let Some(joined) = pending_pages.join_next().await {
+            if let Ok((idx, merged)) = joined {
+                if let Some(slot) = view_results.get_mut(idx) {
+                    slot.2 = merged;
+                }
+            }
+        }
+        let (release_sections, related_albums) = Self::build_artist_release_sections(view_results);
+        base.release_sections = release_sections;
+        base.related_albums = related_albums;
+        base
+    }
+
+    fn build_artist_release_sections(
+        view_results: Vec<(&'static str, &'static str, Vec<Value>)>,
+    ) -> (Vec<ArtistReleaseSection>, Vec<MediaCardItem>) {
+        let mut release_sections = Vec::new();
+        let mut related_albums = Vec::new();
+        let mut seen_union_ids: HashSet<String> = HashSet::new();
+        for (vk, vtitle, raw_items) in view_results {
+            let cards = parse_artist_release_cards_slice(&raw_items);
+            if cards.is_empty() {
+                continue;
+            }
+            for card in &cards {
+                if seen_union_ids.insert(card.id.clone()) {
+                    related_albums.push(card.clone());
+                }
+            }
+            release_sections.push(ArtistReleaseSection {
+                key: vk.to_string(),
+                title: vtitle.to_string(),
+                items: cards,
+            });
+        }
+        (release_sections, related_albums)
+    }
+
+    fn assemble_catalog_artist_detail(
+        root: &Value,
+        view_results: Vec<(&'static str, &'static str, Vec<Value>)>,
+        route_id: String,
+        route_kind: String,
+        title_hint: &str,
+    ) -> ContainerDetailData {
+        let title = root
+            .pointer("/attributes/name")
+            .and_then(Value::as_str)
+            .unwrap_or(title_hint)
+            .to_string();
+        let subtitle = root
+            .pointer("/attributes/genreNames/0")
+            .and_then(Value::as_str)
+            .map(|g| format!("艺人 · {g}"))
+            .unwrap_or_else(|| "Apple Music 艺人".to_string());
+        let description = root
+            .pointer("/attributes/editorialNotes/short")
+            .or_else(|| root.pointer("/attributes/editorialNotes/standard"))
+            .and_then(Value::as_str)
+            .map(strip_html_tags)
+            .unwrap_or_default();
+        let tracks = root
+            .pointer("/views/top-songs/data")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        Some(with_am_marks(
+                            parse_track_from_am_json(t, None, None)?,
+                            t,
+                            false,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let (release_sections, related_albums) = Self::build_artist_release_sections(view_results);
+        let first_album_art = related_albums
+            .iter()
+            .find_map(|a| a.artwork_url.clone())
+            .or_else(|| tracks.iter().find_map(|t| t.artwork_url.clone()));
+        let artwork_url = am_api::extract_artist_avatar_url(root, first_album_art.as_deref(), 600);
+        ContainerDetailData {
+            id: route_id,
+            kind: route_kind,
+            title,
+            subtitle,
+            description,
+            artwork_url,
+            motion_video_url: None,
+            tracks,
+            related_albums,
+            release_sections,
+        }
     }
 
     pub(in crate::app_ui) async fn fetch_catalog_artist_detail(
@@ -2612,7 +2952,20 @@ impl AppUi {
         }
         let was_on_detail = matches!(self.route, PageRoute::ContainerDetail { .. });
         self.cache_current_detail_for_history();
-        self.abort_hover_detail_prefetch();
+        let keep_prefetch_key = match &next {
+            PageRoute::ContainerDetail { kind, id, .. } => {
+                Some(Self::detail_cache_key(self.settings.playback_backend, kind, id))
+            }
+            _ => None,
+        };
+        if keep_prefetch_key.as_deref()
+            != self
+                .hover_prefetch_in_flight
+                .as_ref()
+                .map(|(k, _)| k.as_str())
+        {
+            self.abort_hover_detail_prefetch();
+        }
         if !matches!(&next, PageRoute::ContainerDetail { .. }) {
             self.abort_pending_detail_fetch();
             self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
@@ -3242,5 +3595,37 @@ mod playlist_sync_diff_tests {
         assert_eq!(ids, vec!["p.Changed", "p.New", "p.Empty", "p.Legacy", "p.NoRemote"]);
         assert_eq!(out[0].remote_lmd.as_deref(), Some("ts-new"));
         assert_eq!(out[4].remote_lmd, None);
+    }
+
+    #[test]
+    fn navigate_to_preserves_matching_hover_prefetch_and_aborts_mismatch() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("nav-prefetch-reuse");
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        let target_key =
+            AppUi::detail_cache_key(PlaybackBackend::AppleMusicNative, "artists", "42");
+        let task = ui
+            .rt
+            .spawn(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await });
+        let abort = task.abort_handle();
+        ui.hover_prefetch_in_flight = Some((target_key.clone(), abort.clone()));
+
+        ui.navigate_to(PageRoute::ContainerDetail {
+            kind: "artists".to_string(),
+            id: "42".to_string(),
+            title_hint: "Artist 42".to_string(),
+        });
+        assert!(!abort.is_finished(), "matching hover prefetch must stay alive");
+        assert_eq!(
+            ui.hover_prefetch_in_flight.as_ref().map(|(k, _)| k.as_str()),
+            Some(target_key.as_str())
+        );
+
+        ui.navigate_to(PageRoute::ContainerDetail {
+            kind: "artists".to_string(),
+            id: "99".to_string(),
+            title_hint: "Artist 99".to_string(),
+        });
+        assert!(ui.hover_prefetch_in_flight.is_none(), "mismatched hover prefetch must be aborted");
     }
 }

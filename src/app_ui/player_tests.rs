@@ -594,3 +594,91 @@ fn custom_bg_transform_and_sidebar_transparency_actions() {
     assert!((moved.w - 800.0).abs() < 0.1 && (moved.h - 800.0).abs() < 0.1);
     assert!((moved.center_x() - (area.center_x() + 100.0)).abs() < 0.1);
 }
+
+#[test]
+fn player_bar_masks_hover_on_underlying_cards_behind_it() {
+    let (mut st, mut ui) = stage_with(false, 6);
+    st.r.resize(1280, 760, 1.0);
+    ui.route = PageRoute::LibAlbums;
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    let cards: Vec<MediaCardItem> = (0..30)
+        .map(|i| MediaCardItem {
+            id: format!("alb:{i}"),
+            kind: "albums".to_string(),
+            title: format!("Album {i}"),
+            subtitle: "Artist".to_string(),
+            artwork_url: Some(format!("test://cover{}", i % 4)),
+            ..Default::default()
+        })
+        .collect();
+    ui.lib_cards.insert("albums".to_string(), cards);
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    st.settle(&mut ui);
+
+    let play_btn =
+        hit(&ui, |a| matches!(a, UiAction::TogglePlayPause)).expect("player bar TogglePlayPause");
+    let content_area_w = 1280.0 - Theme::SIDEBAR_WIDTH;
+    let pill_w = (content_area_w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
+    let pill_x = Theme::SIDEBAR_WIDTH + (content_area_w - pill_w) * 0.5;
+    let pill_y = 760.0 - Theme::MINI_PLAYER_HEIGHT - Theme::MINI_PLAYER_BOTTOM_MARGIN;
+    let mini_pill = RectF::new(pill_x, pill_y, pill_w, Theme::MINI_PLAYER_HEIGHT);
+    let covered_card = ui
+        .hit_regions
+        .iter()
+        .find(|h| {
+            matches!(&h.action, UiAction::OpenContainerFromCard { id, .. } if id.starts_with("alb:"))
+                && h.rect.y <= play_btn.center_y()
+                && h.rect.bottom() >= play_btn.center_y()
+                && h.rect.right() > mini_pill.x + 12.0
+                && h.rect.x < mini_pill.right() - 12.0
+        })
+        .map(|h| h.rect);
+
+    // Move pointer over a clear upper card first to prove hover tracking is active.
+    let clear_card = ui
+        .hit_regions
+        .iter()
+        .find(|h| {
+            matches!(&h.action, UiAction::OpenContainerFromCard { id, .. } if id.starts_with("alb:"))
+                && h.rect.bottom() < mini_pill.y - 40.0
+        })
+        .map(|h| h.rect)
+        .expect("visible album card above mini player");
+    ui.mouse_pos = (clear_card.center_x(), clear_card.center_y());
+    st.frames(&mut ui, 2);
+    assert!(ui.hover_card_seen_this_frame, "card above player bar should report hover");
+
+    // Pick a point strictly inside BOTH the floating mini player bar AND an underlying card.
+    let probe = if let Some(rc) = covered_card {
+        let px = (rc.x.max(mini_pill.x + 8.0) + rc.right().min(mini_pill.right() - 8.0)) * 0.5;
+        (px, play_btn.center_y())
+    } else {
+        ui.scroll_y = (clear_card.center_y() - play_btn.center_y()).max(0.0);
+        ui.scroll_target_y = ui.scroll_y;
+        st.frames(&mut ui, 2);
+        let rc = ui
+            .hit_regions
+            .iter()
+            .find(|h| {
+                matches!(&h.action, UiAction::OpenContainerFromCard { id, .. } if id.starts_with("alb:"))
+                    && h.rect.y <= play_btn.center_y()
+                    && h.rect.bottom() >= play_btn.center_y()
+                    && h.rect.right() > mini_pill.x + 12.0
+                    && h.rect.x < mini_pill.right() - 12.0
+            })
+            .map(|h| h.rect)
+            .expect("scrolled album card behind player bar");
+        let px = (rc.x.max(mini_pill.x + 8.0) + rc.right().min(mini_pill.right() - 8.0)) * 0.5;
+        (px, play_btn.center_y())
+    };
+    assert!(mini_pill.contains(probe.0, probe.1), "probe {probe:?} must sit inside {mini_pill:?}");
+    ui.mouse_pos = probe;
+    st.frames(&mut ui, 2);
+    assert!(
+        !ui.hover_card_seen_this_frame,
+        "hover over player bar at {probe:?} must not highlight underlying card"
+    );
+    assert!(hit(&ui, |a| matches!(a, UiAction::TogglePlayPause)).is_some());
+    st.done();
+}

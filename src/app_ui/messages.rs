@@ -1926,6 +1926,53 @@ impl AppUi {
                         }
                     }
                 }
+                AsyncMsg::ArtistViewsExpanded {
+                    seq,
+                    backend,
+                    req_kind,
+                    expected_id,
+                    data,
+                } => {
+                    if backend == self.settings.playback_backend {
+                        let data_hist_key = Self::detail_cache_key(backend, &data.kind, &data.id);
+                        self.put_detail_history_cache(data_hist_key, data.clone(), None);
+                        if req_kind != data.kind || expected_id != data.id {
+                            let req_hist_key =
+                                Self::detail_cache_key(backend, &req_kind, &expected_id);
+                            self.put_detail_history_cache(req_hist_key, data.clone(), None);
+                        }
+                        if self.settings.page_cache_enabled {
+                            let shared = std::sync::Arc::new(data.clone());
+                            self.put_detail_mem_cache_arc_with_meta(
+                                backend,
+                                &data.kind,
+                                &data.id,
+                                std::sync::Arc::clone(&shared),
+                                None,
+                            );
+                            if req_kind != data.kind || expected_id != data.id {
+                                self.put_detail_mem_cache_arc_with_meta(
+                                    backend,
+                                    &req_kind,
+                                    &expected_id,
+                                    shared,
+                                    None,
+                                );
+                            }
+                        }
+                        let is_current = seq == self.detail_req_seq
+                            && matches!(
+                                &self.route,
+                                PageRoute::ContainerDetail { id, .. } if id == &expected_id
+                            );
+                        if is_current {
+                            self.artist_release_tab =
+                                self.artist_release_tab.min(data.release_sections.len());
+                            self.detail_data = Some(data);
+                            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                        }
+                    }
+                }
                 AsyncMsg::PlaylistBackgroundUpdated { backend, data } => {
                     if backend == self.settings.playback_backend {
                         if self.settings.page_cache_enabled {
@@ -2237,25 +2284,58 @@ impl AppUi {
                     {
                         self.hover_prefetch_in_flight = None;
                     }
-                    if let Ok((data, extra_meta)) = res {
-                        if backend == self.settings.playback_backend && self.settings.page_cache_enabled
-                        {
-                            let shared = std::sync::Arc::new(data);
-                            self.put_detail_mem_cache_arc_with_meta(
-                                backend,
-                                &shared.kind.clone(),
-                                &shared.id.clone(),
-                                std::sync::Arc::clone(&shared),
-                                extra_meta.clone(),
-                            );
-                            if req_kind != shared.kind || expected_id != shared.id {
+                    let is_waiting_current = backend == self.settings.playback_backend
+                        && self.detail_loading
+                        && matches!(
+                            &self.route,
+                            PageRoute::ContainerDetail { id, .. } if id == &expected_id
+                        );
+                    match res {
+                        Ok((data, extra_meta)) => {
+                            if backend == self.settings.playback_backend
+                                && self.settings.page_cache_enabled
+                            {
+                                let shared = std::sync::Arc::new(data.clone());
                                 self.put_detail_mem_cache_arc_with_meta(
                                     backend,
-                                    &req_kind,
-                                    &expected_id,
-                                    shared,
-                                    extra_meta,
+                                    &shared.kind.clone(),
+                                    &shared.id.clone(),
+                                    std::sync::Arc::clone(&shared),
+                                    extra_meta.clone(),
                                 );
+                                if req_kind != shared.kind || expected_id != shared.id {
+                                    self.put_detail_mem_cache_arc_with_meta(
+                                        backend,
+                                        &req_kind,
+                                        &expected_id,
+                                        shared,
+                                        extra_meta.clone(),
+                                    );
+                                }
+                            }
+                            if is_waiting_current {
+                                let had_tracks = !data.tracks.is_empty();
+                                self.detail_loading = false;
+                                self.detail_error = None;
+                                self.apply_detail_extra_meta(extra_meta);
+                                self.apply_loaded_container_detail(data);
+                                self.detail_load_fx.on_loading_finished(
+                                    had_tracks,
+                                    self.settings.reduce_motion,
+                                );
+                                self.detail_refresh_anim
+                                    .mark_completed(self.settings.reduce_motion);
+                            }
+                        }
+                        Err(e) => {
+                            if is_waiting_current {
+                                self.detail_loading = false;
+                                self.detail_refresh_anim.reset();
+                                self.detail_refresh_target_id = None;
+                                self.detail_error = Some(e.clone());
+                                self.detail_load_fx
+                                    .on_loading_finished(false, self.settings.reduce_motion);
+                                self.set_banner(e, true);
                             }
                         }
                     }

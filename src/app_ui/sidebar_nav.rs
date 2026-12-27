@@ -434,10 +434,14 @@ mod tests {
         let mut ui = AppUi::new(0);
         ui.settings.playback_backend = PlaybackBackend::NetEase;
         let layout = ResolvedUiLayout::default_builtin();
-        for route in [PageRoute::Search, PageRoute::Settings] {
+        for route in [PageRoute::Settings] {
             ui.route = route;
             assert_eq!(ui.sidebar_selected_row(&layout, 0.0), None);
         }
+        ui.route = PageRoute::Search;
+        assert!(ui.sidebar_selected_row(&layout, 0.0).is_some());
+        ui.settings.hidden_sidebar_keys.push("search".into());
+        assert_eq!(ui.sidebar_selected_row(&layout, 0.0), None);
         ui.route = PageRoute::Home;
         assert!(ui.sidebar_selected_row(&layout, 0.0).is_some());
         ui.settings.hidden_sidebar_keys.push("home".into());

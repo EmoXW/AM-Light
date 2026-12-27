@@ -2793,6 +2793,49 @@ pub fn build_catalog_artist_views_path(storefront: &str, artist_id: &str, locale
     )
 }
 
+/// Fast initial Apple Music catalog artist path used for immediate navigation rendering:
+/// fetches top 20 songs plus a compact first page of every release view (~3.5x smaller JSON than
+/// `limit=100` across all 5 views) while remaining pages expand in the background.
+pub fn build_catalog_artist_fast_views_path(
+    storefront: &str,
+    artist_id: &str,
+    locale: &str,
+) -> String {
+    let sf = {
+        let s = storefront.trim();
+        if s.is_empty() {
+            "cn"
+        } else {
+            s
+        }
+    };
+    let id = artist_id.trim();
+    let loc = {
+        let l = locale.trim();
+        if l.is_empty() {
+            "zh-Hans-CN"
+        } else {
+            l
+        }
+    };
+    let mut views = String::from("top-songs");
+    let mut limits = String::from("limit%5Bartists:top-songs%5D=20");
+    for (view_key, _) in ARTIST_RELEASE_VIEWS {
+        let lim = match *view_key {
+            "full-albums" | "singles" => 30,
+            _ => 15,
+        };
+        views.push(',');
+        views.push_str(view_key);
+        limits.push_str("&limit%5Bartists:");
+        limits.push_str(view_key);
+        limits.push_str(&format!("%5D={lim}"));
+    }
+    format!(
+        "v1/catalog/{sf}/artists/{id}?views={views}&{limits}&extend=editorialArtwork,audioTraits&l={loc}"
+    )
+}
+
 /// Builds the view-specific pagination path for `fetch_am_remaining_pages` when a view returns `next` (>100 items):
 /// `v1/catalog/{sf}/artists/{id}/view/{view_key}?limit=100&extend=audioTraits&l={locale}`
 pub fn build_catalog_artist_view_page_path(
@@ -6715,6 +6758,22 @@ mod tests {
         ] {
             assert_eq!(loc(untouched), untouched);
         }
+    }
+
+    #[test]
+    fn catalog_artist_fast_views_path_uses_compact_initial_limits() {
+        let fast = build_catalog_artist_fast_views_path("jp", "12345", "ja-JP");
+        assert!(fast.starts_with("v1/catalog/jp/artists/12345?views=top-songs,"));
+        assert!(fast.contains("limit%5Bartists:top-songs%5D=20"));
+        assert!(fast.contains("limit%5Bartists:full-albums%5D=30"));
+        assert!(fast.contains("limit%5Bartists:singles%5D=30"));
+        assert!(fast.contains("limit%5Bartists:live-albums%5D=15"));
+        assert!(fast.contains("limit%5Bartists:compilation-albums%5D=15"));
+        assert!(fast.contains("limit%5Bartists:appears-on-albums%5D=15"));
+        assert!(fast.ends_with("&extend=editorialArtwork,audioTraits&l=ja-JP"));
+
+        let full = build_catalog_artist_views_path("jp", "12345", "ja-JP");
+        assert!(full.contains("limit%5Bartists:full-albums%5D=100"));
     }
 
     #[test]

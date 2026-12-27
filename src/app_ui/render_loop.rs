@@ -2137,9 +2137,27 @@ impl AppUi {
         self.has_settling_motion_fade = false;
         let bg_real_mouse = (self.mouse_pos, self.mouse_down);
         let mask_bg_hover = self.has_blocking_secondary_overlay();
+        let bottom_chrome_hover_rect = if viz_fullscreen {
+            None
+        } else if compact {
+            Some(RectF::new(
+                14.0,
+                win_rect.bottom() - 131.0,
+                (win_w - 28.0).max(0.0),
+                124.0,
+            ))
+        } else {
+            Some(mini_pill)
+        };
+        let mask_player_bar_hover = !mask_bg_hover
+            && !matches!(self.active_drag, Some(ActiveDrag::PageScrollbar { .. }))
+            && bottom_chrome_hover_rect
+                .is_some_and(|rc| rc.contains(bg_real_mouse.0.0, bg_real_mouse.0.1));
         if mask_bg_hover {
             self.mouse_pos = (-9999.0, -9999.0);
             self.mouse_down = false;
+        } else if mask_player_bar_hover {
+            self.mouse_pos = (-9999.0, -9999.0);
         }
 
         // Pre-bakeAdded/Removed playlist diff rows into offscreen GPU bitmaps at clip/layer depth == 0!
@@ -2489,6 +2507,9 @@ impl AppUi {
         } else {
             1.0
         };
+        if mask_player_bar_hover {
+            self.mouse_pos = bg_real_mouse.0;
+        }
         if chrome_hud_alpha > 0.02 {
             if need_live_backdrop {
                 let trans_dy = self.page_shift_y();

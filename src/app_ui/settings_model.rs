@@ -1074,6 +1074,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
+    pub update_channel: updater::UpdateChannel,
+    #[serde(default)]
     pub playback_proxy_enabled: bool,
     #[serde(default)]
     pub playback_proxy_url: String,
@@ -1502,6 +1504,7 @@ impl Default for AppSettings {
             hidden_sidebar_keys: Vec::new(),
             sidebar_closed_sections: Vec::new(),
             auto_check_updates: true,
+            update_channel: updater::UpdateChannel::Stable,
             playback_proxy_enabled: false,
             playback_proxy_url: String::new(),
             update_proxy_enabled: false,

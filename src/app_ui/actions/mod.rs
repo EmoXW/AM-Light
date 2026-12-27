@@ -3851,6 +3851,17 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::SetUpdateChannel(channel) => {
+                if self.settings.update_channel != channel {
+                    self.settings.update_channel = channel;
+                    self.latest_release_info = None;
+                    self.update_latest_url = None;
+                    self.update_status_msg = None;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
             UiAction::ToggleAutoDownloadSilentInstall => {
                 self.settings.auto_download_silent_install =
                     !self.settings.auto_download_silent_install;

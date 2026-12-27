@@ -236,7 +236,8 @@ impl AppUi {
         y += group_height("", h, 0.0);
 
         let auto_check = self.settings.auto_check_updates;
-        let h = ROW_H + if auto_check { DEP_H } else { 0.0 };
+        let update_channel = self.settings.update_channel;
+        let h = ROW_H + 54.0 + if auto_check { DEP_H } else { 0.0 };
         if on_screen(y, h, view_h) {
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, "", h), cw);
             self.draw_settings_toggle_row(
@@ -261,6 +262,18 @@ impl AppUi {
                     UiAction::ToggleAutoDownloadSilentInstall,
                 );
             }
+            self.draw_settings_segmented_row(
+                r,
+                next(54.0),
+                RowKind::Next,
+                "更新通道",
+                260.0,
+                [
+                    ("稳定版", updater::UpdateChannel::Stable),
+                    ("抢鲜体验", updater::UpdateChannel::Prerelease),
+                ]
+                .map(|(label, ch)| (label, update_channel == ch, UiAction::SetUpdateChannel(ch))),
+            );
         }
         y += group_height("", h, 0.0);
 
@@ -5785,7 +5798,7 @@ impl AppUi {
         let status = self
             .update_status_msg
             .clone()
-            .unwrap_or_else(|| "GitHub Releases".to_string());
+            .unwrap_or_else(|| self.settings.update_channel.status_fallback().to_string());
         let has_crash = crate::logger::has_recent_crash_log();
         let mut links = vec![(
             if checking { "正在检查…" } else { "检查更新" },

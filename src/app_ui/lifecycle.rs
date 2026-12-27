@@ -1582,26 +1582,39 @@ impl AppUi {
         if manual {
             self.update_status_msg = Some("正在检查 GitHub 最新版本...".to_string());
         }
+        let channel = self.settings.update_channel;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             if !manual {
                 tokio::time::sleep(std::time::Duration::from_millis(1400)).await;
             }
-            match updater::fetch_latest_release_info().await {
+            match updater::fetch_latest_release_info_for_channel(channel).await {
                 Ok(info) => {
-                    let newer = updater::is_newer_version(APP_VERSION, &info.tag);
+                    let newer = updater::is_newer_version_for_channel(
+                        APP_VERSION,
+                        updater::BUILD_CHANNEL,
+                        updater::BUILD_TIME,
+                        &info.tag,
+                        &info.version,
+                        channel,
+                    );
+                    let remote_label = if info.tag.eq_ignore_ascii_case("dev") {
+                        format!("v{}", info.version)
+                    } else {
+                        info.tag.clone()
+                    };
                     let msg = if newer {
                         format!(
                             "发现新版本 {}（当前 {}）",
-                            info.tag,
+                            remote_label,
                             updater::current_display_version()
                         )
                     } else {
                         format!(
                             "已是最新版本（{}，远程 {}）",
                             updater::current_display_version(),
-                            info.tag
+                            remote_label
                         )
                     };
                     let _ = tx.send(AsyncMsg::UpdateCheckResult {

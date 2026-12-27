@@ -2047,7 +2047,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleBinauralEnabled
         | UiAction::ToggleBinauralBypass
         | UiAction::SetBinauralPreset(_) => "BinauralConfig",
-        UiAction::CheckForUpdates | UiAction::StartAutoUpdateNow => "Updater",
+        UiAction::CheckForUpdates | UiAction::StartAutoUpdateNow | UiAction::SetUpdateChannel(_) => "Updater",
         UiAction::SetUiSurfaceStyle(_) => "SetUiSurfaceStyle",
         UiAction::SetFrostedGlassOpacity(_) | UiAction::ScrubFrostedGlassOpacity(_) => {
             "SetFrostedGlassOpacity"
