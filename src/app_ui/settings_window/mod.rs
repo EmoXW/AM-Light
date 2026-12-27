@@ -340,6 +340,7 @@ impl AppUi {
             || self.update_modal.is_some()
             || self.whats_new_modal.is_some()
             || self.close_prompt_open
+            || self.native_am_login.open
     }
 
     pub(crate) fn settings_overlay_mouse_move(&mut self, x: f32, y: f32) -> bool {
@@ -923,6 +924,9 @@ impl SettingsSurface {
         ctrl: bool,
         shift: bool,
     ) -> (bool, Option<String>) {
+        if ui.native_am_login.open {
+            return self.scoped(ui, |_, ui| ui.on_text_key_down(vk, ctrl, shift));
+        }
         if self.navigation_key(ui, vk, ctrl, shift) {
             return (true, None);
         }
@@ -978,6 +982,14 @@ impl SettingsSurface {
     }
 
     pub(crate) fn text(&mut self, ui: &mut AppUi, ch: char) {
+        if ui.native_am_login.open {
+            if ch != '\t' {
+                self.scoped(ui, |_, ui| {
+                    ui.on_char_input(ch);
+                });
+            }
+            return;
+        }
         // Tab has already moved the focus when its key went down.
         if ch == '\t' && !self.prompt_open {
             return;
@@ -1026,6 +1038,10 @@ impl SettingsSurface {
         self.reset_scroll();
     }
     pub(crate) fn paste(&mut self, ui: &mut AppUi, text: &str) {
+        if ui.native_am_login.open {
+            self.scoped(ui, |_, ui| ui.on_paste_text(text));
+            return;
+        }
         if self.focused {
             self.query_edit
                 .paste(TextFieldId::SettingsSearch, &mut self.query, text);
@@ -1035,6 +1051,10 @@ impl SettingsSurface {
         }
     }
     pub(crate) fn escape(&mut self, ui: &mut AppUi) -> bool {
+        if ui.native_am_login.open {
+            self.scoped(ui, |_, ui| ui.execute_action(UiAction::NativeAmLoginCancel));
+            return true;
+        }
         if std::mem::take(&mut self.prompt_open) {
             return true;
         }
@@ -1364,6 +1384,7 @@ impl SettingsSurface {
         self.draw_ex(ui, r, false);
     }
     pub(crate) fn draw_ex(&mut self, ui: &mut AppUi, r: &mut D2DRenderer, maximized: bool) {
+        ui.poll_native_am_login_events();
         let now = Instant::now();
         let dt = self
             .last_frame_at
@@ -1798,7 +1819,8 @@ impl SettingsSurface {
                 || ui.listen_together.modal_open
                 || ui.update_modal.is_some()
                 || ui.whats_new_modal.is_some()
-                || ui.close_prompt_open)
+                || ui.close_prompt_open
+                || ui.native_am_login.open)
         {
             self.links.clear();
             ui.hit_regions.clear();
@@ -1830,6 +1852,9 @@ impl SettingsSurface {
                 ui.close_prompt_open_spring.snap(1.);
                 ui.draw_close_prompt_modal(r, frame);
                 ui.close_prompt_open_spring = main;
+            }
+            if ui.native_am_login.open {
+                ui.draw_native_am_login_dialog(r, frame);
             }
         }
         if let Some((msg, err, time)) = &ui.banner_text {

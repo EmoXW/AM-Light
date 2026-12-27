@@ -15,6 +15,9 @@ impl AppUi {
         if self.center_prompt_open() {
             return;
         }
+        if self.native_am_login.open {
+            return;
+        }
         if self.local_folder_modal.is_some() {
             self.glide_wheel(GlideList::LocalFolders, px);
             return;
@@ -569,6 +572,9 @@ impl AppUi {
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.native_am_login.open {
+            return self.native_am_login_char_input(ch);
+        }
         if self.activate_key_focus(ch) {
             return true;
         }
@@ -782,6 +788,9 @@ impl AppUi {
 
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
+        if self.native_am_login.open {
+            return self.native_am_login_paste(pasted);
+        }
         if self.local_playlist_dialog.is_some() {
             if self.focused_text_field() == Some(TextFieldId::PlaylistName) {
                 self.text_field_paste(TextFieldId::PlaylistName, pasted);
@@ -1304,6 +1313,10 @@ impl AppUi {
         }
 
         self.menu_press = false;
+        if self.native_am_login.open {
+            self.native_am_login_focus_at(x, y);
+            return true;
+        }
         if self.is_menu_button_at(x, y) {
             if !self.show_lyrics_overlay {
                 // No field is meant, even if one lies beneath an open menu's surroundings.
@@ -1741,6 +1754,26 @@ impl AppUi {
         // Dragging away before letting go takes a click back.
         if pressed.is_some_and(|p| p != self.pointer_target(x, y)) {
             self.lyrics_view.animator.set_pressed_line(None);
+            return true;
+        }
+
+        if self.native_am_login.open {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::NativeAmLoginSubmit
+                        | UiAction::NativeAmLoginCancel
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
             return true;
         }
 
@@ -2548,6 +2581,7 @@ impl AppUi {
     /// A dialog that must be answered before anything behind it reacts.
     pub(in crate::app_ui) fn has_blocking_modal(&self) -> bool {
         self.center_prompt_open()
+            || self.native_am_login.open
             || self.artist_picker_modal.is_some()
             || self.local_folder_modal.is_some()
             || self.comments_modal.open
@@ -3288,6 +3322,10 @@ impl AppUi {
             && !self.show_settings_overlay
             && self.viz_state.close_menu()
         {
+            return true;
+        }
+        if self.native_am_login.open {
+            self.execute_action(UiAction::NativeAmLoginCancel);
             return true;
         }
         if self.local_playlist_dialog_input('\u{1b}') {

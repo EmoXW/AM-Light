@@ -20,6 +20,7 @@ impl AppUi {
         live_resize_no_vsync: bool,
     ) {
         let perf_frame_start = Instant::now();
+        self.poll_native_am_login_events();
         let live_hint = self.live.hint.take();
         let frame_is_light = match self.settings.theme_mode {
             AppThemeMode::Dark => false,
@@ -1799,6 +1800,7 @@ impl AppUi {
                 self.draw_context_menu(r, win_rect);
             }
             self.draw_version_dialogs(r, win_rect);
+            self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -1895,6 +1897,7 @@ impl AppUi {
             self.draw_bili_video_stage(r, win_rect);
             self.draw_comments_modal(r, win_rect);
             self.draw_version_dialogs(r, win_rect);
+            self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -2006,6 +2009,7 @@ impl AppUi {
             }
             self.draw_comments_modal(r, win_rect);
             self.draw_version_dialogs(r, win_rect);
+            self.draw_native_am_login_dialog(r, win_rect);
             if let Some((msg, is_err)) = self
                 .banner_text
                 .as_ref()
@@ -2760,6 +2764,7 @@ impl AppUi {
             self.draw_listen_together_modal(r, win_rect);
         }
         self.draw_version_dialogs(r, win_rect);
+            self.draw_native_am_login_dialog(r, win_rect);
         if let Some((msg, is_err)) = self
             .banner_text
             .as_ref()

@@ -199,6 +199,9 @@ pub(in crate::app_ui) enum TextFieldId {
     Danmaku,
     PlaylistName,
     DanmakuBlocklistInput,
+    NativeAmAppleId,
+    NativeAmPassword,
+    NativeAmTwoFactor,
 }
 
 impl TextFieldId {
@@ -210,6 +213,9 @@ impl TextFieldId {
             Self::Danmaku => bilibili_api::BILI_DANMAKU_MAX_CHARS,
             Self::PlaylistName => local_playlists::MAX_NAME_CHARS,
             Self::DanmakuBlocklistInput => 128,
+            Self::NativeAmAppleId => 128,
+            Self::NativeAmPassword => 128,
+            Self::NativeAmTwoFactor => 6,
         }
     }
 
@@ -228,7 +234,7 @@ impl TextFieldId {
     }
 
     fn is_secret(self) -> bool {
-        self == Self::Nas(2)
+        matches!(self, Self::Nas(2) | Self::NativeAmPassword | Self::NativeAmTwoFactor)
     }
 }
 
@@ -477,6 +483,13 @@ impl FieldEdit {
 impl AppUi {
     /// The text field that keyboard input goes to, apart from the main search box.
     pub(in crate::app_ui) fn focused_text_field(&self) -> Option<TextFieldId> {
+        if self.native_am_login.open {
+            return Some(match self.native_am_login.active_field() {
+                native_am_login::NativeAmLoginField::AppleId => TextFieldId::NativeAmAppleId,
+                native_am_login::NativeAmLoginField::Password => TextFieldId::NativeAmPassword,
+                native_am_login::NativeAmLoginField::TwoFactor => TextFieldId::NativeAmTwoFactor,
+            });
+        }
         if let Some(dialog) = &self.local_playlist_dialog {
             return dialog.edits_name().then_some(TextFieldId::PlaylistName);
         }
@@ -515,6 +528,7 @@ impl AppUi {
             || self.language_picker_focused()
             || self.plugins_ui.focused_input.is_some()
             || self.local_playlist_dialog.is_some()
+            || self.native_am_login.open
             || self.focused_text_field().is_some()
             || (self.show_settings_overlay && self.settings_overlay_text_field_focused())
     }
@@ -534,6 +548,9 @@ impl AppUi {
             TextFieldId::Danmaku => &mut self.bili_video_stage.danmaku_input,
             TextFieldId::PlaylistName => self.local_playlist_dialog.as_mut()?.name_mut(),
             TextFieldId::DanmakuBlocklistInput => &mut self.bili_video_stage.dm_block_input,
+            TextFieldId::NativeAmAppleId => &mut self.native_am_login.apple_id,
+            TextFieldId::NativeAmPassword => &mut self.native_am_login.password,
+            TextFieldId::NativeAmTwoFactor => &mut self.native_am_login.code,
             TextFieldId::Nas(_) | TextFieldId::SettingsSearch => return None,
         };
         Some(run(&mut self.field_edit, text))
@@ -567,6 +584,34 @@ impl AppUi {
     ) -> (bool, Option<String>) {
         if self.close_prompt_open {
             return (false, None);
+        }
+        if self.native_am_login.open {
+            if vk == 0x09 {
+                self.native_am_login_cycle_field(shift);
+                return (true, None);
+            }
+            if vk == 0x0D {
+                self.native_am_login_submit();
+                return (true, None);
+            }
+            if vk == 0x1B {
+                self.native_am_login_cancel();
+                return (true, None);
+            }
+            if self.native_am_login.busy {
+                return (true, None);
+            }
+            self.note_user_interaction();
+            let Some(id) = self.focused_text_field() else {
+                return (true, None);
+            };
+            let Some((outcome, edited)) =
+                self.with_text_field(id, |edit, text| edit.key_down(id, text, vk, ctrl, shift))
+            else {
+                return (true, None);
+            };
+            self.after_text_field_edit(id, edited);
+            return (outcome.handled, outcome.copied);
         }
         if self.show_settings_overlay
             && !self.settings_window_view

@@ -16,6 +16,7 @@ pub mod identity;
 pub mod plist;
 pub mod provisioning;
 pub mod queue;
+pub mod runtime;
 pub mod sap;
 pub mod session_store;
 pub mod store_auth;
@@ -28,6 +29,7 @@ pub use engine::{EngineCommand, NativeEngine, PlayerEvent, PlayerSnapshot, Trans
 pub use fmp4::{FairPlayKey, FAIRPLAY_IV_SIZE, FAIRPLAY_KEY_SIZE};
 pub use hls::{AudioCodec, AudioVariant, MediaPlaylist, MediaSegment, SelectLimits};
 pub use queue::Queue;
+pub use runtime::{NativeStoreRuntime, RuntimeStoreAuth};
 pub use types::{
     AuthPhase, AuthSnapshot, LoginResult, LoginStatus, MediaToken, NativeAccount, NativeError,
     NativeErrorCategory, SecretString,

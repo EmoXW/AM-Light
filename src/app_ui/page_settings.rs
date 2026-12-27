@@ -793,34 +793,38 @@ impl AppUi {
         let status_color = |ok: bool| if ok { Theme::signal_green() } else { muted };
         let ask = |action: UiAction| UiAction::AskBefore(Box::new(action));
         match backend {
-            PlaybackBackend::AppleMusicWeb => Some(AccountCard {
-                title: "账号",
-                badge: None,
-                status: self.web_am_status.status_text.clone(),
-                status_color: if self.web_am_status.authorized {
-                    Theme::signal_green()
-                } else if self.web_am_status.running {
-                    Theme::signal_amber()
-                } else {
-                    muted
-                },
-                detail: None,
-                buttons: vec![
-                    ("登录", primary, UiAction::StartWebAmLogin),
-                    (
-                        if self.web_am_status.window_visible {
-                            "隐藏网页窗口"
-                        } else {
-                            "显示网页窗口"
-                        },
-                        None,
-                        UiAction::ToggleWebAmWindow,
-                    ),
-                    ("同步登录状态", None, UiAction::SyncWebAmToken),
-                    ("停止", None, UiAction::ShutdownWebAm),
-                ],
-                qr: None,
-            }),
+            PlaybackBackend::AppleMusicWeb => {
+                let account = self.native_am_login.current_account();
+                let logged_in = account.is_some();
+                let badge = account.and_then(|a| {
+                    a.subscription_active
+                        .map(|active| (if active { "订阅有效" } else { "未订阅" }.to_owned(), active))
+                });
+                let status = account
+                    .map(native_am_login::account_status_text)
+                    .unwrap_or_else(|| "未登录 Apple ID".to_string());
+                let mut buttons = vec![(
+                    if logged_in { "登录其他账号" } else { "登录 Apple ID" },
+                    primary,
+                    UiAction::StartWebAmLogin,
+                )];
+                if logged_in {
+                    buttons.push(("退出登录", None, UiAction::NativeAmLogout));
+                }
+                Some(AccountCard {
+                    title: "Apple ID 账号",
+                    badge,
+                    status,
+                    status_color: status_color(logged_in),
+                    detail: Some((
+                        "应用内原生登录；密码与验证码仅保存在内存中，不会写入设置"
+                            .to_string(),
+                        muted,
+                    )),
+                    buttons,
+                    qr: None,
+                })
+            }
             PlaybackBackend::NetEase => {
                 let account = &self.netease_account;
                 let mut buttons = vec![
@@ -1135,8 +1139,8 @@ impl AppUi {
             };
             let (header, footer) = match backend {
                 PlaybackBackend::AppleMusicWeb => (
-                    "Apple Music 网页版",
-                    "音质最高为 AAC 256 kbps，需要 Microsoft Edge 或 Chrome。建议使用 Apple Music 原生。",
+                    "Apple ID 原生登录",
+                    "会话与媒体令牌保存在本机原生账号目录；无损/高解析度播放链路正在接入。",
                 ),
                 PlaybackBackend::NetEase => ("网易云音乐", ""),
                 PlaybackBackend::QQMusic => (

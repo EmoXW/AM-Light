@@ -50,24 +50,17 @@ impl AppUi {
                 }
             }
             PlaybackBackend::AppleMusicWeb => {
-                if self.web_am_status.authorized {
+                if let Some(account) = self.native_am_login.current_account() {
                     (
                         true,
-                        "已授权",
-                        self.web_am_status.status_text.clone(),
-                    )
-                } else if self.web_am_status.running {
-                    (
-                        false,
-                        "待登录",
-                        i18n::translate_ui_text("等待登录 Apple ID")
-                            .into_owned(),
+                        "已登录",
+                        native_am_login::account_status_text(account),
                     )
                 } else {
                     (
                         false,
                         "未登录",
-                        i18n::translate_ui_text("登录后可播放完整歌曲")
+                        i18n::translate_ui_text("应用内登录 Apple ID 后可播放完整歌曲")
                             .into_owned(),
                     )
                 }
@@ -366,88 +359,79 @@ impl AppUi {
                 }
             }
             PlaybackBackend::AppleMusicWeb => {
-                let s1 = self.web_am_status.running || self.web_am_status.authorized;
-                let s2 = self.web_am_status.authorized;
-                let s3 = !self.settings.user_token.trim().is_empty();
+                let account = self.native_am_login.current_account();
+                let signed_in = account.is_some();
+                let detail = account
+                    .map(native_am_login::account_status_text)
+                    .unwrap_or_else(|| i18n::translate_ui_text("尚未登录 Apple ID").into_owned());
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
-                    title: "准备",
-                    detail: if s1 {
-                        i18n::ui_label("已启动").into_owned()
+                    title: "原生登录",
+                    detail: if signed_in {
+                        detail.clone()
                     } else {
-                        i18n::translate_ui_text("启动 Apple Music 网页版")
-                            .into_owned()
+                        i18n::translate_ui_text("应用内原生登录，无需浏览器窗口").into_owned()
                     },
-                    status: if s1 {
+                    status: if signed_in {
                         OnboardingStepStatus::Completed
                     } else {
                         OnboardingStepStatus::Active
                     },
-                    action_label: (!s1).then_some("登录"),
-                    action: (!s1).then_some(UiAction::StartWebAmLogin),
+                    action_label: (!signed_in).then_some("登录"),
+                    action: (!signed_in).then_some(UiAction::StartWebAmLogin),
                 };
                 let step2 = BackendOnboardingStep {
                     step_num: 2,
-                    title: "登录",
-                    detail: if s2 {
-                        i18n::translate_ui_text("已登录 Apple ID").into_owned()
+                    title: "会话",
+                    detail: if signed_in {
+                        i18n::translate_ui_text("已保存本机会话与设备配置").into_owned()
                     } else {
-                        i18n::translate_ui_text("在网页窗口中登录 Apple ID")
-                            .into_owned()
+                        i18n::translate_ui_text("登录成功后自动保存") .into_owned()
                     },
-                    status: if s2 {
+                    status: if signed_in {
                         OnboardingStepStatus::Completed
-                    } else if s1 {
-                        OnboardingStepStatus::Active
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s2).then_some("登录"),
-                    action: (!s2).then_some(UiAction::StartWebAmLogin),
+                    action_label: None,
+                    action: None,
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
-                    title: "同步",
-                    detail: if s3 {
-                        i18n::translate_ui_text("已同步播放列表").into_owned()
+                    title: "媒体令牌",
+                    detail: if signed_in {
+                        i18n::translate_ui_text("登录后自动获取并缓存").into_owned()
                     } else {
-                        i18n::translate_ui_text("同步播放列表与收藏")
-                            .into_owned()
+                        i18n::translate_ui_text("用于无损/高解析度播放").into_owned()
                     },
-                    status: if s3 {
+                    status: if signed_in {
                         OnboardingStepStatus::Completed
-                    } else if s2 {
-                        OnboardingStepStatus::Active
                     } else {
                         OnboardingStepStatus::Pending
                     },
-                    action_label: (!s3).then_some("同步登录状态"),
-                    action: (!s3).then_some(UiAction::SyncWebAmToken),
-                };
-                let completed = usize::from(s1) + usize::from(s2) + usize::from(s3);
-                let (cta_lbl, cta_act) = if !s2 {
-                    (Some("登录"), Some(UiAction::StartWebAmLogin))
-                } else if !s3 {
-                    (Some("同步登录状态"), Some(UiAction::SyncWebAmToken))
-                } else {
-                    (None, None)
+                    action_label: None,
+                    action: None,
                 };
                 BackendOnboardingPlan {
                     backend: be,
-                    headline: "设置 Apple Music 网页版",
-                    ready: s1 && s2 && s3,
-                    completed_steps: completed,
+                    headline: "设置 Apple ID 原生登录",
+                    ready: signed_in,
+                    completed_steps: if signed_in { 3 } else { 0 },
                     steps: [step1, step2, step3],
-                    primary_cta_label: cta_lbl,
-                    primary_cta_action: cta_act,
+                    primary_cta_label: (!signed_in).then_some("登录 Apple ID"),
+                    primary_cta_action: (!signed_in).then_some(UiAction::StartWebAmLogin),
                     faqs: vec![
                         BackendFaqItem {
-                            question: "找不到登录窗口？",
-                            answer: "点击“显示网页窗口”。",
+                            question: "点击登录后在哪里输入密码？",
+                            answer: "应用内会弹出 Apple ID 登录与双重认证验证码输入框。",
                         },
                         BackendFaqItem {
-                            question: "与 Apple Music 原生有何区别？",
-                            answer: "网页版最高为 AAC 256 kbps。需要无损时请使用 Apple Music 原生。",
+                            question: "密码会被保存吗？",
+                            answer: "不会。密码与验证码只保留在内存中，设置文件和日志都不会写入。",
+                        },
+                        BackendFaqItem {
+                            question: "无损/高解析度何时可用？",
+                            answer: "认证与令牌链路已完成，播放器解析、FairPlay 与解码输出仍在继续接入。",
                         },
                     ],
                 }

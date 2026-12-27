@@ -1334,26 +1334,16 @@ impl AppUi {
                 self.switch_playback_backend(next);
             }
             UiAction::StartWebAmLogin => {
-                let sf = self.settings.storefront.clone();
-                let auto_hide = self.settings.web_am_hide_window;
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                web_am_player::set_seed_user_token(&self.settings.user_token);
-                self.set_banner("请在打开的窗口中登录 Apple ID".to_string(), false);
-                self.rt.spawn(async move {
-                    match web_am_player::start_interactive_login(&sf, auto_hide).await {
-                        Ok(_) => {
-                            let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                            let _ = tx.send(AsyncMsg::BannerNotice(
-                                "请在打开的窗口中登录 Apple ID".to_string(),
-                            ));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(AsyncMsg::BannerError(e));
-                        }
-                    }
-                    Self::post_ui_wake(hwnd);
-                });
+                self.open_native_am_login_dialog();
+            }
+            UiAction::NativeAmLoginSubmit => {
+                self.native_am_login_submit();
+            }
+            UiAction::NativeAmLoginCancel => {
+                self.native_am_login_cancel();
+            }
+            UiAction::NativeAmLogout => {
+                self.native_am_logout();
             }
             UiAction::ToggleWebAmWindow => {
                 let next_vis = !self.web_am_status.window_visible;

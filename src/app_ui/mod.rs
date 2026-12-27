@@ -269,6 +269,7 @@ mod modals;
 mod motion;
 use motion::*;
 mod navigation;
+mod native_am_login;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
 mod page_bili_home;
@@ -643,6 +644,7 @@ pub struct AppUi {
     sleep_timer_gen: u64,
     sleep_timer_abort: Option<tokio::task::AbortHandle>,
     pub web_am_status: WebAmStatus,
+    pub(in crate::app_ui) native_am_login: native_am_login::NativeAmLoginUi,
     pub spotify_status: spotify_player::SpotifyWebStatus,
     pub spotify_account: Option<spotify_api::SpotifyAccountInfo>,
     pub spotify_token_box_focused: bool,

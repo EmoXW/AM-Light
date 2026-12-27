@@ -504,6 +504,7 @@ impl AppUi {
             sleep_timer_gen: 0,
             sleep_timer_abort: None,
             web_am_status: web_am_player::get_status(),
+            native_am_login: native_am_login::NativeAmLoginUi::initial(),
             spotify_status: spotify_player::SpotifyWebStatus::default(),
             spotify_account: init_spotify_account,
             spotify_token_box_focused: false,
@@ -4421,6 +4422,7 @@ impl AppUi {
             || self.whats_new_modal.is_some()
             || self.artist_picker_modal.is_some()
             || self.center_prompt_open()
+            || self.native_am_login.open
             || self.transfer_modal.is_some()
     }
 
@@ -4442,6 +4444,7 @@ impl AppUi {
             || self.show_sidebar_footer_popover
             || self.sidebar_footer_popover_t > 0.008
             || self.center_prompt_open()
+            || self.native_am_login.open
             || self.close_prompt_open_spring.value > 0.012
             || self.closing_local_playlist_dialog.is_some()
             || self.closing_local_folder_modal.is_some()
@@ -6144,6 +6147,16 @@ impl AppUi {
                 .settings_overlay_surface
                 .as_ref()
                 .is_some_and(|s| s.is_text_field_at(lx - panel.x, ly - panel.y));
+        }
+        if self.native_am_login.open {
+            let rects = &self.native_am_login.field_rects;
+            if self.native_am_login.awaiting_two_factor {
+                if rects[2].contains(lx, ly) {
+                    return true;
+                }
+            } else if rects[0].contains(lx, ly) || rects[1].contains(lx, ly) {
+                return true;
+            }
         }
         if self
             .local_playlist_dialog
