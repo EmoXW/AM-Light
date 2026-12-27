@@ -22613,6 +22613,174 @@ fn cached_default_text_settings_draw_the_same_text_as_none() {
 }
 
 #[test]
+fn ui_text_rendering_params_do_not_leak_after_soft_content_row_fx_or_resize() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+    use windows_numerics::Matrix3x2;
+
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightTextParamsLeak"));
+    r.resize(1280, 720, 1.0);
+
+    let draw_sample_text = |r: &mut D2DRenderer| {
+        for (i, (size, weight)) in [(12.0, 400u16), (13.0, 600), (15.0, 700), (22.0, 700)]
+            .into_iter()
+            .enumerate()
+        {
+            let rect = RectF::new(16.0, 12.0 + i as f32 * 36.0, 320.0, 32.0);
+            r.draw_text(
+                "最近播放 · Ag 音乐 0123",
+                rect,
+                size,
+                weight,
+                Color::rgb(24, 24, 28),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        }
+    };
+    let current_params_sig = |r: &D2DRenderer| unsafe {
+        use windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams2;
+        r.dc.GetTextRenderingParams().ok().map(|p| {
+            let grid = p
+                .cast::<IDWriteRenderingParams2>()
+                .ok()
+                .map(|p2| p2.GetGridFitMode().0);
+            (
+                p.GetGamma().to_bits(),
+                p.GetEnhancedContrast().to_bits(),
+                p.GetClearTypeLevel().to_bits(),
+                p.GetPixelGeometry().0,
+                p.GetRenderingMode().0,
+                grid,
+            )
+        })
+    };
+    let current_params_ptr = |r: &D2DRenderer| unsafe {
+        r.dc.GetTextRenderingParams().map(|p| p.as_raw() as usize).unwrap_or(0)
+    };
+    let assert_default_dc_state = |r: &D2DRenderer,
+                                   default_sig: &Option<(u32, u32, u32, i32, i32, Option<i32>)>,
+                                   leaked_ptr: usize,
+                                   label: &str| {
+        assert_eq!(
+            unsafe { r.dc.GetTextAntialiasMode() },
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            "{label}: text antialias mode leaked"
+        );
+        assert_eq!(
+            current_params_sig(r),
+            *default_sig,
+            "{label}: text rendering params values leaked"
+        );
+        if leaked_ptr != 0 {
+            assert_ne!(
+                current_params_ptr(r),
+                leaked_ptr,
+                "{label}: text rendering params pointer still points to lyrics params"
+            );
+        }
+    };
+
+    r.begin_draw(Color::rgb(250, 250, 250));
+    let default_ptr = current_params_ptr(&r);
+    let default_sig = current_params_sig(&r);
+    assert_ne!(default_ptr, 0, "default text rendering params should be populated");
+    draw_sample_text(&mut r);
+    r.end_window_draw_and_present(0.0, true, 0);
+    let baseline = r.readback_backbuffer_bgra().expect("baseline readback").2;
+
+    for (aa_enabled, aa_mode, tag) in [
+        (true, d2d_renderer::LyricsAntialiasingMode::Balanced, "balanced"),
+        (false, d2d_renderer::LyricsAntialiasingMode::Low, "aliased"),
+    ] {
+        r.set_lyrics_antialiasing(aa_enabled, aa_mode);
+
+        // Confirm lyrics AA state genuinely differs from default UI params.
+        r.begin_draw(Color::rgb(250, 250, 250));
+        r.apply_lyrics_dc_aa_state();
+        let leaked_ptr = current_params_ptr(&r);
+        assert_ne!(leaked_ptr, default_ptr, "{tag}: expected distinct lyrics text params");
+        assert_ne!(
+            current_params_sig(&r),
+            default_sig,
+            "{tag}: expected distinct lyrics text params values"
+        );
+        draw_sample_text(&mut r);
+        r.end_window_draw_and_present(0.0, true, 0);
+        let lyrics_bgra = r.readback_backbuffer_bgra().expect("lyrics readback").2;
+        let diff_bytes = baseline
+            .iter()
+            .zip(lyrics_bgra.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff_bytes > 0, "{tag}: lyrics params should differ visually at 1.0x DPI");
+
+        // 1. end_soft_content and end_row_fx_bake must restore default UI AA state.
+        r.begin_draw(Color::rgb(250, 250, 250));
+        r.apply_lyrics_dc_aa_state();
+        let rect = RectF::new(24.0, 24.0, 220.0, 120.0);
+        assert!(r.begin_soft_content(rect, rect, &Matrix3x2::identity()));
+        r.draw_text(
+            "菜单文本",
+            RectF::new(32.0, 32.0, 160.0, 28.0),
+            13.0,
+            600,
+            Color::rgb(20, 20, 20),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.end_soft_content(rect, 12.0, 4.0, 1.0);
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after end_soft_content"));
+
+        r.apply_lyrics_dc_aa_state();
+        assert!(r.begin_row_fx_bake(0, 320.0, 56.0).is_some());
+        r.draw_text(
+            "歌曲行",
+            RectF::new(18.0, 18.0, 220.0, 28.0),
+            14.0,
+            500,
+            Color::rgb(20, 20, 20),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        r.end_row_fx_bake();
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after end_row_fx_bake"));
+        r.end_window_draw_and_present(0.0, true, 0);
+
+        // 2. resize (maximize/restore) must restore default UI AA state even if DC was polluted.
+        r.apply_lyrics_dc_aa_state();
+        r.resize(1366, 768, 1.0);
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after maximize resize"));
+        r.resize(1280, 720, 1.0);
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after restore resize"));
+
+        // 3. begin_draw and begin_draw_dirty must reset leaked DC state and match baseline pixels.
+        r.apply_lyrics_dc_aa_state();
+        r.begin_draw(Color::rgb(250, 250, 250));
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after begin_draw"));
+        draw_sample_text(&mut r);
+        r.end_window_draw_and_present(0.0, true, 0);
+        let after_begin_draw = r.readback_backbuffer_bgra().expect("begin_draw readback").2;
+        assert_eq!(after_begin_draw, baseline, "{tag}: begin_draw pixels must match baseline");
+
+        r.apply_lyrics_dc_aa_state();
+        assert!(r.begin_draw_dirty(Color::rgb(250, 250, 250), &DirtyFramePlan::full()));
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after begin_draw_dirty"));
+        draw_sample_text(&mut r);
+        r.end_window_draw_and_present(0.0, true, 0);
+        let after_dirty = r.readback_backbuffer_bgra().expect("dirty readback").2;
+        assert_eq!(after_dirty, baseline, "{tag}: begin_draw_dirty pixels must match baseline");
+    }
+
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
 fn sidebar_footer_identity_icons_and_theme_hover_proof() {
     use windows::core::w;
     let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("sb-footer-identity");

@@ -2571,10 +2571,8 @@ impl D2DRenderer {
 
             self.dc.SetTarget(&bmp);
             self.dc.SetDpi(dpi, dpi);
-            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            self.dc
-                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.default_text_params = self.dwrite.CreateRenderingParams().ok();
+            self.restore_default_dc_aa_state();
             self.target_bitmap = Some(bmp);
             Ok(())
         }
@@ -2681,6 +2679,8 @@ impl D2DRenderer {
             }
             return;
         }
+        let prev_w = self.width_px;
+        let prev_h = self.height_px;
         self.width_px = w;
         self.height_px = h;
         self.corner_cutout_geom = None;
@@ -2767,13 +2767,28 @@ impl D2DRenderer {
                     }
                 }
             }
-            let _ = self.swap_chain.ResizeBuffers(
+            if let Err(err) = self.swap_chain.ResizeBuffers(
                 self.swap_buffer_count,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 Default::default(),
-            );
+            ) {
+                crate::logger::warn(
+                    "d2d",
+                    &format!(
+                        "SwapChain ResizeBuffers({w}x{h}) 失败: {err:?}; 保持实际缓冲尺寸等待下次重建"
+                    ),
+                );
+                if let Ok(desc) = self.swap_chain.GetDesc1() {
+                    self.width_px = desc.Width.max(64);
+                    self.height_px = desc.Height.max(64);
+                } else {
+                    self.width_px = prev_w;
+                    self.height_px = prev_h;
+                }
+                self.invalidate_dirty_history_full();
+            }
             if let Some(ref dcomp) = self.dcomp_device {
                 let _ = dcomp.Commit();
             }
@@ -2991,6 +3006,7 @@ impl D2DRenderer {
         }
         unsafe {
             self.dc.BeginDraw();
+            self.restore_default_dc_aa_state();
             self.dc.SetTransform(&Matrix3x2::identity());
             self.dc.Clear(Some(&to_d2d_color(clear_color)));
         }
@@ -3095,6 +3111,7 @@ impl D2DRenderer {
 
         unsafe {
             self.dc.BeginDraw();
+            self.restore_default_dc_aa_state();
             if let Some(clip_px) = dirty_clip_opt {
                 let main_dpi = 96.0 * self.dpi_scale.max(1.0);
                 self.dc.SetDpi(96.0, 96.0);

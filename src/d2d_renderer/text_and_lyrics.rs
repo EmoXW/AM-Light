@@ -3692,7 +3692,7 @@ impl D2DRenderer {
         1.0
     }
 
-    pub fn end_active_lyrics_glow_slot(&mut self) {
+    fn restore_active_target_with_aa(&mut self, use_lyrics_aa: bool) {
         self.offscreen_base_scale = 1.0;
         unsafe {
             let restored = if let Some(main_tgt) = self.active_draw_target() {
@@ -3703,12 +3703,20 @@ impl D2DRenderer {
             } else {
                 false
             };
-            self.apply_lyrics_dc_aa_state();
+            if use_lyrics_aa {
+                self.apply_lyrics_dc_aa_state();
+            } else {
+                self.restore_default_dc_aa_state();
+            }
             self.dc.SetTransform(&Matrix3x2::identity());
             if restored {
                 self.resume_dirty_clip();
             }
         }
+    }
+
+    pub fn end_active_lyrics_glow_slot(&mut self) {
+        self.restore_active_target_with_aa(true);
     }
 
     /// Finishes Pass 1 emission capture and pre-bakes smooth dual-sigma `1.0x` (`96 DPI`) optical
@@ -4571,7 +4579,7 @@ impl D2DRenderer {
     }
 
     pub fn end_row_fx_bake(&mut self) {
-        self.end_active_lyrics_glow_slot();
+        self.restore_active_target_with_aa(false);
     }
 
     /// Draws what follows into a picture of its own until [`Self::end_soft_content`] puts it into
@@ -4597,7 +4605,7 @@ impl D2DRenderer {
 
     /// Shows the content since [`Self::begin_soft_content`], blurred and cut to its outline.
     pub fn end_soft_content(&mut self, rect: RectF, radius: f32, blur: f32, alpha: f32) {
-        self.end_active_lyrics_glow_slot();
+        self.restore_active_target_with_aa(false);
         if self.push_rounded_opacity_layer(rect, radius, alpha) {
             self.draw_fx_slot(&self.soft_content_slot, rect.x, rect.y, blur, 1.0);
             self.pop_layer();
