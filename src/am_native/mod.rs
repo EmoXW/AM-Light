@@ -8,9 +8,14 @@
 pub mod auth;
 pub mod cache;
 pub mod engine;
+pub mod fairplay_wire;
 pub mod fmp4;
 pub mod hls;
+pub mod identity;
+pub mod plist;
 pub mod queue;
+pub mod session_store;
+pub mod storefront;
 pub mod types;
 
 pub use auth::{NativeAuthBackend, NativeAuthCoordinator};
