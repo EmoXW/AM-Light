@@ -106,15 +106,14 @@ fn map_transport(error: NativeError, context: &str) -> NativeError {
     }
 }
 
-fn validate_apple_https_url(raw: &str, label: &str) -> Result<(), NativeError> {
+fn validate_https_url(raw: &str, label: &str) -> Result<(), NativeError> {
     let parsed = url::Url::parse(raw.trim())
         .map_err(|_| NativeError::Protocol(format!("invalid {label} URL")))?;
     if !parsed.scheme().eq_ignore_ascii_case("https") {
         return Err(NativeError::Protocol(format!("unexpected {label} scheme")));
     }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    if host != "apple.com" && !host.ends_with(".apple.com") {
-        return Err(NativeError::Protocol(format!("unexpected {label} host")));
+    if parsed.host_str().unwrap_or("").trim().is_empty() {
+        return Err(NativeError::Protocol(format!("invalid {label} host")));
     }
     Ok(())
 }
@@ -791,8 +790,8 @@ impl RuntimeStoreAuth {
             .ok_or_else(|| {
                 NativeError::Protocol("bag missing SAP setup endpoints".to_owned())
             })?;
-        validate_apple_https_url(&cert_url, "sign-sap-setup-cert")?;
-        validate_apple_https_url(&setup_url, "sign-sap-setup")?;
+        validate_https_url(&cert_url, "sign-sap-setup-cert")?;
+        validate_https_url(&setup_url, "sign-sap-setup")?;
 
         let mut headers = client.base_headers(
             None,
