@@ -338,6 +338,21 @@ const AES_SBOX: [u8; 256] = [
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ];
 
+#[derive(Clone, Copy)]
+struct StoreMatrixColumn {
+    source_byte: usize,
+    row_mask: u8,
+    column_map: [u8; 8],
+}
+
+#[derive(Clone, Copy)]
+struct StoreMatrixCodec {
+    #[allow(dead_code)]
+    offset: u8,
+    basis_offset: [u8; 8],
+    columns: [StoreMatrixColumn; 8],
+}
+
 const STORE_MATRIX_CODECS: [StoreMatrixCodec; 8] = [
     StoreMatrixCodec {
         offset: 22,

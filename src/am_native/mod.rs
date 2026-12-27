@@ -5,6 +5,7 @@
 //! over these types. All network/crypto/audio capabilities are expressed as
 //! testable interfaces so the live service can be verified separately.
 
+pub mod adi;
 pub mod auth;
 pub mod cache;
 pub mod engine;
@@ -13,8 +14,11 @@ pub mod fmp4;
 pub mod hls;
 pub mod identity;
 pub mod plist;
+pub mod provisioning;
 pub mod queue;
+pub mod sap;
 pub mod session_store;
+pub mod store_auth;
 pub mod storefront;
 pub mod types;
 

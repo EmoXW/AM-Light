@@ -4497,7 +4497,17 @@ mod tests {
     }
 
     fn request_path(url: &str) -> &str {
-        url.split('?').next().unwrap_or(url)
+        let url = url.split('?').next().unwrap_or(url);
+        match url.find("://") {
+            Some(index) => {
+                let after_scheme = &url[index + 3..];
+                match after_scheme.find('/') {
+                    Some(slash) => &after_scheme[slash..],
+                    None => "/",
+                }
+            }
+            None => url,
+        }
     }
 
     fn make_jwt(payload: &JsonValue) -> String {
@@ -4568,7 +4578,7 @@ mod tests {
 
         let direct = StoreUrlBag::parse(br#"{"authenticateAccount":"https://auth.example/x"}"#)
             .expect("direct bag parses");
-        assert_eq(
+        assert_eq!(
             direct.authenticate_account_url(),
             Some("https://auth.example/x"),
         );
@@ -4714,13 +4724,18 @@ mod tests {
                 "accepted expired JWT exp {exp}"
             );
         }
-        assert!(is_api_token_fresh(
+        assert!(!is_api_token_fresh(
             "opaque-token",
             now + 100.0,
             now,
             DEFAULT_TOKEN_EXPIRY_SKEW_SECS
         ));
-        assert!(!is_api_token_fresh("opaque-token", now + 100.0, now, 300.0));
+        assert!(is_api_token_fresh(
+            "opaque-token",
+            now + 400.0,
+            now,
+            DEFAULT_TOKEN_EXPIRY_SKEW_SECS
+        ));
         assert!(is_api_token_fresh("opaque-token", 0.0, now, 300.0));
         assert!(is_api_token_fresh("opaque-token", now + 0.5, now, -100.0));
         assert!(!is_api_token_fresh("opaque-token", now, now, -100.0));
@@ -6166,7 +6181,7 @@ mod tests {
                 ))
             },
         ));
-        let client = StoreAuthClient::new(Arc::clone(&http))
+        let client = StoreAuthClient::new(Arc::clone(&http) as Arc<dyn StoreHttp>)
             .with_clock(clock)
             .with_device_crypto(Arc::new(FakeCrypto))
             .with_signer(Arc::new(RecordingSigner::default()));
@@ -6296,7 +6311,7 @@ mod tests {
                 ))
             },
         ));
-        let client = StoreAuthClient::new(Arc::clone(&http))
+        let client = StoreAuthClient::new(Arc::clone(&http) as Arc<dyn StoreHttp>)
             .with_clock(clock)
             .with_device_crypto(Arc::new(FakeCrypto))
             .with_signer(Arc::new(RecordingSigner::default()));
