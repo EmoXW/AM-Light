@@ -113,6 +113,8 @@ pub mod spotify_player;
 #[cfg(target_os = "windows")]
 pub mod visualizers;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
+pub mod am_native;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod web_am_player;
 
 /// 3-tier visual rendering optimization profile (`Lossless` / `Balanced` / `Eco`).
