@@ -47,6 +47,12 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 base64 = "0.22"
 aes = "0.8"
 sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+subtle = "2"
+num-bigint = "0.4"
+num-traits = "0.2"
+getrandom = "0.2"
 zeroize = "1"
 percent-encoding = { version = "2.3", optional = true }
 url = { version = "2", optional = true }
