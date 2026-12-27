@@ -22,15 +22,19 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+    D2D1_LAYER_PARAMETERS,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteFactory2, IDWriteFontFace, IDWriteInlineObject,
+    IDWriteFactory, IDWriteFactory2, IDWriteFontFace, IDWriteFontFace4, IDWriteInlineObject,
     IDWritePixelSnapping_Impl, IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
-    DWRITE_FONT_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+    DWRITE_FONT_METRICS, DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE,
+    DWRITE_GLYPH_IMAGE_FORMATS_JPEG, DWRITE_GLYPH_IMAGE_FORMATS_PNG,
+    DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8, DWRITE_GLYPH_IMAGE_FORMATS_SVG,
+    DWRITE_GLYPH_IMAGE_FORMATS_TIFF, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
     DWRITE_HIT_TEST_METRICS, DWRITE_MATRIX, DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_STRIKETHROUGH, DWRITE_UNDERLINE,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 /// An atomic grapheme/ligature cluster within a [`ShapedGlyphRun`].
 ///
@@ -254,6 +258,23 @@ pub fn build_clusters_from_map(
     out
 }
 
+/// The formats of glyphs that are pictures or drawings of their own, not coloured outlines.
+const PICTURES: i32 = DWRITE_GLYPH_IMAGE_FORMATS_SVG.0
+    | DWRITE_GLYPH_IMAGE_FORMATS_PNG.0
+    | DWRITE_GLYPH_IMAGE_FORMATS_JPEG.0
+    | DWRITE_GLYPH_IMAGE_FORMATS_TIFF.0
+    | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8.0
+    | DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE.0;
+
+fn has_pictures(face: &IDWriteFontFace4) -> bool {
+    unsafe { face.GetGlyphImageFormats2() }.0 & PICTURES != 0
+}
+
+fn is_picture(face: &IDWriteFontFace4, glyph: u16) -> bool {
+    // Of any size: the pictures are scaled to the text.
+    unsafe { face.GetGlyphImageFormats(glyph, 0, u32::MAX) }.is_ok_and(|f| f.0 & PICTURES != 0)
+}
+
 #[inline]
 unsafe fn borrow_font_face(font_face: &IDWriteFontFace) -> ManuallyDrop<Option<IDWriteFontFace>> {
     // SAFETY: `IDWriteFontFace` is a transparent non-null COM interface wrapper; borrowing it
@@ -428,6 +449,16 @@ impl IDWriteTextRenderer_Impl for GlyphCollector_Impl {
                 clusters,
             };
 
+            // An emoji font may hold pictures instead of coloured outlines: `TranslateColorGlyphRun`
+            // knows nothing of those, and drawn as outlines they are blank.
+            if let Some(face) = shaped.font_face.cast::<IDWriteFontFace4>().ok().filter(has_pictures) {
+                for c_idx in 0..shaped.clusters.len() {
+                    let glyphs = &shaped.glyph_ids[shaped.clusters[c_idx].glyph_range.clone()];
+                    shaped.clusters[c_idx].is_color_glyph =
+                        glyphs.iter().any(|glyph| is_picture(&face, *glyph));
+                }
+            }
+
             // Fast run-level color-font probe: non-emoji runs return DWRITE_E_NOCOLOR once with
             // zero per-cluster calls. Only color runs inspect individual clusters.
             if let Some(ref f2) = self.dwrite2 {
@@ -457,7 +488,7 @@ impl IDWriteTextRenderer_Impl for GlyphCollector_Impl {
                                     0,
                                 )
                                 .is_ok();
-                            shaped.clusters[c_idx].is_color_glyph = is_color;
+                            shaped.clusters[c_idx].is_color_glyph |= is_color;
                         }
                     }
                 }
@@ -633,15 +664,26 @@ pub fn draw_color_glyph_cluster(
                         hi_y = hi_y.max(m.top + m.height);
                     }
                     if lo_x.is_finite() && hi_x > lo_x {
-                        rt.PushAxisAlignedClip(
-                            &D2D_RECT_F {
-                                left: lo_x - pad_x,
-                                top: lo_y - pad_y,
-                                right: hi_x + pad_x,
-                                bottom: hi_y + pad_y,
-                            },
-                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        );
+                        let bounds = D2D_RECT_F {
+                            left: lo_x - pad_x,
+                            top: lo_y - pad_y,
+                            right: hi_x + pad_x,
+                            bottom: hi_y + pad_y,
+                        };
+                        rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        // Pictures do not take the opacity of the brush.
+                        let faded = a_mul < 0.99
+                            && run.font_face.cast::<IDWriteFontFace4>().is_ok_and(|f| has_pictures(&f));
+                        if faded {
+                            let layer = D2D1_LAYER_PARAMETERS {
+                                contentBounds: bounds,
+                                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                maskTransform: Matrix3x2::identity(),
+                                opacity: a_mul,
+                                ..Default::default()
+                            };
+                            rt.PushLayer(&layer, None);
+                        }
                         rt.DrawTextLayout(
                             Vector2 {
                                 X: line_origin.0,
@@ -652,6 +694,9 @@ pub fn draw_color_glyph_cluster(
                             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
                                 | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
                         );
+                        if faded {
+                            rt.PopLayer();
+                        }
                         rt.PopAxisAlignedClip();
                         return;
                     }
