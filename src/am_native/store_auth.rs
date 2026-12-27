@@ -755,12 +755,16 @@ impl ReqwestStoreHttp {
         let follow = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            .http1_only()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(map_reqwest_send_error)?;
         let no_redirect = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            .http1_only()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(map_reqwest_send_error)?;
