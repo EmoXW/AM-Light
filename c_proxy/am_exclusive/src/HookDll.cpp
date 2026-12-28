@@ -19,7 +19,6 @@
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
 #include "AudioFormatPolicy.h"
-#include "ApplePrivateOffsets.h"
 #include "LosslessQualityLock.h"
 #include "LosslessQualityPolicy.h"
 #include "UiPlaybackState.h"
@@ -32,19 +31,20 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <condition_variable>
 #include <cmath>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <deque>
+#include <iomanip>
 #include <mutex>
 #include <memory>
 #include <new>
 #include <numbers>
+#include <sstream>
 #include <string>
-#include <string_view>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -52,82 +52,10 @@
 namespace {
 
 HMODULE g_module{};
-std::wstring g_iniPath;
-std::wstring g_logPath;
+std::filesystem::path g_iniPath;
+std::filesystem::path g_logPath;
 std::mutex g_logMutex;
 std::mutex g_faultLogMutex;
-
-std::wstring PathDirName(const std::wstring& path) {
-    const auto pos = path.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? std::wstring{} : path.substr(0, pos);
-}
-
-std::wstring PathFileName(std::wstring_view path) {
-    const auto pos = path.find_last_of(L"\\/");
-    return std::wstring(pos == std::wstring_view::npos ? path : path.substr(pos + 1));
-}
-
-std::wstring PathJoin(const std::wstring& dir, const wchar_t* leaf) {
-    if (dir.empty()) return leaf ? std::wstring(leaf) : std::wstring{};
-    std::wstring out = dir;
-    if (out.back() != L'\\' && out.back() != L'/') out.push_back(L'\\');
-    if (leaf) out.append(leaf);
-    return out;
-}
-
-struct WideOut {
-    std::wstring buf;
-    bool hexMode{false};
-
-    WideOut& operator<<(const wchar_t* s) {
-        if (s) buf.append(s);
-        return *this;
-    }
-    WideOut& operator<<(const std::wstring& s) {
-        buf.append(s);
-        return *this;
-    }
-    WideOut& operator<<(std::wstring_view s) {
-        buf.append(s);
-        return *this;
-    }
-    WideOut& operator<<(wchar_t ch) {
-        buf.push_back(ch);
-        return *this;
-    }
-    WideOut& operator<<(bool v) {
-        buf.push_back(v ? L'1' : L'0');
-        return *this;
-    }
-    WideOut& operator<<(double v) {
-        wchar_t tmp[64]{};
-        std::swprintf(tmp, std::size(tmp), L"%.12g", v);
-        buf.append(tmp);
-        return *this;
-    }
-    template <typename T, std::enable_if_t<std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, wchar_t>, int> = 0>
-    WideOut& operator<<(T v) {
-        wchar_t tmp[64]{};
-        if (hexMode) {
-            std::swprintf(tmp, std::size(tmp), L"%llx",
-                          static_cast<unsigned long long>(static_cast<std::make_unsigned_t<T>>(v)));
-        } else if constexpr (std::is_signed_v<T>) {
-            std::swprintf(tmp, std::size(tmp), L"%lld", static_cast<long long>(v));
-        } else {
-            std::swprintf(tmp, std::size(tmp), L"%llu", static_cast<unsigned long long>(v));
-        }
-        buf.append(tmp);
-        return *this;
-    }
-    struct HexTag {};
-    struct DecTag {};
-    WideOut& operator<<(HexTag) { hexMode = true; return *this; }
-    WideOut& operator<<(DecTag) { hexMode = false; return *this; }
-    const std::wstring& str() const { return buf; }
-};
-
-constexpr WideOut::HexTag kHex{};
-constexpr WideOut::DecTag kDec{};
 
 using CoCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
 using EnumAudioEndpointsFn = HRESULT(STDMETHODCALLTYPE*)(IMMDeviceEnumerator*, EDataFlow, DWORD, IMMDeviceCollection**);
@@ -222,6 +150,27 @@ using AudioUnitInitializeFn = AppleOSStatus(__cdecl*)(void*);
 using AudioUnitUninitializeFn = AppleOSStatus(__cdecl*)(void*);
 using AudioUnitRenderFn = AppleOSStatus(__cdecl*)(
     void*, std::uint32_t*, const void*, std::uint32_t, std::uint32_t, void*);
+
+using AudioQueueNewOutputFn = AppleOSStatus(__cdecl*)(
+    const AudioStreamBasicDescription*, void*, void*, void*, void*, std::uint32_t, void**);
+using AudioQueueSetPropertyFn = AppleOSStatus(__cdecl*)(
+    void*, std::uint32_t, const void*, std::uint32_t);
+using AudioQueueGetPropertyFn = AppleOSStatus(__cdecl*)(
+    void*, std::uint32_t, void*, std::uint32_t*);
+using AudioQueueEnqueueBufferWithParametersFn = AppleOSStatus(__cdecl*)(
+    void*, void*, std::uint32_t, const AppleAudioStreamPacketDescription*,
+    std::uint32_t, std::uint32_t, std::uint32_t, const void*,
+    const AppleAudioTimeStamp*, AppleAudioTimeStamp*);
+using AudioQueuePrimeFn = AppleOSStatus(__cdecl*)(void*, std::uint32_t, std::uint32_t*);
+using AudioQueueStartFn = AppleOSStatus(__cdecl*)(void*, const AppleAudioTimeStamp*);
+using AudioQueuePauseFn = AppleOSStatus(__cdecl*)(void*);
+using AudioQueueStopFn = AppleOSStatus(__cdecl*)(void*, std::uint8_t);
+using AudioQueueResetFn = AppleOSStatus(__cdecl*)(void*);
+using AudioQueueDisposeFn = AppleOSStatus(__cdecl*)(void*, std::uint8_t);
+using AudioQueueGetCurrentTimeFn = AppleOSStatus(__cdecl*)(
+    void*, void*, AppleAudioTimeStamp*, std::uint8_t*);
+using AudioQueueDeviceGetCurrentTimeFn = AppleOSStatus(__cdecl*)(
+    void*, AppleAudioTimeStamp*);
 using AVCFSetPreferredMaximumSampleRateFn = void(__cdecl*)(void*, double);
 using AVCFSetVariantPreferencesFn = void(__cdecl*)(void*, std::uint32_t);
 using FigAlternateEligibleLosslessFilterCreateFn = AppleOSStatus(__cdecl*)(
@@ -294,6 +243,20 @@ AudioOutputUnitStartFn g_v2OriginalAudioOutputUnitStart{};
 AudioOutputUnitStopFn g_v2OriginalAudioOutputUnitStop{};
 AudioUnitInitializeFn g_v2OriginalAudioUnitInitialize{};
 AudioUnitUninitializeFn g_v2OriginalAudioUnitUninitialize{};
+AudioQueueNewOutputFn g_v2OriginalAudioQueueNewOutput{};
+AudioQueueSetPropertyFn g_v2OriginalAudioQueueSetProperty{};
+AudioQueueGetPropertyFn g_v2OriginalAudioQueueGetProperty{};
+AudioQueueEnqueueBufferWithParametersFn g_v2OriginalAudioQueueEnqueueWithParams{};
+AudioQueuePrimeFn g_v2OriginalAudioQueuePrime{};
+AudioQueueStartFn g_v2OriginalAudioQueueStart{};
+AudioQueuePauseFn g_v2OriginalAudioQueuePause{};
+AudioQueueStopFn g_v2OriginalAudioQueueStop{};
+AudioQueueResetFn g_v2OriginalAudioQueueReset{};
+AudioQueueDisposeFn g_v2OriginalAudioQueueDispose{};
+AudioQueueGetCurrentTimeFn g_v2OriginalAudioQueueGetCurrentTime{};
+AudioQueueDeviceGetCurrentTimeFn g_v2OriginalAudioQueueDeviceGetCurrentTime{};
+thread_local std::uint32_t g_tlsInAudioQueueNewOutput{};
+thread_local void* g_tlsAudioQueueNewConverter{};
 std::atomic<bool> g_audioCoreV2HooksInstalled{};
 // Diagnostic-only native acquisition trace. It is disabled by default and is
 // intentionally independent of the UI/audio-core gate. When enabled, the v2
@@ -332,6 +295,8 @@ struct LocalPcmQueue {
     std::size_t hardMaximumBytes{512ULL * 1024ULL * 1024ULL};
     bool active{};
     bool abandoned{};
+    bool pendingReset{};
+    std::uint64_t resetEpoch{};
     std::uint64_t writeEpoch{};
     std::uint64_t capturedFrames{};
     std::uint64_t consumedFrames{};
@@ -414,21 +379,79 @@ struct LocalPcmQueue {
         return copiedBytes == requestedBytes;
     }
 
-    void FlushForSeek() {
+    enum class InputResetAction {
+        None,
+        DiscardStaleRace,
+        CommitSeekAndAccept,
+    };
+
+    bool IsActive() {
         std::lock_guard lock(mutex);
-        ++writeEpoch;
-        readOffset = 0;
-        writeOffset = 0;
-        sizeBytes = 0;
-        active = true;
-        abandoned = false;
-        spaceAvailable.notify_all();
+        return active;
     }
+
+    bool HasPendingReset() {
+        std::lock_guard lock(mutex);
+        return pendingReset;
+    }
+
+    std::uint64_t ResetEpoch() {
+        std::lock_guard lock(mutex);
+        return resetEpoch;
+    }
+
+    // Defer classification of the first local AudioConverterReset: natural EOF
+    // immediately follows Reset with Dispose (which clears pendingReset and
+    // drains/seals the terminal tail), whereas local seek/reuse either issues a
+    // second Reset or feeds new PCM into the same converter. Preserves `active`
+    // so an inactive prefetched queue is never prematurely promoted.
+    bool BeginOrEscalateReset() {
+        std::lock_guard lock(mutex);
+        ++resetEpoch;
+        if (pendingReset) {
+            pendingReset = false;
+            ++writeEpoch;
+            readOffset = 0;
+            writeOffset = 0;
+            sizeBytes = 0;
+            abandoned = false;
+            spaceAvailable.notify_all();
+            return true;
+        }
+        pendingReset = true;
+        return false;
+    }
+
+    InputResetAction OnNewInputCandidate(std::uint64_t preInputResetEpoch) {
+        std::lock_guard lock(mutex);
+        if (abandoned || resetEpoch != preInputResetEpoch) {
+            return InputResetAction::DiscardStaleRace;
+        }
+        if (pendingReset) {
+            pendingReset = false;
+            ++writeEpoch;
+            readOffset = 0;
+            writeOffset = 0;
+            sizeBytes = 0;
+            abandoned = false;
+            spaceAvailable.notify_all();
+            return InputResetAction::CommitSeekAndAccept;
+        }
+        return InputResetAction::None;
+    }
+
+    void ClearPendingResetForEof() {
+        std::lock_guard lock(mutex);
+        pendingReset = false;
+    }
+
     void Abandon() {
         std::lock_guard lock(mutex);
         ++writeEpoch;
+        ++resetEpoch;
         active = false;
         abandoned = true;
+        pendingReset = false;
         readOffset = 0;
         writeOffset = 0;
         sizeBytes = 0;
@@ -947,9 +970,10 @@ std::wstring GuidText(REFGUID guid) {
 }
 
 std::wstring HResultText(HRESULT hr) {
-    wchar_t out[24]{};
-    std::swprintf(out, std::size(out), L"0x%08lX", static_cast<unsigned long>(hr));
-    return out;
+    std::wostringstream out;
+    out << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0')
+        << static_cast<unsigned long>(hr);
+    return out.str();
 }
 
 std::wstring AddressLocation(void* address) {
@@ -964,9 +988,10 @@ std::wstring AddressLocation(void* address) {
     GetModuleFileNameW(module, modulePath, static_cast<DWORD>(std::size(modulePath)));
     const auto rva = reinterpret_cast<std::uintptr_t>(address) -
         reinterpret_cast<std::uintptr_t>(module);
-    wchar_t rvaBuf[32]{};
-    std::swprintf(rvaBuf, std::size(rvaBuf), L"+0x%llX", static_cast<unsigned long long>(rva));
-    return PathFileName(modulePath) + rvaBuf;
+    std::wostringstream out;
+    out << std::filesystem::path(modulePath).filename().wstring() << L"+0x"
+        << std::hex << std::uppercase << rva;
+    return out.str();
 }
 
 void Log(const std::wstring& message);
@@ -974,16 +999,13 @@ void Log(const std::wstring& message);
 void Log(const std::wstring& message) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
-    wchar_t prefix[128]{};
-    std::swprintf(prefix, std::size(prefix),
-                  L"%04u-%02u-%02uT%02u:%02u:%02u.%03u pid=%lu tid=%lu ",
-                  now.wYear, now.wMonth, now.wDay, now.wHour,
-                  now.wMinute, now.wSecond, now.wMilliseconds,
-                  static_cast<unsigned long>(GetCurrentProcessId()),
-                  static_cast<unsigned long>(GetCurrentThreadId()));
-    std::wstring line(prefix);
-    line += message;
-    ammod::logging::AppendWideLine(g_logPath, g_logMutex, line, 8ull * 1024ull * 1024ull, 2);
+    std::wostringstream line;
+    line << std::setfill(L'0') << std::setw(4) << now.wYear << L'-' << std::setw(2) << now.wMonth
+         << L'-' << std::setw(2) << now.wDay << L'T' << std::setw(2) << now.wHour << L':'
+         << std::setw(2) << now.wMinute << L':' << std::setw(2) << now.wSecond << L'.'
+         << std::setw(3) << now.wMilliseconds << L" pid=" << GetCurrentProcessId()
+         << L" tid=" << GetCurrentThreadId() << L" " << message;
+    ammod::logging::AppendWideLine(g_logPath, g_logMutex, line.str(), 8ull * 1024ull * 1024ull, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -992,8 +1014,8 @@ void Log(const std::wstring& message) {
 // teardown/EOF race without asking for a second reproduction. The dump is a
 // bounded, self-contained snapshot: build/host identity, fault stack, sink and
 // runtime state, plus the main log tail as local context.
-std::wstring FaultLogPath() {
-    return PathJoin(PathDirName(g_logPath), L"am-exclusive-faults.log");
+std::filesystem::path FaultLogPath() {
+    return g_logPath.parent_path() / L"am-exclusive-faults.log";
 }
 
 std::wstring WidenAnsi(std::string_view text) {
@@ -1045,30 +1067,18 @@ std::wstring FaultStackText() {
 }
 
 std::wstring MainLogTailText(std::size_t maxBytes) {
-    if (g_logPath.empty() || maxBytes == 0) return {};
-    HANDLE h = CreateFileW(g_logPath.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return {};
-    LARGE_INTEGER fileSize{};
-    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart <= 0) {
-        CloseHandle(h);
-        return {};
-    }
-    const auto size = static_cast<std::uint64_t>(fileSize.QuadPart);
-    const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(maxBytes, size));
-    LARGE_INTEGER offset{};
-    offset.QuadPart = static_cast<LONGLONG>(size - length);
-    if (!SetFilePointerEx(h, offset, nullptr, FILE_BEGIN)) {
-        CloseHandle(h);
-        return {};
-    }
+    std::ifstream stream(g_logPath, std::ios::binary);
+    if (!stream) return {};
+    stream.seekg(0, std::ios::end);
+    const auto end = stream.tellg();
+    if (end < 0) return {};
+    const auto size = static_cast<std::size_t>(end);
+    if (size == 0) return {};
+    const auto length = std::min(maxBytes, size);
+    stream.seekg(static_cast<std::streamoff>(size - length));
     std::string bytes(length, '\0');
-    DWORD readBytes = 0;
-    const BOOL ok = ReadFile(h, bytes.data(), static_cast<DWORD>(length), &readBytes, nullptr);
-    CloseHandle(h);
-    if (!ok || readBytes == 0) return {};
-    bytes.resize(static_cast<std::size_t>(readBytes));
+    stream.read(bytes.data(), static_cast<std::streamsize>(length));
+    bytes.resize(static_cast<std::size_t>(stream.gcount()));
     return Utf8ToWide(bytes);
 }
 
@@ -1101,7 +1111,7 @@ bool WriteFaultDump(const ammod::audio_v2::AudioCoreRuntimeEventSnapshot& snapsh
     wchar_t image[MAX_PATH]{};
     GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
 
-    WideOut text;
+    std::wostringstream text;
     text << L"=== AMExclusive fault dump ===\n";
     text << L"time=" << LocalTimestampText()
          << L" pid=" << GetCurrentProcessId()
@@ -1189,7 +1199,7 @@ bool ReadBool(const wchar_t* key, bool fallback) {
 
 std::wstring FormatText(const WAVEFORMATEX* format) {
     if (!format) return L"format=null";
-    WideOut out;
+    std::wostringstream out;
     out << L"tag=" << format->wFormatTag << L" rate=" << format->nSamplesPerSec
         << L" channels=" << format->nChannels << L" bits=" << format->wBitsPerSample
         << L" blockAlign=" << format->nBlockAlign << L" avgBps=" << format->nAvgBytesPerSec
@@ -1198,7 +1208,7 @@ std::wstring FormatText(const WAVEFORMATEX* format) {
         format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format);
         out << L" validBits=" << ext->Samples.wValidBitsPerSample << L" channelMask=0x"
-            << kHex << ext->dwChannelMask << kDec << L" subFormat=" << GuidText(ext->SubFormat);
+            << std::hex << ext->dwChannelMask << L" subFormat=" << GuidText(ext->SubFormat);
     }
     return out.str();
 }
@@ -1211,21 +1221,18 @@ std::wstring AppleFormatIdText(std::uint32_t formatId) {
         printable[index] = static_cast<wchar_t>(byte);
         allPrintable = allPrintable && byte >= 0x20 && byte <= 0x7e;
     }
-    wchar_t out[32]{};
-    if (allPrintable) {
-        std::swprintf(out, std::size(out), L"0x%08X ('%ls')", formatId, printable);
-    } else {
-        std::swprintf(out, std::size(out), L"0x%08X", formatId);
-    }
-    return out;
+    std::wostringstream out;
+    out << L"0x" << std::uppercase << std::hex << std::setw(8) << std::setfill(L'0') << formatId;
+    if (allPrintable) out << L" ('" << printable << L"')";
+    return out.str();
 }
 
 std::wstring AppleFormatText(const AudioStreamBasicDescription* format) {
     if (!format) return L"asbd=null";
-    WideOut out;
-    out << L"rate=" << format->mSampleRate
+    std::wostringstream out;
+    out << std::setprecision(12) << L"rate=" << format->mSampleRate
         << L" formatId=" << AppleFormatIdText(format->mFormatID)
-        << L" flags=0x" << kHex << format->mFormatFlags << kDec
+        << L" flags=0x" << std::hex << format->mFormatFlags << std::dec
         << L" bytesPerPacket=" << format->mBytesPerPacket
         << L" framesPerPacket=" << format->mFramesPerPacket
         << L" bytesPerFrame=" << format->mBytesPerFrame
@@ -1365,8 +1372,8 @@ std::wstring NativeTraceScalarText(const void* data, std::uint32_t dataSize) {
     }
     std::uint64_t value{};
     if (!CopyNativeTraceScalar(data, dataSize, value)) return {};
-    WideOut text;
-    text << L" scalar=0x" << kHex << value << kDec;
+    std::wostringstream text;
+    text << L" scalar=0x" << std::hex << value << std::dec;
     return text.str();
 }
 
@@ -1652,10 +1659,10 @@ void __cdecl HookAVCFSetVariantPreferences(void* playerItem, std::uint32_t prefe
     const std::uint32_t effective = StrictLosslessRequested()
         ? ((preferences | 0x8u) & ~0x3u) : preferences;
     g_lastVariantPreferences.store(effective, std::memory_order_release);
-    WideOut requestedValue;
-    requestedValue << kHex << preferences;
-    WideOut effectiveValue;
-    effectiveValue << kHex << effective;
+    std::wostringstream requestedValue;
+    requestedValue << std::hex << preferences;
+    std::wostringstream effectiveValue;
+    effectiveValue << std::hex << effective;
     Log(L"AVCFPlayerItemSetVariantPreferences playerItem=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(playerItem)) +
         L" requested=0x" + requestedValue.str() + L" effective=0x" +
@@ -1723,14 +1730,20 @@ std::uint32_t ReadBigEndianU32(const std::uint8_t* bytes) {
 bool ParseAlacSpecificConfig(const void* data, std::uint32_t dataSize,
                              std::uint32_t& bitDepth, std::uint32_t& channels,
                              std::uint32_t& sampleRate, std::uint32_t& configOffset) {
-    namespace offsets = ammod::apple_private::alac_cookie;
-    if (!data || dataSize < offsets::kConfigBytes) return false;
+    // Public ALACSpecificConfig wire format (24-byte big-endian struct, bare or
+    // preceded by 1 or 2 12-byte MP4 atom headers; see ALACMagicCookieDescription.txt).
+    constexpr std::array<std::uint32_t, 3> kCandidateOffsets{0, 12, 24};
+    constexpr std::uint32_t kConfigBytes = 24;
+    constexpr std::uint32_t kBitDepthOffset = 5;
+    constexpr std::uint32_t kChannelsOffset = 9;
+    constexpr std::uint32_t kSampleRateOffset = 20;
+    if (!data || dataSize < kConfigBytes) return false;
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    for (const auto offset : offsets::kCandidateOffsets) {
-        if (offset + offsets::kConfigBytes > dataSize) continue;
-        const auto candidateBits = static_cast<std::uint32_t>(bytes[offset + offsets::kBitDepth]);
-        const auto candidateChannels = static_cast<std::uint32_t>(bytes[offset + offsets::kChannels]);
-        const auto candidateRate = ReadBigEndianU32(bytes + offset + offsets::kSampleRate);
+    for (const auto offset : kCandidateOffsets) {
+        if (offset + kConfigBytes > dataSize) continue;
+        const auto candidateBits = static_cast<std::uint32_t>(bytes[offset + kBitDepthOffset]);
+        const auto candidateChannels = static_cast<std::uint32_t>(bytes[offset + kChannelsOffset]);
+        const auto candidateRate = ReadBigEndianU32(bytes + offset + kSampleRateOffset);
         if ((candidateBits == 16 || candidateBits == 24 ||
              candidateBits == 32) && candidateChannels > 0 && candidateChannels <= 8 &&
             candidateRate >= 8000 && candidateRate <= 768000) {
@@ -1820,15 +1833,14 @@ void ObserveAudioConverterProperty(const wchar_t* operation, void* converter,
             }
         } else {
             message += L" alacConfig=unrecognized";
-            std::wstring hex = L" cookieHex=";
+            std::wostringstream hex;
+            hex << L" cookieHex=" << std::hex << std::setfill(L'0');
             const auto* bytes = static_cast<const std::uint8_t*>(data);
             const auto captured = std::min<std::uint32_t>(dataSize, 64);
             for (std::uint32_t index = 0; index < captured; ++index) {
-                wchar_t b[4]{};
-                std::swprintf(b, std::size(b), L"%02x", static_cast<unsigned>(bytes[index]));
-                hex += b;
+                hex << std::setw(2) << static_cast<unsigned>(bytes[index]);
             }
-            message += hex;
+            message += hex.str();
         }
     }
     Log(message);
@@ -1937,10 +1949,10 @@ DWORD WINAPI QualityLockHookLoop(void*) {
     while (!InstallQualityLockHooks()) {
         ammod::quality::SetEnabled(false);
         if (ammod::quality::Unavailable()) {
-            // The loaded CoreMedia image is not the verified build; the raw-RVA
-            // quality hook must never be written into it. Leave the policy off
-            // for the life of this process instead of retrying forever.
-            Log(L"Quality lock permanently disabled for this process: unverified CoreMedia build");
+            // CoreMedia lacked required named exports or failed the install-time
+            // behavioral self-test. Leave the quality lock permanently off for
+            // this process instead of retrying forever.
+            Log(L"Quality lock permanently disabled for this process: CoreMedia named-export self-test unavailable");
             return 0;
         }
         Sleep(250);
@@ -2000,9 +2012,9 @@ void LogDefaultEndpointEnvironment(ERole role, const wchar_t* roleName) {
         periodHr = client->GetDevicePeriod(&defaultPeriod, &minimumPeriod);
     }
 
-    WideOut snapshot;
+    std::wostringstream snapshot;
     snapshot << L"environment defaultEndpoint role=" << roleName
-             << L" state=0x" << kHex << state << kDec
+             << L" state=0x" << std::hex << state << std::dec
              << L" id=" << id << L" name=" << name
              << L" activate=" << HResultText(activateHr)
              << L" mixResult=" << HResultText(mixHr)
@@ -2180,7 +2192,7 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
         const bool sourceMappingExact = snapshot.sourceMappingExact;
         const bool converted = snapshot.converting || !sourceMappingExact;
         const auto describe = [](const ammod::audio_v2::PcmFormat& pcm) {
-            WideOut text;
+            std::wostringstream text;
             text << pcm.validBits << (pcm.encoding == ammod::audio_v2::PcmEncoding::IeeeFloat
                 ? L"-bit float / " : L"-bit / ")
                  << (static_cast<double>(pcm.sampleRate) / 1000.0) << L" kHz";
@@ -2481,7 +2493,8 @@ bool ConvertV2LocalToCanonical(const LocalPcmQueue& queue, const BYTE* raw,
 }
 
 bool DrainV2LocalQueue(void* converter, const std::shared_ptr<LocalPcmQueue>& queue) {
-    if (!converter || !queue || !queue->active || !g_audioCoreRuntime.IsConverterBound(converter)) {
+    if (!converter || !queue || !queue->IsActive() || queue->HasPendingReset() ||
+        !g_audioCoreRuntime.IsConverterBound(converter)) {
         return false;
     }
     thread_local std::array<BYTE, ammod::audio_v2::kMaxBlockFrames * 8u> raw{};
@@ -2563,6 +2576,11 @@ AppleOSStatus __cdecl HookV2AudioConverterNew(const AudioStreamBasicDescription*
             AppleFormatText(destination) + L"}");
     }
     if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+        if (g_tlsInAudioQueueNewOutput != 0 && source &&
+            source->mFormatID != 0x6C70636Du) {
+            g_tlsAudioQueueNewConverter = *converter;
+        }
+        g_audioCoreRuntime.BindConverterToCurrentAq(*converter);
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
         (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
@@ -2602,6 +2620,11 @@ AppleOSStatus __cdecl HookV2AudioConverterNewSpecific(
             AppleFormatText(destination) + L"}");
     }
     if (result == 0 && converter && *converter && g_audioCoreRuntime.UiEnabled()) {
+        if (g_tlsInAudioQueueNewOutput != 0 && source &&
+            source->mFormatID != 0x6C70636Du) {
+            g_tlsAudioQueueNewConverter = *converter;
+        }
+        g_audioCoreRuntime.BindConverterToCurrentAq(*converter);
         ObserveDecodedSourceFormat(source, destination, *converter, _ReturnAddress());
         (void)CreateV2LocalQueue(*converter, source, destination);
         const auto sourceView = ApplePcmFormatViewFromAsbd(source);
@@ -2622,13 +2645,18 @@ AppleOSStatus __cdecl HookV2AudioConverterNewSpecific(
     return result;
 }
 
+// CoreAudio AudioConverter FourCC property IDs.
+constexpr std::uint32_t kAudioConverterPropertyCursor = 0x63706563u; // 'cpec'
+constexpr std::uint32_t kAudioConverterPropertyCurrentInputDescription = 0x61636964u; // 'acid'
+constexpr std::uint32_t kAudioConverterPropertyCurrentOutputDescription = 0x61636F64u; // 'acod'
+
 AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                                                       std::uint32_t propertyId,
                                                       std::uint32_t dataSize,
                                                       const void* data) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioConverterSetProperty ? g_v2OriginalAudioConverterSetProperty(converter, propertyId, dataSize, data) : -1;
     const bool serializedCursorUpdate = propertyId ==
-        ammod::apple_private::audio_converter_property::kCursor &&
+        kAudioConverterPropertyCursor &&
         g_nativeP0Puller.Tracks(converter);
     std::unique_lock<std::mutex> p0PropertyLock;
     if (serializedCursorUpdate) p0PropertyLock = std::unique_lock<std::mutex>(g_p0FillMutex);
@@ -2649,6 +2677,9 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
             CaptureCurrentStackText(2, 6));
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
+        if (propertyId == 0x646D6763u) { // 'dmgc'
+            g_audioCoreRuntime.BindConverterToCurrentAq(converter);
+        }
         ObserveAudioConverterProperty(L"SetProperty", converter, propertyId, data, dataSize,
                                       result);
         constexpr std::uint32_t decompressionMagicCookie = 0x646D6763; // 'dmgc'
@@ -2675,9 +2706,9 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                     std::uint32_t sourceSize = sizeof(refreshedSource);
                     std::uint32_t destinationSize = sizeof(refreshedDestination);
                     const auto sourceResult = g_v2OriginalAudioConverterGetProperty(
-                        converter, ammod::apple_private::audio_converter_property::kCurrentInputDescription, &sourceSize, &refreshedSource);
+                        converter, kAudioConverterPropertyCurrentInputDescription, &sourceSize, &refreshedSource);
                     const auto destinationResult = g_v2OriginalAudioConverterGetProperty(
-                        converter, ammod::apple_private::audio_converter_property::kCurrentOutputDescription, &destinationSize,
+                        converter, kAudioConverterPropertyCurrentOutputDescription, &destinationSize,
                         &refreshedDestination);
                     Log(L"v2 ALAC cookie refresh query converter=" +
                         std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
@@ -2752,19 +2783,19 @@ AppleOSStatus __cdecl HookV2AudioConverterGetProperty(void* converter,
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled() && data && dataSize &&
         *dataSize >= sizeof(AudioStreamBasicDescription) &&
-        (propertyId == ammod::apple_private::audio_converter_property::kCurrentInputDescription ||
-         propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription)) {
+        (propertyId == kAudioConverterPropertyCurrentInputDescription ||
+         propertyId == kAudioConverterPropertyCurrentOutputDescription)) {
         const auto* format = static_cast<const AudioStreamBasicDescription*>(data);
         Log(L"v2 AudioConverterGetProperty converter=" +
             std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
             L" property=" + AppleFormatIdText(propertyId) + L" " +
             AppleFormatText(format));
-        if (propertyId == ammod::apple_private::audio_converter_property::kCurrentOutputDescription && format->mFormatID == 0x6C70636D &&
+        if (propertyId == kAudioConverterPropertyCurrentOutputDescription && format->mFormatID == 0x6C70636D &&
             g_v2OriginalAudioConverterGetProperty) {
             AudioStreamBasicDescription source{};
             std::uint32_t sourceSize = sizeof(source);
             if (g_v2OriginalAudioConverterGetProperty(
-                    converter, ammod::apple_private::audio_converter_property::kCurrentInputDescription, &sourceSize, &source) == 0 &&
+                    converter, kAudioConverterPropertyCurrentInputDescription, &sourceSize, &source) == 0 &&
                 sourceSize >= sizeof(source) &&
                 (source.mFormatID == 0x716C6163 || source.mFormatID == 0x71616163)) {
                 const auto sourceView = ApplePcmFormatViewFromAsbd(&source);
@@ -2853,6 +2884,7 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
         auto* trace = static_cast<NativeInputTraceContext*>(context);
         const auto requested = packets ? *packets : 0u;
         const auto enter = CurrentQpc();
+        const auto preInputResetEpoch = trace->localQueue ? trace->localQueue->ResetEpoch() : 0u;
         const auto result = trace->original(inputConverter, packets, data, descriptions,
                                             trace->userData);
         const auto returned = packets ? *packets : 0u;
@@ -2871,13 +2903,22 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
                 list->mBuffers[0].mDataByteSize != 0 && returned != 0 &&
                 list->mBuffers[0].mDataByteSize ==
                     static_cast<std::uint64_t>(returned) * trace->localQueue->bytesPerFrame) {
-                trace->localQueue->Push(list->mBuffers[0].mData,
-                                        list->mBuffers[0].mDataByteSize);
-                if (!trace->localQueue->active) {
-                    g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
-                }
-                if (trace->localQueue->active) {
-                    (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
+                const auto resetAction = trace->localQueue->OnNewInputCandidate(preInputResetEpoch);
+                if (resetAction != LocalPcmQueue::InputResetAction::DiscardStaleRace) {
+                    if (resetAction == LocalPcmQueue::InputResetAction::CommitSeekAndAccept &&
+                        g_audioCoreRuntime.UiEnabled()) {
+                        g_audioCoreRuntime.OnConverterReset(trace->converter, true);
+                        Log(L"v2 pre-SRC PCM deferred reset committed as seek on new input converter=" +
+                            std::to_wstring(reinterpret_cast<std::uintptr_t>(trace->converter)));
+                    }
+                    trace->localQueue->Push(list->mBuffers[0].mData,
+                                            list->mBuffers[0].mDataByteSize);
+                    if (!trace->localQueue->IsActive()) {
+                        g_audioCoreRuntime.RequestLocalSuccessorBind(trace->converter);
+                    }
+                    if (trace->localQueue->IsActive()) {
+                        (void)DrainV2LocalQueue(trace->converter, trace->localQueue);
+                    }
                 }
             }
         }
@@ -2999,20 +3040,6 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
 AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
     if (ammod::ProcessExiting()) return g_v2OriginalAudioConverterReset ? g_v2OriginalAudioConverterReset(converter) : -1;
     const auto localQueue = FindV2LocalQueue(converter);
-    bool localSeekReset{};
-    if (localQueue) {
-        std::array<void*, ammod::apple_private::agent_stack::kLocalSeekResetFrames> resetStack{};
-        const auto count = CaptureStackBackTrace(
-            1, static_cast<DWORD>(resetStack.size()), resetStack.data(), nullptr);
-        const auto agentBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-        const auto rva = [agentBase](void* address) -> std::uintptr_t {
-            const auto value = reinterpret_cast<std::uintptr_t>(address);
-            return agentBase && value >= agentBase ? value - agentBase : 0;
-        };
-        localSeekReset = count >= 3 &&
-            ammod::apple_private::agent_stack::MatchesLocalSeekReset(
-                rva(resetStack[0]), rva(resetStack[1]), rva(resetStack[2]));
-    }
     const bool trackedP0 = g_nativeP0Puller.Tracks(converter);
     if (trackedP0) g_nativeP0Puller.PauseForReset(converter);
     std::unique_lock<std::mutex> p0ResetLock;
@@ -3028,34 +3055,19 @@ AppleOSStatus __cdecl HookV2AudioConverterReset(void* converter) {
     }
     if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
         if (trackedP0) g_nativeP0Puller.ResetAfterNativeReset(converter);
-        if (localQueue && localSeekReset) localQueue->FlushForSeek();
-        g_audioCoreRuntime.OnConverterReset(converter, localSeekReset);
-        bool localEndSealed{};
-        std::uint32_t stagingBefore{};
-        std::uint32_t stagingAfter{};
-        if (localQueue && !localSeekReset) {
-            // Local natural EOF resets its converter before Apple enters the
-            // subsequent Dispose/rebuild path. Drain any already-captured local
-            // staging remainder into ACv2 before asking the coordinator to seal;
-            // otherwise a final short block can still be waiting one layer
-            // upstream and appear as PendingSourceFrames()==0 to the terminal gate.
-            stagingBefore = V2LocalQueueAvailableFrames(localQueue);
-            (void)DrainV2LocalQueue(converter, localQueue);
-            stagingAfter = V2LocalQueueAvailableFrames(localQueue);
-            // Direct-selection arm/skip confirmation is handled inside
-            // OnLocalEndOfStream; exact-period EOF simply returns false.
-            localEndSealed = g_audioCoreRuntime.OnLocalEndOfStream(converter);
+        bool escalatedSeek{};
+        if (localQueue) {
+            escalatedSeek = localQueue->BeginOrEscalateReset();
         }
+        g_audioCoreRuntime.OnConverterReset(converter, escalatedSeek);
         if (localQueue) {
             Log(L"v2 pre-SRC PCM reset converter=" +
                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
-                L" seekReset=" + std::to_wstring(localSeekReset) +
-                L" flushed=" + std::to_wstring(localSeekReset) +
-                L" stagingBefore=" + std::to_wstring(stagingBefore) +
-                L" stagingAfter=" + std::to_wstring(stagingAfter) +
+                L" escalatedSeek=" + std::to_wstring(escalatedSeek) +
+                L" pendingReset=" + std::to_wstring(localQueue->HasPendingReset()) +
+                L" stagingFrames=" + std::to_wstring(V2LocalQueueAvailableFrames(localQueue)) +
                 L" acv2Available=" + std::to_wstring(
-                    g_audioCoreRuntime.Coordinator().PendingSourceFrames()) +
-                L" eosSealed=" + std::to_wstring(localEndSealed));
+                    g_audioCoreRuntime.Coordinator().PendingSourceFrames()));
         }
     }
     return result;
@@ -3067,13 +3079,11 @@ AppleOSStatus __cdecl HookV2AudioConverterDispose(void* converter) {
     const bool uiEnabled = g_audioCoreRuntime.UiEnabled();
     const bool registeredBefore = uiEnabled && g_audioCoreRuntime.IsConverterRegistered(converter);
 
-    // Natural local EOF can synchronously rebuild the successor AudioUnit from
-    // inside Apple's original AudioConverterDispose. Seal the captured tail
-    // before entering Dispose so nested graph-lifecycle callbacks cannot retire
-    // the old sink before its terminal frames are submitted.
-    // Explicit seek/skip/direct-selection control fences make this return false
-    // for non-natural retirement paths.
+    // Natural local EOF resets its converter right before Dispose without
+    // feeding new PCM. Clear any pending reset so the captured staging tail
+    // drains into ACv2 and seals before Apple's Dispose tears down the graph.
     if (uiEnabled && localQueue) {
+        localQueue->ClearPendingResetForEof();
         (void)DrainV2LocalQueue(converter, localQueue);
     }
     const bool localEndSealed = uiEnabled && localQueue &&
@@ -3469,6 +3479,230 @@ AppleOSStatus __cdecl HookV2AudioUnitUninitialize(void* unit) {
     return result;
 }
 
+std::int64_t CurrentQpcFrequency() noexcept {
+    static const std::int64_t freq = []() noexcept {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? f.QuadPart : 10'000'000;
+    }();
+    return freq;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueNewOutput(
+    const AudioStreamBasicDescription* format, void* callback, void* userData,
+    void* runLoop, void* runLoopMode, std::uint32_t flags, void** outAq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueNewOutput
+            ? g_v2OriginalAudioQueueNewOutput(format, callback, userData, runLoop, runLoopMode, flags, outAq)
+            : -1;
+    }
+    ++g_tlsInAudioQueueNewOutput;
+    g_tlsAudioQueueNewConverter = nullptr;
+    const auto result = g_v2OriginalAudioQueueNewOutput
+        ? g_v2OriginalAudioQueueNewOutput(format, callback, userData, runLoop, runLoopMode, flags, outAq)
+        : -1;
+    void* createdConverter = g_tlsAudioQueueNewConverter;
+    g_tlsAudioQueueNewConverter = nullptr;
+    --g_tlsInAudioQueueNewOutput;
+
+    if (result == 0 && outAq && *outAq) {
+        const double sr = format ? format->mSampleRate : 0.0;
+        const std::uint32_t fmtId = format ? format->mFormatID : 0u;
+        const std::uint32_t fpp = format ? format->mFramesPerPacket : 0u;
+        g_audioCoreRuntime.OnAudioQueueCreated(*outAq, sr, fmtId, fpp);
+        if (createdConverter) {
+            g_audioCoreRuntime.QueueLedger().BindConverterToAq(*outAq, createdConverter);
+        }
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueSetProperty(
+    void* aq, std::uint32_t propertyId, const void* data, std::uint32_t dataSize) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueSetProperty
+            ? g_v2OriginalAudioQueueSetProperty(aq, propertyId, data, dataSize) : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    return g_v2OriginalAudioQueueSetProperty
+        ? g_v2OriginalAudioQueueSetProperty(aq, propertyId, data, dataSize) : -1;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueGetProperty(
+    void* aq, std::uint32_t propertyId, void* outData, std::uint32_t* ioSize) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueGetProperty
+            ? g_v2OriginalAudioQueueGetProperty(aq, propertyId, outData, ioSize) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueGetProperty
+        ? g_v2OriginalAudioQueueGetProperty(aq, propertyId, outData, ioSize) : -1;
+    if (result == 0 && g_audioCoreRuntime.UiEnabled()) {
+        g_audioCoreRuntime.ClockSync().OnGetProperty(
+            aq, propertyId, outData, ioSize, CurrentQpc(), CurrentQpcFrequency(),
+            static_cast<std::uint32_t>(GetCurrentThreadId()));
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueEnqueueBufferWithParameters(
+    void* aq, void* buffer, std::uint32_t numPackets,
+    const AppleAudioStreamPacketDescription* packetDescs,
+    std::uint32_t trimFramesAtStart, std::uint32_t trimFramesAtEnd,
+    std::uint32_t numParamValues, const void* paramValues,
+    const AppleAudioTimeStamp* inStartTime, AppleAudioTimeStamp* outActualStartTime) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueEnqueueWithParams
+            ? g_v2OriginalAudioQueueEnqueueWithParams(
+                  aq, buffer, numPackets, packetDescs, trimFramesAtStart, trimFramesAtEnd,
+                  numParamValues, paramValues, inStartTime, outActualStartTime)
+            : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueEnqueueWithParams
+        ? g_v2OriginalAudioQueueEnqueueWithParams(
+              aq, buffer, numPackets, packetDescs, trimFramesAtStart, trimFramesAtEnd,
+              numParamValues, paramValues, inStartTime, outActualStartTime)
+        : -1;
+    if (result == 0 && aq) {
+        std::uint64_t variableTotalFrames = 0;
+        if (packetDescs && numPackets > 0 && numPackets <= 4096u) {
+            for (std::uint32_t i = 0; i < numPackets; ++i) {
+                variableTotalFrames += packetDescs[i].mVariableFramesInPacket;
+            }
+        }
+        g_audioCoreRuntime.OnAudioQueueEnqueue(
+            aq, numPackets, variableTotalFrames, trimFramesAtStart, trimFramesAtEnd);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueuePrime(
+    void* aq, std::uint32_t numberOfFramesToPrepare, std::uint32_t* outNumberOfFramesPrepared) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueuePrime
+            ? g_v2OriginalAudioQueuePrime(aq, numberOfFramesToPrepare, outNumberOfFramesPrepared)
+            : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    const auto result = g_v2OriginalAudioQueuePrime
+        ? g_v2OriginalAudioQueuePrime(aq, numberOfFramesToPrepare, outNumberOfFramesPrepared)
+        : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueuePrimed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueStart(void* aq, const AppleAudioTimeStamp* startTime) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueStart ? g_v2OriginalAudioQueueStart(aq, startTime) : -1;
+    }
+    ammod::audio_v2::AudioQueueLedger::ScopedAqContext aqScope(aq);
+    if (aq) {
+        g_audioCoreRuntime.OnAudioQueueStarting(aq, CurrentQpc());
+    }
+    const auto result = g_v2OriginalAudioQueueStart
+        ? g_v2OriginalAudioQueueStart(aq, startTime) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueStarted(aq, CurrentQpc());
+    } else if (aq) {
+        g_audioCoreRuntime.OnAudioQueueStartFailed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueuePause(void* aq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueuePause ? g_v2OriginalAudioQueuePause(aq) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueuePause ? g_v2OriginalAudioQueuePause(aq) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueuePaused(aq, CurrentQpc(), CurrentQpcFrequency());
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueStop(void* aq, std::uint8_t immediate) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueStop ? g_v2OriginalAudioQueueStop(aq, immediate) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueStop
+        ? g_v2OriginalAudioQueueStop(aq, immediate) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueStopped(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueReset(void* aq) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueReset ? g_v2OriginalAudioQueueReset(aq) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueReset ? g_v2OriginalAudioQueueReset(aq) : -1;
+    if (result == 0 && aq) {
+        g_audioCoreRuntime.OnAudioQueueReset(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueDispose(void* aq, std::uint8_t immediate) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueDispose ? g_v2OriginalAudioQueueDispose(aq, immediate) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueDispose
+        ? g_v2OriginalAudioQueueDispose(aq, immediate) : -1;
+    if (aq) {
+        g_audioCoreRuntime.OnAudioQueueDisposed(aq);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueGetCurrentTime(
+    void* aq, void* timeline, AppleAudioTimeStamp* outTimeStamp, std::uint8_t* outDiscontinuity) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueGetCurrentTime
+            ? g_v2OriginalAudioQueueGetCurrentTime(aq, timeline, outTimeStamp, outDiscontinuity)
+            : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueGetCurrentTime
+        ? g_v2OriginalAudioQueueGetCurrentTime(aq, timeline, outTimeStamp, outDiscontinuity)
+        : -1;
+    if (result == 0 && aq && outTimeStamp && g_audioCoreRuntime.UiEnabled()) {
+        ammod::audio_v2::AudioQueueClockSync::AudioTimeStampView view{
+            outTimeStamp->mSampleTime, outTimeStamp->mHostTime,
+            outTimeStamp->mRateScalar, outTimeStamp->mFlags};
+        g_audioCoreRuntime.ClockSync().OnGetCurrentTime(
+            aq, view, CurrentQpc(), CurrentQpcFrequency(),
+            static_cast<std::uint32_t>(GetCurrentThreadId()));
+        outTimeStamp->mSampleTime = view.mSampleTime;
+        outTimeStamp->mHostTime = view.mHostTime;
+        outTimeStamp->mRateScalar = view.mRateScalar;
+        outTimeStamp->mFlags = static_cast<std::uint32_t>(view.mFlags);
+    }
+    return result;
+}
+
+AppleOSStatus __cdecl HookV2AudioQueueDeviceGetCurrentTime(
+    void* aq, AppleAudioTimeStamp* outTimeStamp) {
+    if (ammod::ProcessExiting()) {
+        return g_v2OriginalAudioQueueDeviceGetCurrentTime
+            ? g_v2OriginalAudioQueueDeviceGetCurrentTime(aq, outTimeStamp) : -1;
+    }
+    const auto result = g_v2OriginalAudioQueueDeviceGetCurrentTime
+        ? g_v2OriginalAudioQueueDeviceGetCurrentTime(aq, outTimeStamp) : -1;
+    if (result == 0 && aq && outTimeStamp && g_audioCoreRuntime.UiEnabled()) {
+        ammod::audio_v2::AudioQueueClockSync::AudioTimeStampView view{
+            outTimeStamp->mSampleTime, outTimeStamp->mHostTime,
+            outTimeStamp->mRateScalar, outTimeStamp->mFlags};
+        g_audioCoreRuntime.ClockSync().OnDeviceGetCurrentTime(
+            aq, view, CurrentQpc(), CurrentQpcFrequency());
+        outTimeStamp->mSampleTime = view.mSampleTime;
+        outTimeStamp->mHostTime = view.mHostTime;
+        outTimeStamp->mRateScalar = view.mRateScalar;
+        outTimeStamp->mFlags = static_cast<std::uint32_t>(view.mFlags);
+    }
+    return result;
+}
+
 const wchar_t* WasapiSinkLifecycleText(
     ammod::audio_v2::WasapiSinkLifecycleEvent event) noexcept {
     using Event = ammod::audio_v2::WasapiSinkLifecycleEvent;
@@ -3595,6 +3829,11 @@ std::uint32_t V2NativePumpPeriodMs(void* context) noexcept {
     return runtime ? runtime->NativePumpPeriodMs() : 10u;
 }
 
+const ammod::audio_v2::WasapiClockFeed* V2NativeClockFeed(void* context) noexcept {
+    auto* runtime = static_cast<ammod::audio_v2::AudioCoreRuntime*>(context);
+    return runtime ? &runtime->ClockFeed() : nullptr;
+}
+
 bool V2ShouldSuppress(void* context, void* client) noexcept {
     return static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->ShouldSuppressNative(client);
 }
@@ -3667,7 +3906,7 @@ ammod::audio_v2::NativeAudioCallbacks V2NativeCallbacks() noexcept {
     return {&g_audioCoreRuntime, &V2OnNativeInitialize, &V2OnNativeStart,
             &V2BeforeNativeStop, &V2OnNativeStop, &V2OnNativeReset, &V2ShouldSuppress,
             &V2OnNativeGetBuffer, &V2OnNativeReleaseBuffer, &V2OnNativeMethod,
-            &V2OnNativeService, &V2NativePumpPeriodMs};
+            &V2OnNativeService, &V2NativePumpPeriodMs, &V2NativeClockFeed};
 }
 
 void HookV2Device(IMMDevice* device);
@@ -3822,6 +4061,48 @@ bool InstallAudioCoreV2Hooks() {
     const bool unitUninitialize = installToolbox(
         "AudioUnitUninitialize", reinterpret_cast<void*>(&HookV2AudioUnitUninitialize),
         g_v2OriginalAudioUnitUninitialize, L"AudioUnitUninitialize [v2]");
+
+    // Optional public CoreAudioToolbox AudioQueue hooks for deterministic
+    // lifecycle/trim ledger and decoupled hardware clock projection.
+    // Failure on any export never blocks core playback hooks.
+    (void)installToolbox(
+        "AudioQueueNewOutput", reinterpret_cast<void*>(&HookV2AudioQueueNewOutput),
+        g_v2OriginalAudioQueueNewOutput, L"AudioQueueNewOutput [v2]");
+    (void)installToolbox(
+        "AudioQueueSetProperty", reinterpret_cast<void*>(&HookV2AudioQueueSetProperty),
+        g_v2OriginalAudioQueueSetProperty, L"AudioQueueSetProperty [v2]");
+    (void)installToolbox(
+        "AudioQueueGetProperty", reinterpret_cast<void*>(&HookV2AudioQueueGetProperty),
+        g_v2OriginalAudioQueueGetProperty, L"AudioQueueGetProperty [v2]");
+    (void)installToolbox(
+        "AudioQueueEnqueueBufferWithParameters",
+        reinterpret_cast<void*>(&HookV2AudioQueueEnqueueBufferWithParameters),
+        g_v2OriginalAudioQueueEnqueueWithParams, L"AudioQueueEnqueueBufferWithParameters [v2]");
+    (void)installToolbox(
+        "AudioQueuePrime", reinterpret_cast<void*>(&HookV2AudioQueuePrime),
+        g_v2OriginalAudioQueuePrime, L"AudioQueuePrime [v2]");
+    (void)installToolbox(
+        "AudioQueueStart", reinterpret_cast<void*>(&HookV2AudioQueueStart),
+        g_v2OriginalAudioQueueStart, L"AudioQueueStart [v2]");
+    (void)installToolbox(
+        "AudioQueuePause", reinterpret_cast<void*>(&HookV2AudioQueuePause),
+        g_v2OriginalAudioQueuePause, L"AudioQueuePause [v2]");
+    (void)installToolbox(
+        "AudioQueueStop", reinterpret_cast<void*>(&HookV2AudioQueueStop),
+        g_v2OriginalAudioQueueStop, L"AudioQueueStop [v2]");
+    (void)installToolbox(
+        "AudioQueueReset", reinterpret_cast<void*>(&HookV2AudioQueueReset),
+        g_v2OriginalAudioQueueReset, L"AudioQueueReset [v2]");
+    (void)installToolbox(
+        "AudioQueueDispose", reinterpret_cast<void*>(&HookV2AudioQueueDispose),
+        g_v2OriginalAudioQueueDispose, L"AudioQueueDispose [v2]");
+    (void)installToolbox(
+        "AudioQueueGetCurrentTime", reinterpret_cast<void*>(&HookV2AudioQueueGetCurrentTime),
+        g_v2OriginalAudioQueueGetCurrentTime, L"AudioQueueGetCurrentTime [v2]");
+    (void)installToolbox(
+        "AudioQueueDeviceGetCurrentTime",
+        reinterpret_cast<void*>(&HookV2AudioQueueDeviceGetCurrentTime),
+        g_v2OriginalAudioQueueDeviceGetCurrentTime, L"AudioQueueDeviceGetCurrentTime [v2]");
 
     auto* ole32 = GetModuleHandleW(L"ole32.dll");
     void* coCreateTarget = ole32
@@ -4001,9 +4282,9 @@ DWORD WINAPI InitializeHooks(void*) {
             reinterpret_cast<LPCWSTR>(&InitializeHooks), &pinned)) return 1;
     wchar_t modulePath[MAX_PATH]{};
     GetModuleFileNameW(g_module, modulePath, static_cast<DWORD>(std::size(modulePath)));
-    const auto directory = PathDirName(modulePath);
-    g_iniPath = PathJoin(directory, L"am-exclusive.ini");
-    g_logPath = PathJoin(directory, L"am-exclusive.log");
+    const auto directory = std::filesystem::path(modulePath).parent_path();
+    g_iniPath = directory / L"am-exclusive.ini";
+    g_logPath = directory / L"am-exclusive.log";
     LogEnvironmentSnapshot();
     g_nativeTraceEnabled.store(ReadBool(L"native_trace", false), std::memory_order_release);
     ammod::quality::SetEnabled(false);

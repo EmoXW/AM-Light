@@ -1,6 +1,6 @@
 Repository: https://github.com/AntiOblivionis/AMExclusive
 License: MIT
-Release: 1.92 (Nocturne)
-Revision: db0be1f639361dc75748d4035db5d59cbfd9c906
-Commit-Date: 2026-12-16T11:31:10Z
-Local-Changes: Cross-compiler MinGW-w64 compatibility guards (#ifdef _MSC_VER / ReadProcessMemory safe readers, __builtin_return_address(0), FARPROC cast) in HookDll.cpp and LosslessQualityLock.cpp; standalone build_hook_dll.ps1.
+Release: 1.93 (Nocturne)
+Revision: 0d31e6db8efbf37f426f4f1cb866aab0f8ed1417
+Commit-Date: 2026-12-26T13:11:39Z
+Local-Changes: Cross-compiler MinGW-w64 compatibility guards (#ifdef _MSC_VER / ReadProcessMemory safe readers, __builtin_return_address(0)) in HookDll.cpp; standalone build_hook_dll.ps1.

@@ -60,43 +60,78 @@
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-en.png" alt="多后端与多语言设置" width="100%" />
       <br />
-      <sub><b>多后端与多语言设置</b>。9 个播放后端、5 种界面语言与内置 DRM 诊断。</sub>
+      <sub><b>多后端与多语言设置</b>。10 个播放后端、5 种界面语言与更新通道选择。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/screenshots/netease.png" alt="网易云音乐新版主页" width="76%" />
+      <br />
+      <sub><b>网易云音乐新版界面</b>。推荐特征卡、榜单精选、歌单分组与私信浮窗。</sub>
     </td>
   </tr>
 </table>
 
-## v0.4.1 更新要点
+## v0.5.0 更新要点
 
-历史版本的完整更新记录见 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases)。
+自 v0.4.1 起的完整提交记录见 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases)。
 
 ### 新增内容
-- 新增酷狗音乐原生后端，支持扫码与 Cookie 登录、每日推荐、VIP 音频流回退与 KRC 逐字歌词。
-- 新增插件系统与插件中心，支持 QuickJS 扩展、`.amtheme.json` 主题包、`.amlyrics.json` 歌词预设、`.amviz` GPU 着色器、自定义歌词舞台（原生 Direct2D Canvas 与按需 WebView2）、60 Hz WebSocket 伴侣网关及 AutoEQ/CLAP DSP。
-- 将设置拆分为独立无边框窗口，支持预热与隐藏复用、打开淡入过渡、分类切换过渡与惯性滚动。
-- 新增歌词页右下角翻译浮窗，提供开关翻译、开关发音与前往设置三项快捷操作。
-- 新增可选歌词音质标识（新安装与升级版本均默认关闭），支持编码、规格与码率开关、图标样式、金色或单色图标，以及可选边框与半透明填充。
-- 新增按语言自定义歌词字体，以及详情页排序与浮层式级联子菜单。
+- 新增网易云新版推荐、精选与播客页布局，含特征卡、播放量角标与分类标签。
+- 新增网易云侧栏「创建的歌单 / 收藏的歌单」分组及新建歌单入口。
+- 新增网易云私信、评论、`@我` 与通知浮窗，支持回复及快捷加入一起听。
+- 新增 B 站视频播放与弹幕、竖屏与 1:1 比例适配、画中画及网页版快捷键。
+- 新增 B 站广告跳过（SponsorBlock）与弹幕屏蔽词同步功能。
+- 新增无损 WASAPI 独占输出，并在各平台播放栏三点菜单提供快捷开关。
+- 新增日语歌词假名注音显示（感谢贡献者 ShiomiMio）。
+- 新增网易云与 QQ 音乐更高音质档位（如超清母带）。
+- 新增更新通道切换（稳定版 / 抢鲜体验）及 dev 版本时间标注。
+- 新增设置弹窗内嵌与独立窗口切换、外观动画速度滑块与默认主题包。
+- 新增「关于」页面实时支持者与贡献者列表及更新内容入口。
+- 新增 Apple Music 土耳其区（TR）识别与手动切换支持。
+- 新增底部播放栏时间显示开关（默认关闭）与可折叠音量浮窗。
+- 新增毛玻璃表面材质、Windows 高对比度主题适配及按键焦点导航。
+- 新增自定义 JS 音源后端支持（兼容洛雪音源与 MusicFree 插件）。
+- 新增新安装程序窗口，支持进度展示、深浅色与五种界面语言。
 
-### 修复与调整
-- 修复独立设置窗口在 Windows 11 下的圆角裁切与打开白边闪烁。
-- 统一歌词页宽模式与窄模式的顶栏和右下角控件，移除多余玻璃边框与填充。
-- 重构逐字上浮缩放为无裁剪 `DrawGlyphRun`，消除侧栏毛玻璃竖条纹（FP16 与空间抖动），并修复窄窗或近方形窗口无歌词时封面过小的问题。
-- 统一全局液态玻璃方向性高光与三点浮窗展开节奏，修复本地搜索、评论性能、托盘注册与 DIB 兼容 ICO 图标问题。
+### Bug 修复
+- 修复网易云「一起听」同步循环、进度回跳及异常断连问题。
+- 修复歌词页退出与窗口缩放后字体清晰度回退及图片表情消失问题。
+- 修复歌词翻译错位、关闭发音残留、结尾制作人超两行被分割问题。
+- 修复 B 站先有声后出画、音画不同步、低不透明度弹幕灰影及卡顿问题。
+- 修复多显示器高 DPI 下设置模糊错位及鼠标穿透播放栏误触悬停问题。
+- 修复网易云无会员播放与下载错误提示误报为无版权的问题。
+- 修复 Spotify 授权冷却与反复初始化问题（感谢贡献者 JayJiang511）。
+- 修复跨平台复制进度阻断操作、侧栏双击打开设置及切换闪烁问题。
+- 修复本地音乐扫描、多碟排序、无损解码与多声道下混异常。
+- 修复暂停后仍计入播放时长、无间隙切歌与网络代理变更断连问题。
+- 修复安装程序小屏排版、自定义路径升级与卸载清理问题。
+
+### 其他改动
+- 同步上游 AMExclusive 至 1.93（Nocturne）并重新构建钩子库。
+- 调整「一起听」、更新日志与跨平台复制弹窗为纯色简洁样式（移除液态玻璃）。
+- 调整液态玻璃色散默认值为 0，统一浮窗展开动画与连续圆角样式。
+- 调整浅色模式按钮去除阴影，统一图标粗细与五种界面语言翻译。
+- 调整桌面歌词切换动效对齐歌词页逐字上浮，优化锁定解锁与快捷入口。
+- 调整 Apple Music 新发现页布局并支持 2026 年度精选与节日分类。
+- 优化静默与后台状态绘制、动态封面缓存、音频预解码及滚轮惯性手感。
+- 移除桌面歌词菜单中与独立入口重复的冗余状态文字。
 
 ## 播放后端
 
-在 **设置** 的 **音源与账号** 中切换以下 9 个播放后端。主页、搜索与曲库视图随当前后端自动切换，并支持跨平台歌单匹配与复制。
+在 **设置** 的 **音源与账号** 中切换以下 10 个播放后端。主页、搜索与曲库视图随当前后端自动切换，并支持跨平台歌单匹配与复制。
 
 | 播放后端 | 播放链路 | 主要能力 |
 | :--- | :--- | :--- |
 | **Apple Music 原生** | Microsoft Store 版 `AMPLibraryAgent` | Hi-Res 无损与 ALAC、内置 WASAPI 独占输出（绕过 SRC）、DRM 一键修复、个人资料库同步 |
 | **Apple Music 网页版（不推荐）** | Edge 静默后台引擎 + MusicKit JS | 音质上限 AAC 256 kbps 且依赖本机 Edge 进程，优先使用 Apple Music 原生后端 |
-| **网易云音乐** | MediaFoundation + WASAPI | 扫码与 Cookie 登录、每日推荐、听歌记录、心动模式、一起听、YRC 逐字歌词、歌曲评论 |
-| **QQ 音乐** | MediaFoundation + WASAPI | QQ 与微信扫码登录、Cookie 登录、每日 30 首、排行榜、最近播放、Hi-Res 无损、歌曲评论 |
+| **网易云音乐** | MediaFoundation + WASAPI | 扫码与 Cookie 登录、新版推荐/精选/播客、歌单分组、私信、一起听、YRC 逐字歌词、评论 |
+| **QQ 音乐** | MediaFoundation + WASAPI | QQ 与微信扫码登录、Cookie 登录、每日 30 首、排行榜、最近播放、高音质档位、歌曲评论 |
 | **酷狗音乐** | MediaFoundation + WASAPI | 扫码与 Cookie 登录、每日推荐、VIP 流回退、KRC 逐字歌词、歌曲评论 |
 | **本地与 NAS** | MediaFoundation + WASAPI | 本机目录、SMB、WebDAV、Subsonic 与 Navidrome，内置 OGG Vorbis、Opus 与 FLAC 解码 |
-| **B 站音频** | MediaFoundation + WASAPI | DASH 纯音频流、视频播放与弹幕、收藏夹、订阅的合集、观看历史与定时关闭 |
+| **B 站音频** | MediaFoundation + WASAPI | DASH 音频与视频播放、弹幕与屏蔽词、广告跳过、收藏夹、订阅合集、观看历史与定时关闭 |
 | **Spotify** | Rust Pathfinder/spclient + Widevine | 主页推荐、最近播放、歌单与专辑详情、实时歌词与播控 |
+| **自定义音源** | QuickJS 沙箱 + WASAPI | 导入兼容 JS 音源脚本，支持原生播放与歌曲下载 |
 | **外置 SMTC** | Windows SMTC | 接管外部播放器状态，复用歌词与可视化界面 |
 
 > [!NOTE]
@@ -125,11 +160,11 @@
 
 ### 2. 下载与安装
 
-1. 从 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) 下载 `AM-Light-Setup-v0.4.1-x64.exe` 并运行。
+1. 从 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) 下载 `AM-Light-Setup-v0.5.0-x64.exe` 并运行。
 2. 如需静默安装，运行以下命令：
 
 ```powershell
-.\AM-Light-Setup-v0.4.1-x64.exe --silent --dir="C:\Path\To\AM-Light"
+.\AM-Light-Setup-v0.5.0-x64.exe --silent --dir="C:\Path\To\AM-Light"
 ```
 
 卸载时可通过 Windows **已安装的应用** 或安装目录下的 `Uninstall-AM-Light.exe` 移除程序。

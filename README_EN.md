@@ -60,43 +60,78 @@ Native Windows multi-backend desktop music player built with Rust, Direct2D, and
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-en.png" alt="Multi-backend and multi-language settings" width="100%" />
       <br />
-      <sub><b>Multi-backend settings.</b> 9 playback backends, 5 UI languages, and built-in DRM diagnostics.</sub>
+      <sub><b>Multi-backend settings.</b> 10 playback backends, 5 UI languages, and update channel switch.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/screenshots/netease.png" alt="Redesigned NetEase Cloud Home UI" width="76%" />
+      <br />
+      <sub><b>Redesigned NetEase Cloud UI.</b> Feature cards, featured charts, split playlists, and inbox popover.</sub>
     </td>
   </tr>
 </table>
 
-## What's new in v0.4.1
+## What's new in v0.5.0
 
-For full release history from earlier versions, see [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases).
+For full history since v0.4.1, see [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases).
 
-### New features
-- Add the native KuGou Music backend with QR and cookie login, daily recommendations, VIP stream fallback, and KRC word-synced lyrics.
-- Add the plugin system and Plugin Center with QuickJS extensions, `.amtheme.json` theme packs, `.amlyrics.json` lyrics presets, `.amviz` GPU shaders, custom lyrics stages (native Direct2D canvas and on-demand WebView2), a 60 Hz WebSocket companion gateway, and AutoEQ and CLAP DSP.
-- Move Settings into a standalone frameless window with startup prewarm, hide-on-close reuse, open fade-in, category transitions, and inertial scrolling.
-- Add a floating Liquid Glass popover on the lyrics translate button with translation toggle, pronunciation toggle, and a direct link to Lyrics settings.
-- Add an optional lyrics audio quality badge (disabled by default on both fresh installs and upgrades) with codec, spec, and bitrate switches, icon styles, gold or monochrome Hi-Res icons, and optional border and translucent fill controls.
-- Add per-language custom lyrics fonts, detail-page sorting, and floating cascading submenus.
+### New Features
+- Add redesigned NetEase Home, Featured, and Podcast views with badges and category tabs.
+- Add split NetEase sidebar sections for Created and Subscribed playlists with quick creation.
+- Add NetEase Messages, Comments, Mentions, and Notices popover with replies and Listen Together join.
+- Add Bilibili video playback with danmaku, portrait/1:1 layouts, PiP, and web shortcuts.
+- Add Bilibili SponsorBlock ad skipping and synced danmaku blocklist controls.
+- Add bit-perfect WASAPI exclusive output with toggles in non-AM player menus.
+- Add Japanese furigana readings above kanji in lyrics (thanks ShiomiMio).
+- Add higher quality audio tiers for NetEase Cloud and QQ Music.
+- Add Stable and Early Access update channels with dev build timestamps.
+- Add embedded/standalone Settings toggle, animation speed slider, and default theme pack.
+- Add live supporters and contributors page plus What's New button under About.
+- Add Apple Music Turkey (`TR`) storefront detection and manual selector.
+- Add optional player-bar time labels (off by default) and collapsible volume popover.
+- Add Frosted Glass surface style, Windows high-contrast support, and keyboard focus navigation.
+- Add Custom JS audio source backend support for LX Music and MusicFree scripts.
+- Add redesigned Windows installer with progress, dark mode, and five languages.
 
-### Fixes and changes
-- Fix Windows 11 rounded corners and white open-frame flashes on the standalone Settings window by using DirectComposition squircle masking.
-- Match wide-mode lyrics top-left, top-right, and bottom-right controls to the flat narrow-mode icon style by removing extra glass borders and fills.
-- Refactor word float and scale rendering to zero-clip `DrawGlyphRun`, remove vertical banding in the frosted sidebar with FP16 dithering, and fix undersized covers on near-square lyrics windows without lyrics.
-- Unify Liquid Glass directional specular rims and popover open timing across menus, and fix local search, comments performance, tray registration, and DIB-compatible ICO icons.
+### Bug Fixes
+- Fix NetEase Listen Together sync loops, seek rollbacks, and premature disconnects.
+- Fix lyrics text sharpness regression on resize and hidden picture emoji on active lines.
+- Fix misaligned lyrics translations, disabled pronunciation leaks, and clipped credits.
+- Fix Bilibili audio-before-video, A/V drift, low-opacity danmaku shadows, and scroll stutters.
+- Fix HiDPI settings blur offset and underlying card hover bleed behind the player bar.
+- Fix NetEase VIP playback and download failures misreported as missing copyright.
+- Fix Spotify authorization cooldown and redundant EME init (thanks JayJiang511).
+- Fix playlist transfer blocking navigation, sidebar double-click, and toggle flicker.
+- Fix local library scanning, multi-disc sorting, FLAC decoding, and multichannel downmix.
+- Fix paused listening counts, gapless transitions, and proxy change recovery.
+- Fix installer layout on small displays, custom-path upgrades, and uninstall cleanup.
+
+### Other Changes
+- Sync upstream AMExclusive to 1.93 (Nocturne) and rebuild the hook DLL.
+- Switch Listen Together, What's New, and Transfer dialogs to clean solid styling (no glass).
+- Set default Liquid Glass dispersion to 0 and unify popover timing and continuous corners.
+- Remove light-mode button shadows and standardize icon weight and five-language strings.
+- Align desktop lyrics word motion with the lyrics page and simplify lock/settings access.
+- Update Apple Music Discover layout with 2026 Year-End and holiday filters.
+- Optimize idle rendering, motion artwork cache, audio prefetch, and scroll feel.
+- Remove redundant status text from desktop lyrics menu entries.
 
 ## Playback backends
 
-Switch between 9 playback backends in **Settings** under **Sources & Accounts**. Home, search, and library views adapt to the active backend, and playlist transfer matches tracks across platforms.
+Switch between 10 playback backends in **Settings** under **Sources & Accounts**. Home, search, and library views adapt to the active backend, and playlist transfer matches tracks across platforms.
 
 | Backend | Playback pipeline | Key capabilities |
 | :--- | :--- | :--- |
 | **Apple Music Native** | Microsoft Store `AMPLibraryAgent` | Hi-Res Lossless and ALAC, built-in WASAPI Exclusive output (SRC bypass), one-click DRM repair, library sync |
 | **Apple Music Web (not recommended)** | Silent Edge engine and MusicKit JS | Capped at AAC 256 kbps and requires local Edge. Use Apple Music Native instead. |
-| **NetEase Cloud** | MediaFoundation + WASAPI | QR and cookie login, Daily Recs, Play History, Heartbeat Mode, Listen Together, YRC lyrics, comments |
-| **QQ Music** | MediaFoundation + WASAPI | QQ and WeChat QR login, cookie login, Daily 30, charts, recent plays, Hi-Res Lossless, comments |
+| **NetEase Cloud** | MediaFoundation + WASAPI | QR and cookie login, Home/Featured/Podcast views, split playlists, inbox, Listen Together, YRC lyrics, comments |
+| **QQ Music** | MediaFoundation + WASAPI | QQ and WeChat QR login, cookie login, Daily 30, charts, recent plays, higher quality tiers, comments |
 | **KuGou Music** | MediaFoundation + WASAPI | QR and cookie login, daily recommendations, VIP stream fallback, KRC word lyrics, comments |
 | **Local & NAS** | MediaFoundation + WASAPI | Local folders, SMB shares, WebDAV, Subsonic, and Navidrome with built-in OGG Vorbis, Opus, and FLAC decoding |
-| **Bilibili Audio** | MediaFoundation + WASAPI | DASH audio-only streams, video playback with danmaku, Favorites, Subscribed Collections, watch history, sleep timer |
+| **Bilibili Audio** | MediaFoundation + WASAPI | DASH audio and video playback, danmaku filters, SponsorBlock, Favorites, Collections, watch history, sleep timer |
 | **Spotify** | Rust Pathfinder, spclient, and Widevine | Home recommendations, recent plays, playlist and album views, synced lyrics, playback control |
+| **Custom Source** | QuickJS sandbox + WASAPI | Imported JS source scripts with native playback and track downloads |
 | **External SMTC** | Windows SMTC | Reads external player sessions for lyrics and visualizer views |
 
 > [!NOTE]
@@ -125,11 +160,11 @@ If official Apple Music skips tracks or stalls at `0:00` with no sound, open **S
 
 ### 2. Download and install
 
-1. Download `AM-Light-Setup-v0.4.1-x64.exe` from [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) and run it.
+1. Download `AM-Light-Setup-v0.5.0-x64.exe` from [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) and run it.
 2. For a silent install, run:
 
 ```powershell
-.\AM-Light-Setup-v0.4.1-x64.exe --silent --dir="C:\Path\To\AM-Light"
+.\AM-Light-Setup-v0.5.0-x64.exe --silent --dir="C:\Path\To\AM-Light"
 ```
 
 To uninstall, use Windows **Installed Apps** or run `Uninstall-AM-Light.exe` in the install folder.
