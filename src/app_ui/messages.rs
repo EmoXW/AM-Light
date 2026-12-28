@@ -2165,11 +2165,22 @@ impl AppUi {
                             .as_deref()
                             .map(netease_api::strip_ne_id)
                             .unwrap_or_default();
-                        if !new_ne_id.is_empty() && new_ne_id.chars().all(|c| c.is_ascii_digit()) {
+                        let remote_guard_active = self
+                            .listen_together
+                            .remote_loading_song_id
+                            .as_ref()
+                            .is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(12))
+                            || Instant::now() < self.listen_together.remote_apply_guard_until;
+                        if !remote_guard_active
+                            && !new_ne_id.is_empty()
+                            && new_ne_id.chars().all(|c| c.is_ascii_digit())
+                        {
                             if new_ne_id != prev_ne_id
                                 && new_ne_id != self.listen_together.last_synced_song_id
                                 && (self.listen_together.pending_local_track_broadcast
-                                    || !prev_ne_id.is_empty())
+                                    || (!prev_ne_id.is_empty()
+                                        && self.smtc.status == "Playing"
+                                        && !self.playback_loading))
                             {
                                 self.listen_together.pending_local_track_broadcast = false;
                                 self.report_listen_together_local_track_switch(
@@ -2745,6 +2756,10 @@ impl AppUi {
                             self.listen_together.share_url = share_url.clone();
                             self.listen_together.users = st.users;
                             self.listen_together.last_applied_remote_seq = 0;
+                            self.listen_together.last_local_cmd_seq = 0;
+                            self.listen_together.last_synced_list_version = 0;
+                            self.listen_together.remote_loading_song_id = None;
+                            self.listen_together.remote_failed_retry = None;
                             self.listen_together.invited_friend_ids.clear();
                             self.listen_together.vip_warning = None;
                             self.listen_together.last_vip_warned_song_id.clear();
@@ -2809,6 +2824,10 @@ impl AppUi {
                             self.listen_together.users = st.users.clone();
                             self.listen_together.room_tracks = room_tracks;
                             self.listen_together.last_applied_remote_seq = 0;
+                            self.listen_together.last_local_cmd_seq = 0;
+                            self.listen_together.last_synced_list_version = st.remote_list_version;
+                            self.listen_together.remote_loading_song_id = None;
+                            self.listen_together.remote_failed_retry = None;
                             self.listen_together.vip_warning = None;
                             self.listen_together.last_vip_warned_song_id.clear();
                             self.listen_together.modal_tab = 0;
@@ -2955,6 +2974,10 @@ impl AppUi {
                                 self.listen_together.share_url = share_url;
                                 self.listen_together.users = st.users;
                                 self.listen_together.last_applied_remote_seq = 0;
+                                self.listen_together.last_local_cmd_seq = 0;
+                                self.listen_together.last_synced_list_version = 0;
+                                self.listen_together.remote_loading_song_id = None;
+                                self.listen_together.remote_failed_retry = None;
                                 self.listen_together.vip_warning = None;
                                 self.listen_together.last_vip_warned_song_id.clear();
                                 self.listen_together.last_local_cmd_at = Instant::now();
@@ -3014,10 +3037,64 @@ impl AppUi {
                     self.listen_together.vip_warning = None;
                     self.listen_together.last_vip_warned_song_id.clear();
                     self.listen_together.last_applied_remote_seq = 0;
+                    self.listen_together.last_local_cmd_seq = 0;
+                    self.listen_together.last_synced_list_version = 0;
+                    self.listen_together.remote_loading_song_id = None;
+                    self.listen_together.remote_failed_retry = None;
                     self.listen_together.pending_local_track_broadcast = false;
                     self.listen_together.last_synced_song_id.clear();
                     self.listen_together.status_text = "已退出一起听房间".to_string();
                     self.set_banner("已退出网易云一起听房间".to_string(), false);
+                }
+                AsyncMsg::ListenTogetherRemoteLoadSettled {
+                    song_id,
+                    remote_seq,
+                    ok,
+                    error,
+                } => {
+                    if self
+                        .listen_together
+                        .remote_loading_song_id
+                        .as_ref()
+                        .is_some_and(|(lid, _)| lid == &song_id)
+                    {
+                        self.listen_together.remote_loading_song_id = None;
+                    }
+                    if ok {
+                        self.listen_together.remote_failed_retry = None;
+                        self.listen_together.remote_apply_guard_until =
+                            Instant::now() + std::time::Duration::from_millis(1800);
+                    } else {
+                        self.listen_together.remote_failed_retry = Some((
+                            song_id,
+                            remote_seq,
+                            Instant::now() + std::time::Duration::from_secs(15),
+                        ));
+                        if let Some(msg) = error {
+                            if self.listen_together.modal_open {
+                                self.listen_together.status_text = msg;
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::ListenTogetherCommandError { code, message } => {
+                    if code == 488 && self.listen_together.in_room {
+                        self.stop_listen_together_poller();
+                        self.listen_together.in_room = false;
+                        self.listen_together.room_id.clear();
+                        self.listen_together.share_url.clear();
+                        self.listen_together.users.clear();
+                        self.listen_together.room_tracks.clear();
+                        self.listen_together.vip_warning = None;
+                        self.listen_together.last_vip_warned_song_id.clear();
+                        self.listen_together.last_applied_remote_seq = 0;
+                        self.listen_together.last_local_cmd_seq = 0;
+                        self.listen_together.last_synced_list_version = 0;
+                        self.listen_together.status_text = "对方已结束一起听房间".to_string();
+                        self.set_banner("对方已结束网易云一起听房间".to_string(), false);
+                    } else if self.listen_together.modal_open {
+                        self.listen_together.status_text = message;
+                    }
                 }
                 AsyncMsg::AmAutoAddPendingCountUpdated(cnt) => {
                     self.am_auto_add_pending_count = cnt;

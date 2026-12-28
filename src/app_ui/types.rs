@@ -1056,6 +1056,16 @@ pub enum AsyncMsg {
     },
     ListenTogetherShortLinkResolved(Result<ParsedListenInvite, String>),
     ListenTogetherEnded(Result<bool, String>),
+    ListenTogetherRemoteLoadSettled {
+        song_id: String,
+        remote_seq: i64,
+        ok: bool,
+        error: Option<String>,
+    },
+    ListenTogetherCommandError {
+        code: i64,
+        message: String,
+    },
     AmAutoAddPendingCountUpdated(usize),
     AmPendingSyncUpserted(am_import::AmPendingSyncEntry),
     AmVirtualPlaylistCreated(am_import::VirtualPlaylist),
@@ -2811,16 +2821,23 @@ pub struct ListenTogetherUiState {
     pub last_vip_warned_song_id: String,
     pub status_text: String,
     pub client_seq: i64,
+    pub last_local_cmd_seq: i64,
     pub last_applied_remote_seq: i64,
     pub list_version: i64,
+    pub last_synced_list_version: i64,
     pub last_local_cmd_at: Instant,
+    pub remote_apply_guard_until: Instant,
+    pub remote_loading_song_id: Option<(String, Instant)>,
+    pub remote_failed_retry: Option<(String, i64, Instant)>,
     pub last_synced_song_id: String,
     pub pending_local_track_broadcast: bool,
     pub poller_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<listen_together::OutboundCmd>>,
 }
 
 impl Default for ListenTogetherUiState {
     fn default() -> Self {
+        let past = Instant::now() - std::time::Duration::from_secs(10);
         Self {
             modal_open: false,
             modal_tab: 0,
@@ -2843,12 +2860,18 @@ impl Default for ListenTogetherUiState {
             last_vip_warned_song_id: String::new(),
             status_text: String::new(),
             client_seq: 1,
+            last_local_cmd_seq: 0,
             last_applied_remote_seq: 0,
             list_version: 1,
-            last_local_cmd_at: Instant::now() - std::time::Duration::from_secs(10),
+            last_synced_list_version: 0,
+            last_local_cmd_at: past,
+            remote_apply_guard_until: past,
+            remote_loading_song_id: None,
+            remote_failed_retry: None,
             last_synced_song_id: String::new(),
             pending_local_track_broadcast: false,
             poller_stop: None,
+            cmd_tx: None,
         }
     }
 }

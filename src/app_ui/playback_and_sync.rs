@@ -1148,6 +1148,9 @@ impl AppUi {
         {
             if is_next || is_prev {
                 // Defer broadcast until `native_player` transitions so we send the REAL new songId via `GOTO`!
+                self.listen_together.remote_loading_song_id = None;
+                self.listen_together.remote_failed_retry = None;
+                self.listen_together.remote_apply_guard_until = Instant::now();
                 self.listen_together.pending_local_track_broadcast = true;
                 self.listen_together.last_local_cmd_at = Instant::now();
             } else {
