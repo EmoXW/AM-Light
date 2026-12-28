@@ -1986,6 +1986,7 @@ pub enum UiAction {
     ToggleLyricsAutoHideTradZhTranslation,
     ToggleLyricsShowTranslation,
     ToggleLyricsShowRomaji,
+    ToggleLyricsShowFurigana,
     ToggleDesktopLyrics,
     ToggleDesktopLyricsLocked,
     SetDesktopLyricsLocked(bool),
