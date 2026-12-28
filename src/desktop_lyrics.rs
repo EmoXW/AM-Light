@@ -8157,7 +8157,7 @@ mod tests {
         let ta = "Glyph Proof";
         let fonts = DesktopLyricsFonts::default();
 
-        for (t_sec, name) in [(0.35, "11_desktop_lyrics_float_kerning.png"), (7.25, "12_desktop_lyrics_rtl_emoji.png")] {
+        for (t_sec, name) in [(0.35, "11_desktop_lyrics_float_kerning.png"), (5.4, "12_desktop_lyrics_emoji_before.png"), (6.3, "12_desktop_lyrics_emoji_sung.png"), (7.25, "12_desktop_lyrics_rtl_emoji.png")] {
             let frame = resolve_frame(Some(&track), ta, t_sec, true);
             renderer
                 .render(&OverlayRenderInput {
@@ -8182,6 +8182,14 @@ mod tests {
             assert!(ink > 600, "{name}: expected visible pixels, got {ink}");
             if let Some(ref dir) = dump_dir {
                 write_png(&dir.join(name), pw, ph, &composite(&px, [14, 14, 18]));
+            }
+            if name.contains("emoji") {
+                // The flame is orange, which nothing else here is.
+                let flame = px
+                    .chunks_exact(4)
+                    .filter(|p| p[3] > 80 && p[2] > p[1].saturating_add(20) && p[1] > p[0].saturating_add(40))
+                    .count();
+                assert!(flame > 60, "{name}: the emoji are missing, {flame}");
             }
         }
         assert_eq!(renderer.end_draw_errors(), 0, "zero desktop D2D EndDraw errors");
