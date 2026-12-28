@@ -2289,19 +2289,20 @@ impl AppUi {
                 }
                 self.nas_editor.focused_field = Some(0);
             }
-            UiAction::StartKuGouQrLogin => {
+            UiAction::StartKuGouQrLogin(mode) => {
+                self.kugou_qr_mode = mode;
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
-                    match kugou_api::generate_qr_login().await {
+                    match kugou_api::generate_qr_login_with_mode(mode).await {
                         Ok(qr) => {
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::KuGouQrStarted(qr));
                             Self::post_ui_wake(hwnd);
                             for _ in 0..90 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-                                if let Ok(res) = kugou_api::poll_qr_login(&key).await {
+                                if let Ok(res) = kugou_api::poll_qr_login_with_mode(&key, mode).await {
                                     let done = res.code == 4 || res.code == 0;
                                     let _ = tx.send(AsyncMsg::KuGouQrPolled {
                                         unikey: key.clone(),

@@ -617,7 +617,7 @@ impl AppUi {
                         OnboardingStepStatus::Active
                     },
                     action_label: (!s2).then_some("扫码登录"),
-                    action: (!s2).then_some(UiAction::StartKuGouQrLogin),
+                    action: (!s2).then_some(UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Standard)),
                 };
                 let step3 = BackendOnboardingStep {
                     step_num: 3,
@@ -644,11 +644,11 @@ impl AppUi {
                     completed_steps: usize::from(s1) + usize::from(s2) + usize::from(s3),
                     steps: [step1, step2, step3],
                     primary_cta_label: (!s2).then_some("扫码登录"),
-                    primary_cta_action: (!s2).then_some(UiAction::StartKuGouQrLogin),
+                    primary_cta_action: (!s2).then_some(UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Standard)),
                     faqs: vec![
                         BackendFaqItem {
                             question: "支持哪些登录方式？",
-                            answer: "使用酷狗音乐 App 扫码，或粘贴包含 userid 和 token 的 Cookie。",
+                            answer: "使用酷狗音乐 / 酷狗概念版 App 扫码，或粘贴包含 userid 和 token 的 Cookie。",
                         },
                         BackendFaqItem {
                             question: "未登录能否播放？",

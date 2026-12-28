@@ -136,7 +136,7 @@ index! {
         "音源与账号", "",
         "音源", "播放后端切换 音乐源 Apple Music 网易云 QQ 酷狗 B站 哔哩哔哩 bilibili Spotify 本地 外部播放器" => SetPlaybackBackend(_),
         "账号", "登录 扫码 二维码 token cookie 退出登录 注销 微信 QQ登录 原装客户端账号" [ACCOUNT] => SyncOfficialClientAccount | StartWebAmLogin | StartNetEaseQrLogin | StartQQQrLogin(_)
-                | StartKuGouQrLogin | StartBiliQrLogin | StartSpotifyLogin,
+                | StartKuGouQrLogin(_) | StartBiliQrLogin | StartSpotifyLogin,
         "音质", "音频质量 音频音质档位 网易云音质 QQ 音乐音质 酷狗音乐音质 Spotify 音质 无损 quality" [QUALITY] => SetNetEaseQuality(_) | SetQQQuality(_) | SetKuGouQuality(_) | SetBiliQuality(_) | SetSpotifyQuality(_),
         "上报听歌记录", "Scrobble 听歌记录上报 历史记录 网易云" [NETEASE] => ToggleNetEaseScrobble,
         "内容地区", "地区 storefront 国区 美区" [AM] => SetStorefront(_),

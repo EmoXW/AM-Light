@@ -597,6 +597,7 @@ pub struct AppUi {
     qq_qr_create_seq: u64,
     pub kugou_account: kugou_api::KuGouAccountInfo,
     pub kugou_qr: Option<NetEaseQrState>,
+    pub kugou_qr_mode: kugou_api::KuGouQrLoginMode,
     pub local_home_summary: String,
     pub local_scanning: bool,
     pub(in crate::app_ui) local_rescan_queued: bool,

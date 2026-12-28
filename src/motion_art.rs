@@ -202,6 +202,9 @@ pub struct MotionFrameSnapshot {
     pub frame_seq: u64,
     pub bgra: Arc<Vec<u8>>,
     pub dxgi_texture: Option<ID3D11Texture2D>,
+    /// Lease token keeping the pooled DXVA output texture protected while held in `frames`,
+    /// `warm_slots`, or an active UI render pass (prevents mid-blit overwrite on 60-144 Hz hover).
+    pub _dxgi_lease: Option<Arc<()>>,
     pub target_dim: u32,
 }
 
@@ -2975,19 +2978,39 @@ fn rect_eq(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
+/// Number of lease-guarded BGRA DXVA output textures per pipeline (matches `MOTION_DXGI_SLOTS`).
+const DXVA_OUT_RING_SLOTS: usize = 4;
+
+fn acquire_free_dxva_ring_slot(
+    leases: &[Arc<()>; DXVA_OUT_RING_SLOTS],
+    cursor: &mut usize,
+) -> Option<(usize, Arc<()>)> {
+    let start = *cursor % DXVA_OUT_RING_SLOTS;
+    for k in 0..DXVA_OUT_RING_SLOTS {
+        let slot = (start + k) % DXVA_OUT_RING_SLOTS;
+        if Arc::strong_count(&leases[slot]) == 1 {
+            *cursor = (slot + 1) % DXVA_OUT_RING_SLOTS;
+            return Some((slot, Arc::clone(&leases[slot])));
+        }
+    }
+    None
+}
+
 struct DxvaVideoPipeline {
     mgr: IMFDXGIDeviceManager,
     h_device: HANDLE,
     d3d_dev: ID3D11Device,
+    imm_ctx: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_ctx: ID3D11VideoContext,
     multithread: Option<ID3D11Multithread>,
     vp_enum: Option<ID3D11VideoProcessorEnumerator>,
     vp: Option<ID3D11VideoProcessor>,
-    /// 2-slot ping-pong BGRA output ring so D2D reading frame N-1 never races with
-    /// `VideoProcessorBlt` writing frame N.
-    out_tex: [Option<ID3D11Texture2D>; 2],
-    out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2],
+    /// 4-slot lease-guarded BGRA output ring matching `d2d_renderer`'s `MOTION_DXGI_SLOTS`
+    /// so continuous hover redraws never race with `VideoProcessorBlt` writing frame N.
+    out_tex: [Option<ID3D11Texture2D>; DXVA_OUT_RING_SLOTS],
+    out_vpov: [Option<ID3D11VideoProcessorOutputView>; DXVA_OUT_RING_SLOTS],
+    out_leases: [Arc<()>; DXVA_OUT_RING_SLOTS],
     out_ring_idx: usize,
     /// Cached `ID3D11VideoProcessorInputView`s keyed by `(src_tex raw ptr, subresource_index)`,
     /// eliminating ~476/s COM VPIV allocations across concurrent DXVA slots.
@@ -3029,13 +3052,15 @@ impl DxvaVideoPipeline {
                 mgr: bundle.mgr.0.clone(),
                 h_device,
                 d3d_dev: bundle.d3d_dev.clone(),
+                imm_ctx,
                 video_device,
                 video_ctx,
                 multithread,
                 vp_enum: None,
                 vp: None,
-                out_tex: [None, None],
-                out_vpov: [None, None],
+                out_tex: std::array::from_fn(|_| None),
+                out_vpov: std::array::from_fn(|_| None),
+                out_leases: std::array::from_fn(|_| Arc::new(())),
                 out_ring_idx: 0,
                 vpiv_cache: HashMap::with_capacity(24),
                 configured_in_w: 0,
@@ -3061,10 +3086,8 @@ impl DxvaVideoPipeline {
     ) -> Result<(), String> {
         let same_geom = self.vp_enum.is_some()
             && self.vp.is_some()
-            && self.out_tex[0].is_some()
-            && self.out_tex[1].is_some()
-            && self.out_vpov[0].is_some()
-            && self.out_vpov[1].is_some()
+            && self.out_tex.iter().all(Option::is_some)
+            && self.out_vpov.iter().all(Option::is_some)
             && self.configured_in_w == in_w
             && self.configured_in_h == in_h
             && self.configured_out_w == out_w
@@ -3132,9 +3155,11 @@ impl DxvaVideoPipeline {
                 },
             };
 
-            let mut new_out_tex: [Option<ID3D11Texture2D>; 2] = [None, None];
-            let mut new_out_vpov: [Option<ID3D11VideoProcessorOutputView>; 2] = [None, None];
-            for i in 0..2 {
+            let mut new_out_tex: [Option<ID3D11Texture2D>; DXVA_OUT_RING_SLOTS] =
+                std::array::from_fn(|_| None);
+            let mut new_out_vpov: [Option<ID3D11VideoProcessorOutputView>; DXVA_OUT_RING_SLOTS] =
+                std::array::from_fn(|_| None);
+            for i in 0..DXVA_OUT_RING_SLOTS {
                 let mut out_tex_opt: Option<ID3D11Texture2D> = None;
                 self.d3d_dev
                     .CreateTexture2D(&tex_desc, None, Some(&mut out_tex_opt))
@@ -3162,6 +3187,7 @@ impl DxvaVideoPipeline {
             self.vp = Some(vp);
             self.out_tex = new_out_tex;
             self.out_vpov = new_out_vpov;
+            self.out_leases = std::array::from_fn(|_| Arc::new(()));
             self.configured_in_w = in_w;
             self.configured_in_h = in_h;
             self.configured_out_w = out_w;
@@ -3215,7 +3241,7 @@ impl DxvaVideoPipeline {
         out_h: u32,
         yuv_matrix: u32,
         nominal_range: u32,
-    ) -> Result<ID3D11Texture2D, String> {
+    ) -> Result<(ID3D11Texture2D, Option<Arc<()>>), String> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         src_tex.GetDesc(&mut src_desc);
         if src_desc.Width == 0 || src_desc.Height == 0 {
@@ -3278,7 +3304,56 @@ impl DxvaVideoPipeline {
             bottom: out_h as i32,
         };
 
-        let ring_slot = self.out_ring_idx & 1;
+        let (out_tex, out_vpov, lease) = if let Some((ring_slot, lease_token)) =
+            acquire_free_dxva_ring_slot(&self.out_leases, &mut self.out_ring_idx)
+        {
+            (
+                self.out_tex[ring_slot].as_ref().unwrap().clone(),
+                self.out_vpov[ring_slot].as_ref().unwrap().clone(),
+                Some(lease_token),
+            )
+        } else {
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: out_w,
+                Height: out_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut unpooled_tex_opt: Option<ID3D11Texture2D> = None;
+            self.d3d_dev
+                .CreateTexture2D(&tex_desc, None, Some(&mut unpooled_tex_opt))
+                .map_err(|e| format!("CreateTexture2D(BGRA unpooled) 失败: {e}"))?;
+            let unpooled_tex =
+                unpooled_tex_opt.ok_or_else(|| "CreateTexture2D(unpooled) 返回空纹理".to_string())?;
+            let vp_enum = self.vp_enum.as_ref().unwrap();
+            let mut unpooled_vpov_opt: Option<ID3D11VideoProcessorOutputView> = None;
+            self.video_device
+                .CreateVideoProcessorOutputView(
+                    &unpooled_tex,
+                    vp_enum,
+                    &vpov_desc,
+                    Some(&mut unpooled_vpov_opt),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView(unpooled) 失败: {e}"))?;
+            let unpooled_vpov = unpooled_vpov_opt
+                .ok_or_else(|| "CreateVideoProcessorOutputView(unpooled) 返回空".to_string())?;
+            (unpooled_tex, unpooled_vpov, None)
+        };
         let update_src = self
             .last_src_rect
             .map(|r| !rect_eq(r, src_rect))
@@ -3290,7 +3365,6 @@ impl DxvaVideoPipeline {
 
         let blt_res = {
             let vp = self.vp.as_ref().unwrap();
-            let out_vpov = self.out_vpov[ring_slot].as_ref().unwrap();
             let _mt = MultithreadGuard::enter(self.multithread.as_ref());
             if update_src {
                 self.video_ctx
@@ -3318,9 +3392,14 @@ impl DxvaVideoPipeline {
             };
             let res = self
                 .video_ctx
-                .VideoProcessorBlt(vp, out_vpov, 0, std::slice::from_ref(&stream));
+                .VideoProcessorBlt(vp, &out_vpov, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+            if res.is_ok() {
+                // Flush queued GPU blit work while holding `_mt` and `_dev_lock` so D2D sampling
+                // `out_tex` on the UI thread never reads an unflushed or half-written surface.
+                self.imm_ctx.Flush();
+            }
             res
         };
         blt_res.map_err(|e| format!("VideoProcessorBlt 失败: {e}"))?;
@@ -3331,17 +3410,15 @@ impl DxvaVideoPipeline {
         if update_dst {
             self.last_dst_rect = Some(dst_rect);
         }
-        let out_tex = self.out_tex[ring_slot].as_ref().unwrap().clone();
-        self.out_ring_idx = ring_slot ^ 1;
-        Ok(out_tex)
+        Ok((out_tex, lease))
     }
 }
 
 impl Drop for DxvaVideoPipeline {
     fn drop(&mut self) {
         self.vpiv_cache.clear();
-        self.out_vpov = [None, None];
-        self.out_tex = [None, None];
+        self.out_vpov = std::array::from_fn(|_| None);
+        self.out_tex = std::array::from_fn(|_| None);
         self.vp = None;
         self.vp_enum = None;
         if !self.h_device.is_invalid() {
@@ -3852,7 +3929,7 @@ impl Mp4VideoDecoder {
                 compute_scaled_dimensions(self.crop_w, self.crop_h, self.target_dim);
             let downscaled = out_w < self.crop_w || out_h < self.crop_h;
 
-            let out_tex = {
+            let (out_tex, out_lease) = {
                 let pipe = self
                     .dxva
                     .as_mut()
@@ -3886,6 +3963,7 @@ impl Mp4VideoDecoder {
                 frame_seq: self.frame_seq,
                 bgra: Arc::clone(&self.empty_bgra),
                 dxgi_texture: Some(out_tex),
+                _dxgi_lease: out_lease,
                 target_dim: self.target_dim,
             };
             Ok((Some(snap), wait_dur))
@@ -4112,6 +4190,7 @@ impl Mp4VideoDecoder {
                 frame_seq: self.frame_seq,
                 bgra: out_arc,
                 dxgi_texture: None,
+                _dxgi_lease: None,
                 target_dim: cpu_target_dim,
             };
             Ok((Some(snap), wait_dur))
@@ -5065,6 +5144,7 @@ mod tests {
                 frame_seq: i as u64,
                 bgra: Arc::new(vec![0u8; 64]),
                 dxgi_texture: None,
+                _dxgi_lease: None,
                 target_dim: 384,
             };
             st.demote_to_warm(key, req, Some(snap), &mut dropped_frames, &mut dropped_warm);
@@ -5090,6 +5170,7 @@ mod tests {
             frame_seq: 999,
             bgra: Arc::new(vec![1u8; 64]),
             dxgi_texture: None,
+            _dxgi_lease: None,
             target_dim: 384,
         };
         st.demote_to_warm(
@@ -5104,5 +5185,28 @@ mod tests {
             1,
             "replaced warm frame must be returned for outside-lock drop"
         );
+    }
+
+    #[test]
+    fn dxva_ring_slots_skip_leased_and_wrap_around() {
+        let leases: [Arc<()>; DXVA_OUT_RING_SLOTS] = std::array::from_fn(|_| Arc::new(()));
+        let mut cursor = 0usize;
+        let held0 = Arc::clone(&leases[0]);
+        let (slot, tok) = acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot 1");
+        assert_eq!(slot, 1, "leased slot 0 must be skipped");
+        assert_eq!(cursor, 2);
+        drop(tok);
+
+        let held1 = Arc::clone(&leases[1]);
+        let held2 = Arc::clone(&leases[2]);
+        let held3 = Arc::clone(&leases[3]);
+        assert!(
+            acquire_free_dxva_ring_slot(&leases, &mut cursor).is_none(),
+            "when all 4 slots are leased, caller must allocate unpooled instead of overwriting"
+        );
+        drop((held0, held1, held2));
+        let (slot_after, _tok2) = acquire_free_dxva_ring_slot(&leases, &mut cursor).expect("slot");
+        assert_eq!(slot_after, 2);
+        drop(held3);
     }
 }

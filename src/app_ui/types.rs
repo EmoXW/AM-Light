@@ -1859,7 +1859,7 @@ pub enum UiAction {
     ToggleBiliReportHistory,
     OpenWebBilibili,
     // KuGou Music actions
-    StartKuGouQrLogin,
+    StartKuGouQrLogin(kugou_api::KuGouQrLoginMode),
     CancelKuGouQrLogin,
     PasteKuGouCookie,
     VerifyKuGouAccount,

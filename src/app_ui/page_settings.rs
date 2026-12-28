@@ -922,7 +922,16 @@ impl AppUi {
             PlaybackBackend::KuGou => {
                 let account = &self.kugou_account;
                 let mut buttons = vec![
-                    ("扫码登录", primary, UiAction::StartKuGouQrLogin),
+                    (
+                        "扫码登录",
+                        primary,
+                        UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Standard),
+                    ),
+                    (
+                        "概念版扫码",
+                        None,
+                        UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Concept),
+                    ),
                     ("粘贴 Cookie", None, UiAction::PasteKuGouCookie),
                     ("验证账号", None, UiAction::VerifyKuGouAccount),
                     ("打开网页版", None, UiAction::OpenWebKuGou),
@@ -941,7 +950,10 @@ impl AppUi {
                     detail: None,
                     buttons,
                     qr: self.kugou_qr.as_ref().map(|qr| AccountQr {
-                        title: "使用酷狗音乐 App 扫码",
+                        title: match self.kugou_qr_mode {
+                            kugou_api::KuGouQrLoginMode::Standard => "使用酷狗音乐 App 扫码",
+                            kugou_api::KuGouQrLoginMode::Concept => "使用酷狗概念版 App 扫码",
+                        },
                         status: qr.status_text.clone(),
                         status_color: match qr.status_code {
                             2 | 4 => Theme::signal_green(),
@@ -950,7 +962,7 @@ impl AppUi {
                         },
                         note: "",
                         code: QrImage::Modules(qr.qr_width, qr.qr_modules.clone()),
-                        refresh: UiAction::StartKuGouQrLogin,
+                        refresh: UiAction::StartKuGouQrLogin(self.kugou_qr_mode),
                         close: UiAction::CancelKuGouQrLogin,
                     }),
                 })

@@ -125,6 +125,31 @@ static KG_VIP_CACHE: Lazy<Mutex<HashMap<u64, (u32, String)>>> =
 // Public DTOs
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KuGouQrLoginMode {
+    /// Standard KuGou Music app (`appid=1005`).
+    #[default]
+    Standard,
+    /// KuGou Concept / Lite app (`appid=3116`, `clientver=11440`).
+    Concept,
+}
+
+impl KuGouQrLoginMode {
+    pub fn appid(self) -> &'static str {
+        match self {
+            Self::Standard => KG_APPID,
+            Self::Concept => KG_LITE_APPID,
+        }
+    }
+
+    pub fn client_label(self) -> &'static str {
+        match self {
+            Self::Standard => "酷狗音乐",
+            Self::Concept => "酷狗概念版",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct KuGouAccountInfo {
     pub logged_in: bool,
@@ -138,6 +163,11 @@ pub struct KuGouAccountInfo {
     pub dfid: String,
     #[serde(default)]
     pub mid: String,
+    #[serde(default)]
+    pub is_lite: bool,
+    /// Optional enriched normalized cookie (with discovered `vip_type` / `vip_token`) for persistence.
+    #[serde(skip)]
+    pub updated_cookie: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1233,10 +1263,47 @@ pub async fn ensure_registered_dfid(cookie: Option<&str>) -> Result<(String, Str
 // Authentication: QR Login & Account Verification
 // ============================================================================
 
+/// Returns a normalized KuGou cookie with `appid` explicitly overridden (e.g. `3116` for Concept Edition).
+pub fn with_cookie_appid(raw_cookie: &str, appid: &str) -> String {
+    let mut auth = parse_kugou_cookie(raw_cookie);
+    auth.appid = appid.trim().to_string();
+    auth.to_normalized_cookie()
+}
+
+/// Merges verified `vip_type` / `vip_token` into `raw_cookie` without overwriting `token`, `userid`,
+/// `dfid`, `mid`, `t1`, or `appid`. Returns `Some(updated)` only when a new VIP field is added.
+pub fn merge_verified_vip_into_cookie(
+    raw_cookie: &str,
+    vip_type: u32,
+    vip_token: &str,
+) -> Option<String> {
+    let mut auth = parse_kugou_cookie(raw_cookie);
+    if !auth.has_auth() {
+        return None;
+    }
+    let mut changed = false;
+    if vip_type > auth.vip_type {
+        auth.vip_type = vip_type;
+        changed = true;
+    }
+    let vt = vip_token.trim();
+    if !vt.is_empty() && auth.vip_token.trim().is_empty() {
+        auth.vip_token = vt.to_string();
+        changed = true;
+    }
+    changed.then(|| auth.to_normalized_cookie())
+}
+
 /// Generates a KuGou QR code login session rendered natively via `NetEaseQrState` matrix.
 pub async fn generate_qr_login() -> Result<NetEaseQrState, String> {
+    generate_qr_login_with_mode(KuGouQrLoginMode::Standard).await
+}
+
+/// Generates a KuGou QR code login session for either Standard (`1005`) or Concept Edition (`3116`).
+pub async fn generate_qr_login_with_mode(mode: KuGouQrLoginMode) -> Result<NetEaseQrState, String> {
     let _ = ensure_registered_dfid(None).await;
-    let qr_txt = format!("https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={KG_APPID}&");
+    let target_appid = mode.appid();
+    let qr_txt = format!("https://h5.kugou.com/apps/loginQRCode/html/index.html?appid={target_appid}&");
     let json = kg_send_json(KgReqOpts {
         base: KG_LOGIN_BASE,
         path: "/v2/qrcode",
@@ -1276,35 +1343,51 @@ pub async fn generate_qr_login() -> Result<NetEaseQrState, String> {
         .map(|c| matches!(c, QrColor::Dark))
         .collect();
 
+    let status_text = match mode {
+        KuGouQrLoginMode::Standard => "请使用手机「酷狗音乐」扫码登录".to_string(),
+        KuGouQrLoginMode::Concept => "请使用手机「酷狗概念版」扫码登录".to_string(),
+    };
     Ok(NetEaseQrState {
         unikey: key,
         qr_url,
         qr_width: width,
         qr_modules: modules,
         status_code: 1,
-        status_text: "请使用手机「酷狗音乐」扫码登录".to_string(),
+        status_text,
     })
 }
 
 /// Polls KuGou QR code scan status (`0` expired, `1` waiting, `2` scanned, `4` confirmed).
 pub async fn poll_qr_login(qrcode_key: &str) -> Result<KuGouQrPollResult, String> {
+    poll_qr_login_with_mode(qrcode_key, KuGouQrLoginMode::Standard).await
+}
+
+/// Polls KuGou QR code scan status for either Standard (`1005`) or Concept Edition (`3116`).
+pub async fn poll_qr_login_with_mode(
+    qrcode_key: &str,
+    mode: KuGouQrLoginMode,
+) -> Result<KuGouQrPollResult, String> {
     let key = qrcode_key.trim();
     if key.is_empty() {
         return Err("二维码 key 为空".to_string());
     }
     let (guid, mid) = ensure_guid_and_mid("");
     let dfid = cached_dfid("");
+    let mut params = vec![
+        ("plat".to_string(), "4".to_string()),
+        ("appid".to_string(), mode.appid().to_string()),
+        ("srcappid".to_string(), KG_SRCAPPID.to_string()),
+        ("qrcode".to_string(), key.to_string()),
+        ("dev".to_string(), guid.chars().take(10).collect()),
+    ];
+    if mode == KuGouQrLoginMode::Concept {
+        params.push(("clientver".to_string(), KG_LITE_CLIENTVER.to_string()));
+    }
     let json = kg_send_json(KgReqOpts {
         base: KG_LOGIN_BASE,
         path: "/v2/get_userinfo_qrcode",
         is_post: false,
-        params: vec![
-            ("plat".to_string(), "4".to_string()),
-            ("appid".to_string(), KG_APPID.to_string()),
-            ("srcappid".to_string(), KG_SRCAPPID.to_string()),
-            ("qrcode".to_string(), key.to_string()),
-            ("dev".to_string(), guid.chars().take(10).collect()),
-        ],
+        params,
         body: None,
         content_type: None,
         extra_headers: Vec::new(),
@@ -1326,7 +1409,10 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<KuGouQrPollResult, String
         }),
         1 => Ok(KuGouQrPollResult {
             code: 1,
-            message: "等待使用手机「酷狗音乐」扫描二维码…".to_string(),
+            message: match mode {
+                KuGouQrLoginMode::Standard => "等待使用手机「酷狗音乐」扫描二维码…".to_string(),
+                KuGouQrLoginMode::Concept => "等待使用手机「酷狗概念版」扫描二维码…".to_string(),
+            },
             ..Default::default()
         }),
         2 => {
@@ -1385,11 +1471,19 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<KuGouQrPollResult, String
                     .trim()
                     .to_string(),
                 vip_type: value_as_u64(data.get("vip_type")) as u32,
-                appid: String::new(),
+                appid: if mode == KuGouQrLoginMode::Concept {
+                    KG_LITE_APPID.to_string()
+                } else {
+                    String::new()
+                },
+            };
+            let ok_msg = match mode {
+                KuGouQrLoginMode::Standard => "酷狗扫码登录成功".to_string(),
+                KuGouQrLoginMode::Concept => "酷狗概念版扫码登录成功".to_string(),
             };
             Ok(KuGouQrPollResult {
                 code: 4,
-                message: "酷狗扫码登录成功".to_string(),
+                message: ok_msg,
                 cookie: Some(auth.to_normalized_cookie()),
                 uid,
                 nickname,
@@ -1576,6 +1670,11 @@ pub async fn verify_account(raw_cookie: &str) -> Result<KuGouAccountInfo, String
             });
         }
     }
+    let updated_cookie = if vip_call_ok {
+        merge_verified_vip_into_cookie(raw_cookie, vip_type, &vip_token)
+    } else {
+        None
+    };
     if auth.userid > 0 && (vip_type > 0 || !vip_token.is_empty()) {
         if let Ok(mut map) = KG_VIP_CACHE.lock() {
             map.insert(auth.userid, (vip_type, vip_token));
@@ -1585,7 +1684,14 @@ pub async fn verify_account(raw_cookie: &str) -> Result<KuGouAccountInfo, String
         nickname = format!("用户 {}", auth.userid);
     }
 
-    let message = if is_vip && !vip_label.is_empty() {
+    let is_lite = auth.is_lite();
+    let message = if is_lite {
+        if is_vip && !vip_label.is_empty() {
+            format!("已登录：{nickname} (概念版 · {vip_label})")
+        } else {
+            format!("已登录：{nickname} (概念版 · UID {})", auth.userid)
+        }
+    } else if is_vip && !vip_label.is_empty() {
         format!("已登录：{nickname} ({vip_label})")
     } else {
         format!("已登录：{nickname} (UID {})", auth.userid)
@@ -1601,6 +1707,8 @@ pub async fn verify_account(raw_cookie: &str) -> Result<KuGouAccountInfo, String
         message,
         dfid: if dfid == "-" { String::new() } else { dfid },
         mid,
+        is_lite,
+        updated_cookie,
     })
 }
 
@@ -3869,6 +3977,25 @@ async fn fetch_track_privilege_meta(
     Some(meta)
 }
 
+/// Returns `(page_id, ppage_id, pid, stream_clientver)` matching Standard (`1005`) or Concept Edition (`3116`).
+fn stream_params_for_lite(is_lite: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+    if is_lite {
+        (
+            "967177915",
+            "356753938,823673182,967485191",
+            "411",
+            KG_LITE_CLIENTVER,
+        )
+    } else {
+        (
+            "151369488",
+            "463467626,350369493,788954147",
+            "2",
+            KG_STREAM_CLIENTVER,
+        )
+    }
+}
+
 async fn request_v5_url(
     hash: &str,
     quality: &str,
@@ -3879,11 +4006,7 @@ async fn request_v5_url(
     dfid: &str,
 ) -> Result<Value, String> {
     let is_lite = cookie.map(parse_kugou_cookie).is_some_and(|a| a.is_lite());
-    let (page_id, ppage_id, pid) = if is_lite {
-        ("967177915", "356753938,823673182,967485191", "411")
-    } else {
-        ("151369488", "463467626,350369493,788954147", "2")
-    };
+    let (page_id, ppage_id, pid, stream_ver) = stream_params_for_lite(is_lite);
     kg_send_json(KgReqOpts {
         base: KG_GATEWAY_BASE,
         path: "/v5/url",
@@ -3893,8 +4016,8 @@ async fn request_v5_url(
             ("area_code".to_string(), "1".to_string()),
             ("hash".to_string(), hash.to_ascii_lowercase()),
             ("ssa_flag".to_string(), "is_fromtrack".to_string()),
-            ("version".to_string(), KG_STREAM_CLIENTVER.to_string()),
-            ("clientver".to_string(), KG_STREAM_CLIENTVER.to_string()),
+            ("version".to_string(), stream_ver.to_string()),
+            ("clientver".to_string(), stream_ver.to_string()),
             ("page_id".to_string(), page_id.to_string()),
             ("quality".to_string(), quality.to_string()),
             ("album_audio_id".to_string(), mixsongid.to_string()),
@@ -4051,6 +4174,110 @@ async fn request_v6_priv_url(
     .await
 }
 
+struct StreamProbeOutcome {
+    full: Option<ResolvedAudioStream>,
+    best_trial: Option<ResolvedAudioStream>,
+    saw_vip_gate: bool,
+    saw_encrypted: bool,
+    last_err: Option<String>,
+}
+
+async fn try_resolve_stream_with_cookie(
+    primary_hash: &str,
+    meta: &KuGouTrackMeta,
+    album_id: &str,
+    mixsongid: u64,
+    quality: KuGouQuality,
+    cookie: Option<&str>,
+    dfid: &str,
+) -> StreamProbeOutcome {
+    let mut out = StreamProbeOutcome {
+        full: None,
+        best_trial: None,
+        saw_vip_gate: false,
+        saw_encrypted: false,
+        last_err: None,
+    };
+
+    for &(q_code, q_label, kbps) in quality.fallback_chain() {
+        let candidate_hash = match q_code {
+            "high" => {
+                if meta.hash_high.is_empty() {
+                    continue;
+                }
+                meta.hash_high.as_str()
+            }
+            "flac" => {
+                if meta.hash_flac.is_empty() {
+                    continue;
+                }
+                meta.hash_flac.as_str()
+            }
+            "320" => {
+                if meta.hash_320.is_empty() {
+                    continue;
+                }
+                meta.hash_320.as_str()
+            }
+            _ => {
+                if meta.hash_128.is_empty() {
+                    primary_hash
+                } else {
+                    meta.hash_128.as_str()
+                }
+            }
+        };
+
+        match request_v5_url(candidate_hash, q_code, album_id, mixsongid, false, cookie, dfid).await {
+            Ok(json) => {
+                let ext = json.get("extName").and_then(Value::as_str).unwrap_or("");
+                if !ext.is_empty() && !is_plaintext_audio_ext(ext, "") {
+                    out.saw_encrypted = true;
+                }
+                if let Some(stream) = parse_stream_url_response(&json, q_label, kbps, false) {
+                    if !stream.is_trial {
+                        out.full = Some(stream);
+                        return out;
+                    }
+                    // Keep searching lower qualities instead of settling early on a 60s preview clip.
+                    if out.best_trial.is_none() {
+                        out.best_trial = Some(stream);
+                    }
+                    out.saw_vip_gate = true;
+                    continue;
+                }
+                if json.get("status").and_then(Value::as_i64) == Some(2)
+                    || json.get("fail_process").is_some()
+                {
+                    out.saw_vip_gate = true;
+                }
+            }
+            Err(e) => {
+                out.last_err = Some(e);
+            }
+        }
+    }
+
+    // Secondary official endpoint (`/v6/priv_url`) with the user's own session token & cached VIP metadata.
+    let v6_hash = if !meta.hash_128.is_empty() {
+        meta.hash_128.as_str()
+    } else {
+        primary_hash
+    };
+    if let Ok(v6_json) = request_v6_priv_url(v6_hash, mixsongid, cookie, dfid).await {
+        let (full, trial) = parse_v6_priv_url_streams(&v6_json, quality);
+        if let Some(stream) = full {
+            out.full = Some(stream);
+            return out;
+        }
+        if out.best_trial.is_none() {
+            out.best_trial = trial;
+        }
+    }
+
+    out
+}
+
 /// Resolves a direct-playable plaintext KuGou audio stream for `track_id`.
 pub async fn resolve_song_stream(
     track_id: &str,
@@ -4091,92 +4318,69 @@ pub async fn resolve_song_stream(
         }
     }
 
-    let mut saw_vip_gate = false;
-    let mut saw_encrypted = false;
-    let mut best_trial: Option<ResolvedAudioStream> = None;
-    let mut last_err: Option<String> = None;
+    let primary = try_resolve_stream_with_cookie(
+        &primary_hash,
+        &meta,
+        &album_id,
+        mixsongid,
+        quality,
+        cookie,
+        &dfid,
+    )
+    .await;
+    if let Some(stream) = primary.full {
+        return Ok(stream);
+    }
 
-    for &(q_code, q_label, kbps) in quality.fallback_chain() {
-        let candidate_hash = match q_code {
-            "high" => {
-                if meta.hash_high.is_empty() {
-                    continue;
-                }
-                meta.hash_high.as_str()
-            }
-            "flac" => {
-                if meta.hash_flac.is_empty() {
-                    continue;
-                }
-                meta.hash_flac.as_str()
-            }
-            "320" => {
-                if meta.hash_320.is_empty() {
-                    continue;
-                }
-                meta.hash_320.as_str()
-            }
-            _ => {
-                if meta.hash_128.is_empty() {
-                    primary_hash.as_str()
-                } else {
-                    meta.hash_128.as_str()
-                }
-            }
-        };
+    let mut saw_vip_gate = primary.saw_vip_gate;
+    let mut saw_encrypted = primary.saw_encrypted;
+    let mut best_trial = primary.best_trial;
+    let mut last_err = primary.last_err;
 
-        match request_v5_url(candidate_hash, q_code, &album_id, mixsongid, false, cookie, &dfid).await {
-            Ok(json) => {
-                let ext = json.get("extName").and_then(Value::as_str).unwrap_or("");
-                if !ext.is_empty() && !is_plaintext_audio_ext(ext, "") {
-                    saw_encrypted = true;
-                }
-                if let Some(stream) = parse_stream_url_response(&json, q_label, kbps, false) {
-                    if !stream.is_trial {
-                        return Ok(stream);
-                    }
-                    // Keep searching lower qualities instead of settling early on a 60s preview clip.
-                    if best_trial.is_none() {
-                        best_trial = Some(stream);
-                    }
-                    saw_vip_gate = true;
-                    continue;
-                }
-                if json.get("status").and_then(Value::as_i64) == Some(2)
-                    || json.get("fail_process").is_some()
-                {
-                    saw_vip_gate = true;
-                }
+    let auth = cookie.map(parse_kugou_cookie).unwrap_or_default();
+    let authed = auth.has_auth();
+    let is_lite = auth.is_lite();
+
+    // KuGou Concept Edition VIP entitlements are scoped to appid=3116 / clientver=11440 / pid=411.
+    // When a logged-in standard session only receives a 60s preview or VIP gate, retry once under appid=3116.
+    if authed && !is_lite && (best_trial.is_some() || saw_vip_gate) {
+        if let Some(raw_ck) = cookie {
+            let lite_ck = with_cookie_appid(raw_ck, KG_LITE_APPID);
+            let lite = try_resolve_stream_with_cookie(
+                &primary_hash,
+                &meta,
+                &album_id,
+                mixsongid,
+                quality,
+                Some(&lite_ck),
+                &dfid,
+            )
+            .await;
+            if let Some(stream) = lite.full {
+                crate::logger::info(
+                    "kugou",
+                    &format!("Resolved full stream for {} via Concept Edition (appid=3116) retry", primary_hash),
+                );
+                return Ok(stream);
             }
-            Err(e) => {
-                last_err = Some(e);
+            saw_vip_gate |= lite.saw_vip_gate;
+            saw_encrypted |= lite.saw_encrypted;
+            if best_trial.is_none() {
+                best_trial = lite.best_trial;
+            }
+            if last_err.is_none() {
+                last_err = lite.last_err;
             }
         }
     }
 
-    // Secondary official endpoint (`/v6/priv_url`) with the user's own session token & cached VIP metadata.
-    let v6_hash = if !meta.hash_128.is_empty() {
-        meta.hash_128.as_str()
-    } else {
-        primary_hash.as_str()
-    };
-    if let Ok(v6_json) = request_v6_priv_url(v6_hash, mixsongid, cookie, &dfid).await {
-        let (full, trial) = parse_v6_priv_url_streams(&v6_json, quality);
-        if let Some(stream) = full {
-            return Ok(stream);
-        }
-        if best_trial.is_none() {
-            best_trial = trial;
-        }
-    }
-
-    let authed = cookie.map(parse_kugou_cookie).is_some_and(|a| a.has_auth());
     crate::logger::warn(
         "kugou",
         &format!(
-            "No full plaintext stream for {} (authed={}, vip_gate={}, encrypted={}, has_trial={}, quality={:?})",
+            "No full plaintext stream for {} (authed={}, is_lite={}, vip_gate={}, encrypted={}, has_trial={}, quality={:?})",
             primary_hash,
             authed,
+            is_lite,
             saw_vip_gate,
             saw_encrypted,
             best_trial.is_some(),
@@ -4598,5 +4802,43 @@ mod tests {
         let tst = parse_stream_url_response(&trial_resp, "试听 128k MP3", 128, true).expect("trial");
         assert!(tst.is_trial);
         assert_eq!(tst.trial_end_ms, Some(60000));
+    }
+
+    #[test]
+    fn concept_edition_cookie_vip_merge_and_stream_params() {
+        assert_eq!(KuGouQrLoginMode::Standard.appid(), "1005");
+        assert_eq!(KuGouQrLoginMode::Concept.appid(), "3116");
+
+        let std_ck = "token=TOK_ABC; userid=12345; dfid=DF1; mid=999";
+        let lite_ck = with_cookie_appid(std_ck, KG_LITE_APPID);
+        let parsed = parse_kugou_cookie(&lite_ck);
+        assert!(parsed.is_lite());
+        assert_eq!(parsed.appid, "3116");
+        assert_eq!(parsed.token, "TOK_ABC");
+        assert_eq!(parsed.userid, 12345);
+
+        let merged = merge_verified_vip_into_cookie(&lite_ck, 6, "VIP_TOK_99").expect("merged");
+        let mp = parse_kugou_cookie(&merged);
+        assert!(mp.is_lite(), "VIP merge must preserve appid=3116");
+        assert_eq!(mp.vip_type, 6);
+        assert_eq!(mp.vip_token, "VIP_TOK_99");
+        assert!(
+            merge_verified_vip_into_cookie(&merged, 6, "VIP_TOK_99").is_none(),
+            "re-merging identical VIP fields must be a no-op"
+        );
+
+        let (lite_page, _, lite_pid, lite_ver) = stream_params_for_lite(true);
+        assert_eq!(lite_page, "967177915");
+        assert_eq!(lite_pid, "411");
+        assert_eq!(lite_ver, KG_LITE_CLIENTVER);
+
+        let (std_page, _, std_pid, std_ver) = stream_params_for_lite(false);
+        assert_eq!(std_page, "151369488");
+        assert_eq!(std_pid, "2");
+        assert_eq!(std_ver, KG_STREAM_CLIENTVER);
+
+        let k_std = sign_track_key_for_appid("deadbeef", "111", 42, KG_APPID);
+        let k_lite = sign_track_key_for_appid("deadbeef", "111", 42, KG_LITE_APPID);
+        assert_ne!(k_std, k_lite, "Concept Edition must sign with Lite track key salt");
     }
 }

@@ -19718,7 +19718,17 @@ fn kugou_settings_home_and_sources_qr_offscreen_proof() {
     assert!(ui
         .hit_regions
         .iter()
-        .any(|h| matches!(h.action, UiAction::StartKuGouQrLogin)));
+        .any(|h| matches!(h.action, UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Standard))));
+    assert!(ui
+        .hit_regions
+        .iter()
+        .any(|h| matches!(h.action, UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Concept))));
+    ui.kugou_qr_mode = kugou_api::KuGouQrLoginMode::Concept;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(ui
+        .hit_regions
+        .iter()
+        .any(|h| matches!(h.action, UiAction::StartKuGouQrLogin(kugou_api::KuGouQrLoginMode::Concept))));
     assert!(ui
         .hit_regions
         .iter()
@@ -24392,6 +24402,164 @@ fn whats_new_and_transfer_modals_redesign_proof() {
         "animation_speed=2.0 must get a popover as far in half the time ({m_t_1x_later} != {m_t_2x})"
     );
     ui.show_more_popover = false;
+
+    assert_eq!(r.total_d2d_end_draw_errors(), err_before);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn am_home_cover_hover_no_flicker() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightAmHomeHoverFlicker"));
+    r.resize(1280, 820, 1.0);
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    i18n::set_active_language(AppLanguage::ZhCn);
+    let err_before = r.total_d2d_end_draw_errors();
+
+    for theme_mode in [AppThemeMode::Dark, AppThemeMode::Light] {
+        let mut ui = AppUi::new(0);
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.theme_mode = theme_mode;
+        ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
+        ui.settings.reduce_motion = false;
+        ui.settings.motion_artwork_enabled = true;
+        ui.is_window_focused = true;
+        ui.route = PageRoute::Home;
+        ui.route_trans = 1.0;
+
+        let art_url = "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/aa/bb/cc/aabbcc/600x600bb.jpg";
+        let make_art = |val: u8| {
+            let w = 128u32;
+            let h = 128u32;
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                pixels.extend_from_slice(&[val.wrapping_sub(20), val.wrapping_sub(40), val, 255]);
+            }
+            d2d_renderer::DecodedArtworkCpu {
+                pixels,
+                width: w,
+                height: h,
+                palette: [Color::rgb(val, 110, 140); 4],
+            }
+        };
+        assert!(r.upload_decoded_artwork(art_url.to_string(), make_art(180), true));
+        assert!(r.upload_decoded_artwork(art_url.to_string(), make_art(180), false));
+
+        ui.home_shelves = vec![am_api::EditorialShelf {
+            title: "为你推荐".to_string(),
+            subtitle: String::new(),
+            kind: am_api::EditorialShelfKind::SquareShelf,
+            items: vec![am_api::EditorialItem {
+                id: "pl.test-hover-1".to_string(),
+                kind: "playlists".to_string(),
+                play_kind: "playlists".to_string(),
+                title: "Test Cover".to_string(),
+                subtitle: "Apple Music".to_string(),
+                badge: String::new(),
+                artwork_url: art_url.to_string(),
+                motion_video_url: None,
+                motion_tall_video_url: None,
+                storefront: "cn".to_string(),
+            }],
+        }];
+        ui.home_shelves_rev = ui.home_shelves_rev.wrapping_add(1);
+        ui.on_playback_state_changed(SmtcState {
+            active: true,
+            status: "Playing".to_string(),
+            title: "Now Playing".to_string(),
+            artist: "Artist".to_string(),
+            adam_id: Some("12345".to_string()),
+            position_sec: 12.0,
+            duration_sec: 180.0,
+            position_is_calibrated: true,
+            backend_mode: PlaybackBackend::AppleMusicNative.mode_tag().to_string(),
+            ..Default::default()
+        });
+
+        // Wait past the 180ms initial fade-in for the newly-uploaded test cover.
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        ui.mouse_pos = (10.0, 10.0);
+        for _ in 0..4 {
+            ui.step_and_render_ex(&mut r, 0.016, false);
+        }
+        let card_rect = ui
+            .hit_regions
+            .iter()
+            .find(|h| matches!(h.action, UiAction::OpenContainerFromCard { ref id, .. } if id == "pl.test-hover-1"))
+            .map(|h| h.rect)
+            .unwrap_or_else(|| {
+                panic!(
+                    "AM Home card hit region must exist (win={}x{}, shelves_area={:?}, hit_count={}, sample={:?})",
+                    r.logical_width(),
+                    r.logical_height(),
+                    ui.shelves.area,
+                    ui.hit_regions.len(),
+                    ui.hit_regions.iter().take(12).map(|h| format!("{:?}@{:?}", h.action, h.rect)).collect::<Vec<_>>()
+                )
+            });
+
+        let sample_mean_luma = |r: &D2DRenderer| -> f32 {
+            let (w, _h, bgra) = r.readback_backbuffer_bgra().expect("readback");
+            let s = r.dpi_scale.max(1.0);
+            let x0 = ((card_rect.x + 24.0) * s) as u32;
+            let x1 = ((card_rect.right() - 24.0) * s) as u32;
+            let y0 = ((card_rect.y + 20.0) * s) as u32;
+            let y1 = ((card_rect.y + card_rect.w * 0.45) * s) as u32;
+            let mut sum = 0.0f32;
+            let mut cnt = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    let b = bgra[i] as f32 / 255.0;
+                    let g = bgra[i + 1] as f32 / 255.0;
+                    let rr = bgra[i + 2] as f32 / 255.0;
+                    sum += 0.2126 * rr + 0.7152 * g + 0.0722 * b;
+                    cnt += 1;
+                }
+            }
+            sum / cnt.max(1) as f32
+        };
+
+        let idle_luma = sample_mean_luma(&r);
+        let mut lumas = Vec::new();
+        ui.mouse_pos = (card_rect.center_x(), card_rect.y + card_rect.w * 0.35);
+        for _ in 0..12 {
+            ui.step_and_render_ex(&mut r, 0.016, false);
+            lumas.push(sample_mean_luma(&r));
+        }
+        let settled_hov_luma = *lumas.last().unwrap();
+        assert!(
+            settled_hov_luma < idle_luma,
+            "hovered card cover should subtly dim ({theme_mode:?}): idle={idle_luma:.4} hov={settled_hov_luma:.4}"
+        );
+        for win in lumas.windows(2) {
+            assert!(
+                win[1] <= win[0] + 0.008,
+                "AM Home cover flicker detected on hover ({theme_mode:?}): {:.4} -> {:.4} ({lumas:?})",
+                win[0],
+                win[1]
+            );
+        }
+
+        let mut leave_lumas = Vec::new();
+        ui.mouse_pos = (10.0, 10.0);
+        for _ in 0..14 {
+            ui.step_and_render_ex(&mut r, 0.02, false);
+            leave_lumas.push(sample_mean_luma(&r));
+        }
+        for win in leave_lumas.windows(2) {
+            assert!(
+                win[1] + 0.008 >= win[0],
+                "AM Home cover flicker detected on hover leave ({theme_mode:?}): {:.4} -> {:.4} ({leave_lumas:?})",
+                win[0],
+                win[1]
+            );
+        }
+    }
 
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);

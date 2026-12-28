@@ -463,6 +463,7 @@ impl AppUi {
             qq_qr_create_seq: 0,
             kugou_account: init_kg_account,
             kugou_qr: None,
+            kugou_qr_mode: kugou_api::KuGouQrLoginMode::Standard,
             local_home_summary: String::new(),
             local_scanning: false,
             local_rescan_queued: false,

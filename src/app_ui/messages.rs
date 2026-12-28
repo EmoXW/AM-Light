@@ -1438,7 +1438,7 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::KuGouAccountVerified { cookie, info } => {
+                AsyncMsg::KuGouAccountVerified { cookie, mut info } => {
                     if self.settings.kugou_cookie.trim().is_empty()
                         || self.settings.kugou_cookie != cookie
                     {
@@ -1452,11 +1452,19 @@ impl AppUi {
                     }
                     if info.logged_in {
                         let uid_changed = self.settings.kugou_uid != info.uid;
+                        let cookie_updated = info
+                            .updated_cookie
+                            .take()
+                            .filter(|c| !c.trim().is_empty() && *c != self.settings.kugou_cookie);
                         let settings_changed = uid_changed
+                            || cookie_updated.is_some()
                             || self.settings.kugou_nickname != info.nickname
                             || (!info.avatar_url.trim().is_empty()
                                 && self.settings.kugou_avatar_url != info.avatar_url)
                             || !info.dfid.is_empty();
+                        if let Some(updated) = cookie_updated {
+                            self.settings.kugou_cookie = updated;
+                        }
                         self.settings.kugou_uid = info.uid;
                         self.settings.kugou_nickname = info.nickname.clone();
                         if !info.avatar_url.trim().is_empty() {
