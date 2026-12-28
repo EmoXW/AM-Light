@@ -1466,6 +1466,8 @@ pub enum SfIcon {
     AlignRight,
     /// Outlined notification bell (Bilibili messages).
     Bell,
+    /// Outlined envelope (NetEase private messages inbox).
+    Mail,
     /// Stylized flame (Bilibili popular/trending).
     Flame,
     /// Rounded dual-antenna TV glyph (Bilibili brand mark).

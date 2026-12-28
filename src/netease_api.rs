@@ -459,6 +459,29 @@ fn format_play_count(n: u64) -> String {
     }
 }
 
+/// Compact play count badge for playlist/podcast cover corners (`55.8万`, `1.2亿`, `8600`).
+pub fn format_compact_play_count(n: u64) -> String {
+    if n >= 100_000_000 {
+        let v = n as f64 / 100_000_000.0;
+        if v >= 10.0 {
+            format!("{v:.0}亿")
+        } else {
+            format!("{v:.1}亿")
+        }
+    } else if n >= 10_000 {
+        let v = n as f64 / 10_000.0;
+        if v >= 100.0 {
+            format!("{v:.0}万")
+        } else {
+            format!("{v:.1}万")
+        }
+    } else if n > 0 {
+        n.to_string()
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NePlayAccess {
     Full,
@@ -1691,6 +1714,24 @@ pub async fn fetch_home_bundle(
             None
         }
     };
+    let dj_hot_fut = async {
+        ne_eapi_or_get_json(
+            "/api/dj/hot",
+            json!({"limit": 12, "offset": 0}),
+            "https://music.163.com/api/dj/hot?limit=12&offset=0",
+            eff_cookie,
+        )
+        .await
+        .ok()
+    };
+    let dj_prog_fut = async {
+        ne_get_json(
+            "https://music.163.com/api/personalized/djprogram",
+            eff_cookie,
+        )
+        .await
+        .ok()
+    };
 
     let (
         pers_res,
@@ -1704,6 +1745,8 @@ pub async fn fetch_home_bundle(
         daily_pls_opt,
         recent_songs_opt,
         week_rank_opt,
+        dj_hot_opt,
+        dj_prog_opt,
     ) = tokio::join!(
         pers_fut,
         top_fut,
@@ -1716,6 +1759,8 @@ pub async fn fetch_home_bundle(
         daily_pls_fut,
         recent_songs_fut,
         week_rank_fut,
+        dj_hot_fut,
+        dj_prog_fut,
     );
 
     let mut home_sections: Vec<HomeSection> = Vec::new();
@@ -1729,94 +1774,126 @@ pub async fn fetch_home_bundle(
     let recent_songs = recent_songs_opt.unwrap_or_default();
     let week_rank = week_rank_opt.unwrap_or_default();
 
-    // 1. Logged-in Quick Action Grid (Daily Rec w/ real first-song artwork, Personal FM, Recent, Play Ranking)
-    if has_login {
-        let daily_cover = daily_songs
-            .first()
-            .and_then(|d| d.track.artwork_url.clone())
-            .or_else(|| daily_pls.first().and_then(|p| p.artwork_url.clone()));
-        let daily_sub = if let Some(first) = daily_songs.first() {
-            format!("{} 首 · 首推《{}》", daily_songs.len(), first.track.name)
-        } else {
-            "根据你的听歌口味每日 6:00 更新".to_string()
-        };
-        let recent_cover = recent_songs
-            .first()
-            .and_then(|e| e.track.artwork_url.clone())
-            .or_else(|| daily_cover.clone());
-        let recent_sub = if let Some(first) = recent_songs.first() {
-            format!("上次听：{} · {}", first.track.name, first.track.artist_name)
-        } else {
-            "查看网易云云端最近播放".to_string()
-        };
-        let rank_cover = week_rank
-            .first()
-            .and_then(|e| e.track.artwork_url.clone())
-            .or_else(|| recent_cover.clone());
-        let rank_sub = if let Some(first) = week_rank.first() {
-            format!("本周常听：{}", first.track.name)
-        } else {
-            "最近一周与所有时间听歌排行".to_string()
-        };
-        let fm_cover = daily_songs
-            .get(1)
-            .and_then(|d| d.track.artwork_url.clone())
-            .or_else(|| daily_cover.clone());
-
-        home_sections.push(HomeSection {
-            id: "ne-quick-actions".to_string(),
-            title: "为你定制".to_string(),
-            subtitle: "每日推荐 · 私人 FM · 听歌记录".to_string(),
-            layout: HomeSectionLayout::QuickActionGrid,
-            items: vec![
-                PlatformCard {
-                    id: "daily".to_string(),
-                    kind: "ne-daily".to_string(),
-                    title: "每日歌曲推荐".to_string(),
-                    subtitle: daily_sub,
-                    description: "每日 6:00 更新的专属歌单".to_string(),
-                    artwork_url: daily_cover,
-                    badge: Some("每日推荐".to_string()),
-                    item_count: u32::try_from(daily_songs.len()).ok().filter(|&n| n > 0),
-                    ..Default::default()
-                },
-                PlatformCard {
-                    id: "fm".to_string(),
-                    kind: "ne-station".to_string(),
-                    title: "私人 FM".to_string(),
-                    subtitle: "实时随机推送符合口味的单曲流".to_string(),
-                    description: String::new(),
-                    artwork_url: fm_cover,
-                    badge: Some("电台".to_string()),
-                    ..Default::default()
-                },
-                PlatformCard {
-                    id: "recent".to_string(),
-                    kind: "ne-recent".to_string(),
-                    title: "最近播放".to_string(),
-                    subtitle: recent_sub,
-                    description: String::new(),
-                    artwork_url: recent_cover,
-                    badge: Some("云端足迹".to_string()),
-                    item_count: u32::try_from(recent_songs.len()).ok().filter(|&n| n > 0),
-                    ..Default::default()
-                },
-                PlatformCard {
-                    id: "week".to_string(),
-                    kind: "ne-ranking-week".to_string(),
-                    title: "听歌排行".to_string(),
-                    subtitle: rank_sub,
-                    description: String::new(),
-                    artwork_url: rank_cover,
-                    badge: Some("听歌榜".to_string()),
-                    item_count: u32::try_from(week_rank.len()).ok().filter(|&n| n > 0),
-                    ..Default::default()
-                },
-            ],
-            tracks: Vec::new(),
-            more: ShelfMoreTarget::OpenRoute(LibraryTabKind::ForYou),
+    // 1. Official NetEase top 5 feature cards (Daily Rec, Personal Radar, Heartbeat, Personal FM, Similar Songs)
+    let first_daily_song = daily_songs.first().map(|d| &d.track);
+    let daily_cover = first_daily_song
+        .and_then(|t| t.artwork_url.clone())
+        .or_else(|| daily_pls.first().and_then(|p| p.artwork_url.clone()))
+        .or_else(|| {
+            pers_res.as_ref().ok().and_then(|j| {
+                j.pointer("/result/0/picUrl")
+                    .and_then(Value::as_str)
+                    .map(|u| upgrade_https_cover(u, 480))
+                    .filter(|s| !s.is_empty())
+            })
         });
-    }
+    let daily_sub = if let Some(first) = first_daily_song {
+        format!("每日推荐 | 从「{}」听起", first.name)
+    } else if has_login {
+        "根据你的听歌口味每日 6:00 更新".to_string()
+    } else {
+        "登录解锁每日专属推荐".to_string()
+    };
+    let radar_card = daily_pls
+        .iter()
+        .find(|p| p.title.contains("雷达") || p.title.to_ascii_lowercase().contains("radar"))
+        .or_else(|| daily_pls.first());
+    let radar_id = radar_card
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "3136952023".to_string());
+    let radar_cover = radar_card
+        .and_then(|p| p.artwork_url.clone())
+        .or_else(|| daily_songs.get(1).and_then(|d| d.track.artwork_url.clone()))
+        .or_else(|| daily_cover.clone());
+    let radar_sub = if let Some(second) = daily_songs.get(1) {
+        format!("今天从《{}》听起", second.track.name)
+    } else if let Some(rc) = radar_card {
+        rc.subtitle.clone()
+    } else {
+        "你的专属音乐雷达".to_string()
+    };
+    let hb_cover = recent_songs
+        .first()
+        .and_then(|e| e.track.artwork_url.clone())
+        .or_else(|| daily_songs.get(2).and_then(|d| d.track.artwork_url.clone()))
+        .or_else(|| daily_cover.clone());
+    let fm_cover = daily_songs
+        .get(3)
+        .and_then(|d| d.track.artwork_url.clone())
+        .or_else(|| week_rank.first().and_then(|e| e.track.artwork_url.clone()))
+        .or_else(|| daily_cover.clone());
+    let fm_sub = if let Some(t) = daily_songs.get(3).map(|d| &d.track).or_else(|| recent_songs.get(1).map(|e| &e.track)) {
+        format!("从「{}」开始", t.name)
+    } else {
+        "实时随机推送符合口味的单曲".to_string()
+    };
+    let simi_cover = week_rank
+        .first()
+        .and_then(|e| e.track.artwork_url.clone())
+        .or_else(|| recent_songs.get(2).and_then(|e| e.track.artwork_url.clone()))
+        .or_else(|| daily_cover.clone());
+
+    home_sections.push(HomeSection {
+        id: "ne-feature-cards".to_string(),
+        title: String::new(),
+        subtitle: String::new(),
+        layout: HomeSectionLayout::HomeTopPicks,
+        items: vec![
+            PlatformCard {
+                id: "daily".to_string(),
+                kind: "ne-daily".to_string(),
+                title: "每日推荐".to_string(),
+                subtitle: daily_sub,
+                description: "每日 6:00 更新的专属歌单".to_string(),
+                artwork_url: daily_cover,
+                badge: Some("daily".to_string()),
+                item_count: u32::try_from(daily_songs.len()).ok().filter(|&n| n > 0),
+                ..Default::default()
+            },
+            PlatformCard {
+                id: radar_id,
+                kind: "ne-playlist".to_string(),
+                title: "私人雷达".to_string(),
+                subtitle: radar_sub,
+                description: "根据近期听歌品味实时更新".to_string(),
+                artwork_url: radar_cover,
+                badge: Some("radar".to_string()),
+                ..Default::default()
+            },
+            PlatformCard {
+                id: "heartbeat".to_string(),
+                kind: "ne-station".to_string(),
+                title: "心动模式".to_string(),
+                subtitle: "你的红心歌曲和更多相似推荐".to_string(),
+                description: String::new(),
+                artwork_url: hb_cover,
+                badge: Some("heartbeat".to_string()),
+                ..Default::default()
+            },
+            PlatformCard {
+                id: "fm".to_string(),
+                kind: "ne-station".to_string(),
+                title: "私人漫游".to_string(),
+                subtitle: fm_sub,
+                description: String::new(),
+                artwork_url: fm_cover,
+                badge: Some("fm".to_string()),
+                ..Default::default()
+            },
+            PlatformCard {
+                id: "simi".to_string(),
+                kind: "ne-station".to_string(),
+                title: "相似歌曲".to_string(),
+                subtitle: "从你喜欢的歌听起".to_string(),
+                description: String::new(),
+                artwork_url: simi_cover,
+                badge: Some("simi".to_string()),
+                ..Default::default()
+            },
+        ],
+        tracks: Vec::new(),
+        more: ShelfMoreTarget::None,
+    });
 
     // 2. Daily Recommended Playlists & Private Radar (logged-in)
     if !daily_pls.is_empty() {
@@ -1828,7 +1905,7 @@ pub async fn fetch_home_bundle(
             title: "每日推荐歌单 · 私人雷达".to_string(),
             subtitle: "基于近期听歌品味实时生成".to_string(),
             layout: HomeSectionLayout::HomeTopPicks,
-            items: daily_pls,
+            items: daily_pls.clone(),
             tracks: Vec::new(),
             more: ShelfMoreTarget::ExpandInline,
         });
@@ -1882,18 +1959,11 @@ pub async fn fetch_home_bundle(
         }
     }
     if !pers_cards.is_empty() {
-        let layout = if has_login && !home_sections.iter().any(|s| s.id == "ne-daily-playlists") {
-            HomeSectionLayout::HomeTopPicks
-        } else if !has_login {
-            HomeSectionLayout::HomeTopPicks
-        } else {
-            HomeSectionLayout::SquareShelf
-        };
         home_sections.push(HomeSection {
             id: "ne-personalized-playlists".to_string(),
-            title: "为你推荐 · 网易云精选".to_string(),
-            subtitle: "热门精选歌单与个性化推荐".to_string(),
-            layout,
+            title: "推荐歌单".to_string(),
+            subtitle: String::new(),
+            layout: HomeSectionLayout::SquareShelf,
             items: pers_cards,
             tracks: Vec::new(),
             more: ShelfMoreTarget::ExpandInline,
@@ -1977,8 +2047,8 @@ pub async fn fetch_home_bundle(
         let home_charts: Vec<PlatformCard> = all_charts.iter().take(12).cloned().collect();
         home_sections.push(HomeSection {
             id: "ne-official-charts".to_string(),
-            title: "官方排行榜".to_string(),
-            subtitle: "飙升榜 · 新歌榜 · 热歌榜 · 原创榜".to_string(),
+            title: "榜单精选".to_string(),
+            subtitle: String::new(),
             layout: HomeSectionLayout::SquareShelf,
             items: home_charts,
             tracks: Vec::new(),
@@ -2020,6 +2090,15 @@ pub async fn fetch_home_bundle(
                     id: "ne-new-songs".to_string(),
                     title: "推荐新音乐".to_string(),
                     subtitle: "最新上线单曲 · 点击即播".to_string(),
+                    layout: HomeSectionLayout::TrackGrid,
+                    items: tr_items.clone(),
+                    tracks: tr_list.clone(),
+                    more: ShelfMoreTarget::ExpandInline,
+                });
+                browse_sections.push(HomeSection {
+                    id: "ne-browse-new-songs".to_string(),
+                    title: "最新音乐".to_string(),
+                    subtitle: String::new(),
                     layout: HomeSectionLayout::TrackGrid,
                     items: tr_items,
                     tracks: tr_list,
@@ -2129,11 +2208,36 @@ pub async fn fetch_home_bundle(
         });
     }
 
-    // 10. High-Quality Playlists (Browse)
+    // 10. High-Quality Playlists (Browse: Official / Featured Playlists)
     let hq_cards = hqpl_res
         .as_ref()
-        .map(|j| parse_community_playlists_cards(j, "精品歌单", 12))
+        .map(|j| parse_community_playlists_cards(j, "官方歌单", 12))
         .unwrap_or_default();
+    let official_cards = if !daily_pls.is_empty() {
+        let mut combined = daily_pls.clone();
+        for c in &hq_cards {
+            if !combined.iter().any(|x| x.id == c.id) {
+                combined.push(c.clone());
+            }
+        }
+        combined
+    } else {
+        hq_cards.clone()
+    };
+    if !official_cards.is_empty() {
+        browse_sections.insert(
+            0,
+            HomeSection {
+                id: "ne-browse-official-playlists".to_string(),
+                title: "官方歌单".to_string(),
+                subtitle: String::new(),
+                layout: HomeSectionLayout::HomeTopPicks,
+                items: official_cards,
+                tracks: Vec::new(),
+                more: ShelfMoreTarget::ExpandInline,
+            },
+        );
+    }
     if !hq_cards.is_empty() {
         browse_sections.push(HomeSection {
             id: "ne-browse-hq-playlists".to_string(),
@@ -2144,6 +2248,36 @@ pub async fn fetch_home_bundle(
             tracks: Vec::new(),
             more: ShelfMoreTarget::ExpandInline,
         });
+    }
+
+    // 10b. Hot Podcasts & Featured DJ Programs (Browse)
+    if let Some(ref dj_j) = dj_hot_opt {
+        let pod_cards = parse_dj_radio_cards(dj_j, 12, "热门播客");
+        if !pod_cards.is_empty() {
+            browse_sections.push(HomeSection {
+                id: "ne-browse-podcasts".to_string(),
+                title: "热门播客".to_string(),
+                subtitle: String::new(),
+                layout: HomeSectionLayout::SquareShelf,
+                items: pod_cards,
+                tracks: Vec::new(),
+                more: ShelfMoreTarget::ExpandInline,
+            });
+        }
+    }
+    if let Some(ref dp_j) = dj_prog_opt {
+        let prog_cards = parse_dj_program_cards(dp_j, 10);
+        if !prog_cards.is_empty() {
+            browse_sections.push(HomeSection {
+                id: "ne-browse-djprograms".to_string(),
+                title: "精选播客节目".to_string(),
+                subtitle: String::new(),
+                layout: HomeSectionLayout::TrackGrid,
+                items: prog_cards,
+                tracks: Vec::new(),
+                more: ShelfMoreTarget::ExpandInline,
+            });
+        }
     }
 
     // 11. Hot Community Playlists (Browse)
@@ -2479,9 +2613,232 @@ pub async fn fetch_station_tracks(station_id: &str, cookie: Option<&str>) -> Res
         }
         return Err("未能获取网易云私人 FM 曲目，请稍后重试".to_string());
     }
+    if station_id == "heartbeat" {
+        if let Some(ck) = cookie.map(normalize_netease_cookie).filter(|s| has_music_u_cookie(s)) {
+            if let Ok(acct) = verify_account(&ck).await {
+                if acct.logged_in && acct.uid > 0 {
+                    if let Ok(pls) = fetch_user_playlists_categorized(acct.uid, &ck).await {
+                        if let Some(liked) = pls.liked {
+                            if let Ok(det) = fetch_container_detail("ne-playlist", &liked.id, &liked.title, Some(&ck)).await {
+                                if let Some(seed) = det.tracks.first() {
+                                    let tracks = fetch_heartbeat_tracks(&seed.id, &liked.id, None, &ck).await?;
+                                    if !tracks.is_empty() {
+                                        return Ok(tracks);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Err("心动模式需要先登录网易云账号并拥有红心歌曲".to_string());
+    }
+    if station_id == "simi" {
+        let seed_id = if let Some(ck) = cookie.map(normalize_netease_cookie).filter(|s| has_music_u_cookie(s)) {
+            let from_recent = fetch_recent_songs(&ck, 1)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().next().map(|e| e.track.id));
+            if from_recent.is_some() {
+                from_recent
+            } else {
+                fetch_daily_songs_detailed(&ck)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().next().map(|d| d.track.id))
+            }
+        } else {
+            None
+        };
+        if let Some(sid) = seed_id {
+            if let Ok(tracks) = fetch_similar_songs(&sid, cookie).await {
+                if !tracks.is_empty() {
+                    return Ok(tracks);
+                }
+            }
+        }
+        let det = fetch_container_detail("ne-playlist", "3778678", "相似推荐", cookie).await?;
+        return Ok(det.tracks);
+    }
     // Numeric playlist-backed radio channel (e.g. 19723756 / 3778678)
     let det = fetch_container_detail("ne-playlist", station_id, "网易云电台", cookie).await?;
     Ok(det.tracks)
+}
+
+/// Fetches community playlists for a Browse category tab (`VIP`, `欧美`, `电音`, `情歌`, `运动`, `跑步`, etc.).
+pub async fn fetch_category_playlists(
+    cat: &str,
+    cookie: Option<&str>,
+    limit: usize,
+) -> Result<Vec<PlatformCard>, String> {
+    let lim = limit.clamp(6, 36);
+    let encoded_cat: String = url::form_urlencoded::byte_serialize(cat.as_bytes()).collect();
+    let fallback_url = format!(
+        "https://music.163.com/api/playlist/list?cat={encoded_cat}&order=hot&limit={lim}&offset=0"
+    );
+    let json = ne_eapi_or_get_json(
+        "/api/playlist/list",
+        json!({"cat": cat, "order": "hot", "limit": lim, "offset": 0, "total": true}),
+        &fallback_url,
+        cookie,
+    )
+    .await?;
+    Ok(parse_community_playlists_cards(&json, cat, lim))
+}
+
+fn parse_dj_radio_cards(json: &Value, max_items: usize, default_badge: &str) -> Vec<PlatformCard> {
+    let arr = json
+        .get("djRadios")
+        .or_else(|| json.get("toplist"))
+        .or_else(|| json.get("data"))
+        .and_then(Value::as_array);
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(max_items));
+    for item in arr.iter().take(max_items) {
+        let Some(id) = item.get("id").and_then(extract_positive_i64) else {
+            continue;
+        };
+        let title = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let sub = item
+            .get("rcmdtext")
+            .or_else(|| item.get("rcmdText"))
+            .or_else(|| item.pointer("/dj/nickname"))
+            .or_else(|| item.get("category"))
+            .and_then(Value::as_str)
+            .unwrap_or(default_badge)
+            .trim()
+            .to_string();
+        let art = upgrade_https_cover(
+            item.get("picUrl")
+                .or_else(|| item.get("intervenePicUrl"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            480,
+        );
+        let pc = item
+            .get("playCount")
+            .or_else(|| item.get("subCount"))
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+            .map(|v| v as u64);
+        let badge = item
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_badge)
+            .to_string();
+        out.push(PlatformCard {
+            id: id.to_string(),
+            kind: "ne-playlist".to_string(),
+            title,
+            subtitle: sub,
+            description: item
+                .get("desc")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            artwork_url: (!art.is_empty()).then_some(art),
+            badge: Some(badge),
+            track_input: None,
+            play_count: pc,
+            item_count: item
+                .get("programCount")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            motion_video_url: None,
+            motion_tall_video_url: None,
+        });
+    }
+    out
+}
+
+fn parse_dj_program_cards(json: &Value, max_items: usize) -> Vec<PlatformCard> {
+    let Some(arr) = json.get("result").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(max_items));
+    for item in arr.iter().take(max_items) {
+        let Some(song_id) = item
+            .pointer("/program/mainSong/id")
+            .and_then(extract_positive_i64)
+        else {
+            continue;
+        };
+        let title = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let sub = item
+            .pointer("/program/radio/name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("copywriter").and_then(Value::as_str))
+            .unwrap_or("播客电台")
+            .to_string();
+        let art = upgrade_https_cover(
+            item.get("picUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            480,
+        );
+        let dur_ms = item
+            .pointer("/program/duration")
+            .or_else(|| item.pointer("/program/mainSong/duration"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let pc = item
+            .pointer("/program/listenerCount")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0)
+            .map(|v| v as u64);
+        let badge = item
+            .pointer("/program/radio/category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("播客")
+            .to_string();
+        let track = AgentTrackInput {
+            id: format!("ne:{song_id}"),
+            catalog_id: Some(format!("ne:{song_id}")),
+            kind: Some("ne-song".to_string()),
+            name: title.clone(),
+            artist_name: sub.clone(),
+            album_name: badge.clone(),
+            duration_sec: dur_ms / 1000.0,
+            artwork_url: (!art.is_empty()).then_some(art.clone()),
+            ..Default::default()
+        };
+        out.push(PlatformCard {
+            id: format!("ne:{song_id}"),
+            kind: "ne-song".to_string(),
+            title,
+            subtitle: sub,
+            description: String::new(),
+            artwork_url: (!art.is_empty()).then_some(art),
+            badge: Some(badge),
+            track_input: Some(track),
+            play_count: pc,
+            item_count: None,
+            motion_video_url: None,
+            motion_tall_video_url: None,
+        });
+    }
+    out
 }
 
 /// Returns `true` if a NetEase playlist represents the user's "我喜欢的音乐" (Liked Songs).
@@ -7431,6 +7788,581 @@ pub async fn fetch_lyrics_by_id(raw_song_id: &str, cookie: Option<&str>) -> Opti
     parse_netease_lyrics_json(&json)
 }
 
+// ============================================================================
+// Private Messages (`私信`), Comments (`评论`), Mentions (`@我`) & Notices (`通知`)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NeMsgUnreadCounts {
+    pub private_msg: u32,
+    pub comment: u32,
+    pub forward: u32,
+    pub notice: u32,
+}
+
+impl NeMsgUnreadCounts {
+    pub fn total(&self) -> u32 {
+        self.private_msg
+            .saturating_add(self.comment)
+            .saturating_add(self.forward)
+            .saturating_add(self.notice)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NePrivateConversation {
+    pub user_id: u64,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+    pub is_verified: bool,
+    pub is_vip: bool,
+    pub last_msg_preview: String,
+    pub last_msg_time_ms: i64,
+    pub new_msg_count: u32,
+    pub invite_room_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NePrivateMessageItem {
+    pub id: u64,
+    pub from_uid: u64,
+    pub to_uid: u64,
+    pub text: String,
+    pub time_ms: i64,
+    pub is_self: bool,
+    pub invite_room_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NeNoticeItem {
+    pub id: u64,
+    /// `1` = comment, `2` = @mention, `3` = system notice
+    pub kind: u8,
+    pub user_name: String,
+    pub avatar_url: Option<String>,
+    pub is_verified: bool,
+    pub content: String,
+    pub context: String,
+    pub time_ms: i64,
+}
+
+/// Formats a millisecond unix timestamp relative to `now_unix_sec` (`4分钟前`, `昨天 22:26`, `12-26`).
+pub fn format_relative_msg_time(now_unix_sec: u64, ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let ts_sec = (ts_ms / 1000) as u64;
+    if now_unix_sec <= ts_sec {
+        return "刚刚".to_string();
+    }
+    let diff = now_unix_sec - ts_sec;
+    if diff < 60 {
+        return "刚刚".to_string();
+    }
+    if diff < 3600 {
+        return format!("{}分钟前", diff / 60);
+    }
+    let utc_off_sec: i64 = 8 * 3600;
+    let day_now = (now_unix_sec as i64 + utc_off_sec).div_euclid(86400);
+    let local_ts = ts_sec as i64 + utc_off_sec;
+    let day_ts = local_ts.div_euclid(86400);
+    let sec_in_day = local_ts.rem_euclid(86400);
+    let hh = sec_in_day / 3600;
+    let mm = (sec_in_day % 3600) / 60;
+    if day_now == day_ts {
+        return format!("{hh:02}:{mm:02}");
+    }
+    if day_now - day_ts == 1 {
+        return format!("昨天{hh:02}:{mm:02}");
+    }
+    // Convert civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = day_ts + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    format!("{m:02}-{d:02}")
+}
+
+/// Extracts a concise single-line preview from a NetEase private message JSON string (`lastMsg`/`msg`).
+fn parse_ne_msg_body_text(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let invite_room = crate::listen_together::parse_invite_input(trimmed).map(|inv| inv.room_id);
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let msg_type = v.get("type").and_then(Value::as_i64).unwrap_or(6);
+        let text_field = v
+            .get("msg")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let parsed_invite = invite_room.or_else(|| {
+            if !text_field.is_empty() {
+                crate::listen_together::parse_invite_input(text_field).map(|inv| inv.room_id)
+            } else {
+                None
+            }
+        });
+        let preview = if !text_field.is_empty() {
+            text_field.replace('\n', " ")
+        } else if let Some(title) = v.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            title.trim().to_string()
+        } else if let Some(name) = v.pointer("/song/name").and_then(Value::as_str) {
+            format!("分享单曲：《{name}》")
+        } else if let Some(name) = v.pointer("/album/name").and_then(Value::as_str) {
+            format!("分享专辑：「{name}」")
+        } else if let Some(name) = v.pointer("/playlist/name").and_then(Value::as_str) {
+            format!("分享歌单：「{name}」")
+        } else if parsed_invite.is_some() {
+            "邀请你一起听歌".to_string()
+        } else if msg_type == 1 {
+            "分享了图片".to_string()
+        } else {
+            "不支持展示该内容，请前往移动端查看".to_string()
+        };
+        return (preview, parsed_invite);
+    }
+    (trimmed.replace('\n', " "), invite_room)
+}
+
+pub fn parse_msg_unread_counts(json: &Value) -> NeMsgUnreadCounts {
+    let pick = |keys: &[&str]| -> u32 {
+        keys.iter()
+            .find_map(|k| json.get(*k).and_then(Value::as_u64))
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0)
+    };
+    NeMsgUnreadCounts {
+        private_msg: pick(&["msg", "newMsgCount"]),
+        comment: pick(&["comment", "c"]),
+        forward: pick(&["forward"]),
+        notice: pick(&["notice"]),
+    }
+}
+
+pub fn parse_private_conversations(json: &Value) -> Vec<NePrivateConversation> {
+    let Some(msgs) = json.get("msgs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(msgs.len());
+    for item in msgs {
+        let Some(from) = item.get("fromUser") else {
+            continue;
+        };
+        let Some(uid) = from.get("userId").and_then(Value::as_u64).filter(|&u| u > 0) else {
+            continue;
+        };
+        let nickname = from
+            .get("nickname")
+            .and_then(Value::as_str)
+            .unwrap_or("网易云用户")
+            .to_string();
+        let avatar_url = from
+            .get("avatarUrl")
+            .and_then(Value::as_str)
+            .map(|u| upgrade_https_cover(u, 160))
+            .filter(|s| !s.is_empty());
+        let auth_status = from.get("authStatus").and_then(Value::as_i64).unwrap_or(0);
+        let user_type = from.get("userType").and_then(Value::as_i64).unwrap_or(0);
+        let is_verified = auth_status > 0
+            || user_type > 0
+            || from.get("avatarDetail").is_some_and(|d| !d.is_null());
+        let is_vip = from.get("vipType").and_then(Value::as_i64).unwrap_or(0) > 0;
+        let last_raw = item.get("lastMsg").and_then(Value::as_str).unwrap_or("");
+        let (last_msg_preview, invite_room_id) = parse_ne_msg_body_text(last_raw);
+        let last_msg_time_ms = item.get("lastMsgTime").and_then(Value::as_i64).unwrap_or(0);
+        let new_msg_count = item
+            .get("newMsgCount")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        out.push(NePrivateConversation {
+            user_id: uid,
+            nickname,
+            avatar_url,
+            is_verified,
+            is_vip,
+            last_msg_preview,
+            last_msg_time_ms,
+            new_msg_count,
+            invite_room_id,
+        });
+    }
+    out
+}
+
+pub fn parse_private_history(json: &Value, self_uid: u64) -> Vec<NePrivateMessageItem> {
+    let Some(msgs) = json.get("msgs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(msgs.len());
+    for item in msgs {
+        let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let from_uid = item
+            .pointer("/fromUser/userId")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let to_uid = item
+            .pointer("/toUser/userId")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let raw = item.get("msg").and_then(Value::as_str).unwrap_or("");
+        let (text, invite_room_id) = parse_ne_msg_body_text(raw);
+        let time_ms = item.get("time").and_then(Value::as_i64).unwrap_or(0);
+        out.push(NePrivateMessageItem {
+            id,
+            from_uid,
+            to_uid,
+            text,
+            time_ms,
+            is_self: self_uid > 0 && from_uid == self_uid,
+            invite_room_id,
+        });
+    }
+    // API returns newest-first; sort chronologically for chat thread display.
+    out.sort_by_key(|m| m.time_ms);
+    out
+}
+
+pub fn parse_comment_notices(json: &Value) -> Vec<NeNoticeItem> {
+    let Some(arr) = json.get("comments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.get("commentId").and_then(Value::as_u64).unwrap_or(0);
+        let user_name = item
+            .pointer("/user/nickname")
+            .and_then(Value::as_str)
+            .unwrap_or("网易云用户")
+            .to_string();
+        let avatar_url = item
+            .pointer("/user/avatarUrl")
+            .and_then(Value::as_str)
+            .map(|u| upgrade_https_cover(u, 160))
+            .filter(|s| !s.is_empty());
+        let is_verified = item
+            .pointer("/user/authStatus")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0;
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let context = item
+            .get("resourceName")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("beRepliedContent").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let time_ms = item.get("time").and_then(Value::as_i64).unwrap_or(0);
+        out.push(NeNoticeItem {
+            id,
+            kind: 1,
+            user_name,
+            avatar_url,
+            is_verified,
+            content,
+            context,
+            time_ms,
+        });
+    }
+    out
+}
+
+pub fn parse_at_mentions(json: &Value) -> Vec<NeNoticeItem> {
+    let Some(arr) = json.get("forwards").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let parsed = item
+            .get("json")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        let user_name = parsed
+            .pointer("/comment/user/nickname")
+            .or_else(|| parsed.pointer("/user/nickname"))
+            .and_then(Value::as_str)
+            .unwrap_or("网易云用户")
+            .to_string();
+        let avatar_url = parsed
+            .pointer("/comment/user/avatarUrl")
+            .or_else(|| parsed.pointer("/user/avatarUrl"))
+            .and_then(Value::as_str)
+            .map(|u| upgrade_https_cover(u, 160))
+            .filter(|s| !s.is_empty());
+        let is_verified = parsed
+            .pointer("/comment/user/authStatus")
+            .or_else(|| parsed.pointer("/user/authStatus"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0;
+        let content = parsed
+            .pointer("/comment/content")
+            .or_else(|| parsed.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("提到了你")
+            .trim()
+            .to_string();
+        let context = parsed
+            .pointer("/comment/resourceName")
+            .or_else(|| parsed.pointer("/resource/name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let time_ms = item.get("eventTime").and_then(Value::as_i64).unwrap_or(0);
+        out.push(NeNoticeItem {
+            id,
+            kind: 2,
+            user_name,
+            avatar_url,
+            is_verified,
+            content,
+            context,
+            time_ms,
+        });
+    }
+    out
+}
+
+pub fn parse_system_notices(json: &Value) -> Vec<NeNoticeItem> {
+    let Some(arr) = json.get("notices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let parsed = item
+            .get("notice")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or(Value::Null);
+        let user_name = parsed
+            .pointer("/user/nickname")
+            .and_then(Value::as_str)
+            .unwrap_or("网易云通知")
+            .to_string();
+        let avatar_url = parsed
+            .pointer("/user/avatarUrl")
+            .and_then(Value::as_str)
+            .map(|u| upgrade_https_cover(u, 160))
+            .filter(|s| !s.is_empty());
+        let is_verified = parsed
+            .pointer("/user/authStatus")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            > 0;
+        let content = parsed
+            .pointer("/generalNotice/actionDesc")
+            .or_else(|| parsed.pointer("/comment/content"))
+            .or_else(|| parsed.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("系统消息通知")
+            .trim()
+            .to_string();
+        let context = parsed
+            .pointer("/generalNotice/content")
+            .or_else(|| parsed.pointer("/playlist/name"))
+            .or_else(|| parsed.pointer("/track/name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let time_ms = item.get("time").and_then(Value::as_i64).unwrap_or(0);
+        out.push(NeNoticeItem {
+            id,
+            kind: 3,
+            user_name,
+            avatar_url,
+            is_verified,
+            content,
+            context,
+            time_ms,
+        });
+    }
+    out
+}
+
+pub async fn fetch_msg_unread_counts(cookie: &str) -> Result<NeMsgUnreadCounts, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Ok(NeMsgUnreadCounts::default());
+    }
+    let json = ne_eapi_or_get_json(
+        "/api/pl/count",
+        json!({}),
+        "https://music.163.com/api/pl/count",
+        Some(&norm),
+    )
+    .await?;
+    Ok(parse_msg_unread_counts(&json))
+}
+
+pub async fn fetch_private_conversations(
+    cookie: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<NePrivateConversation>, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let lim = limit.clamp(1, 50);
+    let url = format!(
+        "https://music.163.com/api/msg/private/users?offset={offset}&limit={lim}&total=false"
+    );
+    let json = match ne_get_json(&url, Some(&norm)).await {
+        Ok(v) if v.get("msgs").is_some() => v,
+        _ => {
+            ne_eapi_post_json(
+                "/api/msg/private/users",
+                json!({ "offset": offset, "limit": lim, "total": "false" }),
+                Some(&norm),
+            )
+            .await?
+        }
+    };
+    Ok(parse_private_conversations(&json))
+}
+
+pub async fn fetch_private_history(
+    cookie: &str,
+    peer_uid: u64,
+    self_uid: u64,
+    limit: usize,
+) -> Result<Vec<NePrivateMessageItem>, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let lim = limit.clamp(1, 100);
+    let url = format!(
+        "https://music.163.com/api/msg/private/history?userId={peer_uid}&limit={lim}&time=0&total=true"
+    );
+    let json = match ne_get_json(&url, Some(&norm)).await {
+        Ok(v) if v.get("msgs").is_some() => v,
+        _ => {
+            ne_eapi_post_json(
+                "/api/msg/private/history",
+                json!({ "userId": peer_uid, "limit": lim, "time": 0, "total": "true" }),
+                Some(&norm),
+            )
+            .await?
+        }
+    };
+    Ok(parse_private_history(&json, self_uid))
+}
+
+pub async fn send_private_message(cookie: &str, peer_uid: u64, text: &str) -> Result<(), String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("消息内容不能为空".to_string());
+    }
+    let json = ne_eapi_post_json(
+        "/api/msg/private/send",
+        json!({
+            "type": "text",
+            "msg": trimmed,
+            "userIds": format!("[{peer_uid}]"),
+        }),
+        Some(&norm),
+    )
+    .await?;
+    let code = json.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if code == 200 {
+        Ok(())
+    } else {
+        let msg = json
+            .get("message")
+            .or_else(|| json.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("发送失败");
+        Err(format!("{msg} (code {code})"))
+    }
+}
+
+pub async fn fetch_comment_notices(
+    cookie: &str,
+    uid: u64,
+    limit: usize,
+) -> Result<Vec<NeNoticeItem>, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) || uid == 0 {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let lim = limit.clamp(1, 50);
+    let path = format!("/api/v1/user/comments/{uid}");
+    let url = format!("https://music.163.com{path}?limit={lim}&beforeTime=-1");
+    let json = ne_eapi_or_get_json(
+        &path,
+        json!({ "uid": uid, "limit": lim, "beforeTime": -1, "total": "true" }),
+        &url,
+        Some(&norm),
+    )
+    .await?;
+    Ok(parse_comment_notices(&json))
+}
+
+pub async fn fetch_at_mentions(cookie: &str, limit: usize) -> Result<Vec<NeNoticeItem>, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let lim = limit.clamp(1, 50);
+    let url = format!("https://music.163.com/api/forwards/get?offset=0&limit={lim}&total=true");
+    let json = ne_eapi_or_get_json(
+        "/api/forwards/get",
+        json!({ "offset": 0, "limit": lim, "total": "true" }),
+        &url,
+        Some(&norm),
+    )
+    .await?;
+    Ok(parse_at_mentions(&json))
+}
+
+pub async fn fetch_system_notices(cookie: &str, limit: usize) -> Result<Vec<NeNoticeItem>, String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Err("请先登录网易云账号".to_string());
+    }
+    let lim = limit.clamp(1, 50);
+    let url = format!("https://music.163.com/api/msg/notices?limit={lim}&lasttime=-1");
+    let json = ne_eapi_or_get_json(
+        "/api/msg/notices",
+        json!({ "limit": lim, "lasttime": -1 }),
+        &url,
+        Some(&norm),
+    )
+    .await?;
+    Ok(parse_system_notices(&json))
+}
+
+pub async fn mark_all_messages_read(cookie: &str) -> Result<(), String> {
+    let norm = normalize_netease_cookie(cookie);
+    if !has_music_u_cookie(&norm) {
+        return Ok(());
+    }
+    let _ = ne_eapi_post_json("/api/msg/private/read", json!({}), Some(&norm)).await;
+    let _ = ne_eapi_post_json("/api/msg/notices/read", json!({}), Some(&norm)).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8665,5 +9597,70 @@ mod tests {
             extract_cloud_song_id_from_json(&json!({"songId": "0"})),
             None
         );
+    }
+
+    #[test]
+    fn compact_play_count_and_inbox_parsers() {
+        assert_eq!(format_compact_play_count(0), "");
+        assert_eq!(format_compact_play_count(8600), "8600");
+        assert_eq!(format_compact_play_count(558_000), "55.8万");
+        assert_eq!(format_compact_play_count(12_683_000), "1268万");
+        assert_eq!(format_compact_play_count(180_000_000), "1.8亿");
+
+        let now = 1_766_900_000u64;
+        assert_eq!(format_relative_msg_time(now, (now as i64 - 240) * 1000), "4分钟前");
+        assert_eq!(format_relative_msg_time(now, (now as i64 - 20) * 1000), "刚刚");
+
+        let cnt = parse_msg_unread_counts(&json!({"msg": 3, "comment": 1, "forward": 2, "notice": 4}));
+        assert_eq!(cnt.private_msg, 3);
+        assert_eq!(cnt.total(), 10);
+
+        let convs = parse_private_conversations(&json!({
+            "msgs": [
+                {
+                    "fromUser": {
+                        "userId": 1001,
+                        "nickname": "云音乐VIP",
+                        "avatarUrl": "http://p1.music.126.net/a.jpg",
+                        "authStatus": 1,
+                        "vipType": 11
+                    },
+                    "lastMsg": "{\"msg\":\"欢迎查看年度报告\",\"type\":6}",
+                    "lastMsgTime": (now as i64 - 240) * 1000,
+                    "newMsgCount": 1
+                },
+                {
+                    "fromUser": { "userId": 1002, "nickname": "好友" },
+                    "lastMsg": "{\"album\":{\"name\":\"snow globe factory\"}}",
+                    "lastMsgTime": (now as i64 - 3600) * 1000,
+                    "newMsgCount": 0
+                }
+            ]
+        }));
+        assert_eq!(convs.len(), 2);
+        assert!(convs[0].is_verified && convs[0].is_vip);
+        assert_eq!(convs[0].last_msg_preview, "欢迎查看年度报告");
+        assert_eq!(convs[0].new_msg_count, 1);
+        assert_eq!(convs[1].last_msg_preview, "分享专辑：「snow globe factory」");
+
+        let hist = parse_private_history(
+            &json!({
+                "msgs": [
+                    { "id": 2, "fromUser": { "userId": 99 }, "toUser": { "userId": 1002 }, "msg": "{\"msg\":\"好呀\"}", "time": 2000 },
+                    { "id": 1, "fromUser": { "userId": 1002 }, "toUser": { "userId": 99 }, "msg": "{\"msg\":\"一起听吗\"}", "time": 1000 }
+                ]
+            }),
+            99,
+        );
+        assert_eq!(hist.len(), 2);
+        assert!(!hist[0].is_self && hist[0].text == "一起听吗");
+        assert!(hist[1].is_self && hist[1].text == "好呀");
+
+        let comments = parse_comment_notices(&json!({
+            "comments": [{ "commentId": 7, "user": { "nickname": "A" }, "content": "真好听", "resourceName": "晴天", "time": 1000 }]
+        }));
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].content, "真好听");
+        assert_eq!(comments[0].context, "晴天");
     }
 }

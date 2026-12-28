@@ -1003,6 +1003,7 @@ impl AppUi {
         }
 
         let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
+        let is_netease = self.settings.playback_backend == PlaybackBackend::NetEase;
         let mut drew_any_section = false;
 
         for &sec_id in &layout.sidebar.sections {
@@ -1210,20 +1211,36 @@ impl AppUi {
                     }
                     drew_any_section = true;
 
-        // Collapsible Section: `播放列表` (`收藏夹` on Bilibili)
+        // Collapsible Section: `播放列表` (`收藏夹` on Bilibili, `创建的歌单 N` / `收藏的歌单 M` on NetEase)
         let pl_t = self.sec_playlists_spring.value.clamp(0.0, 1.0);
         let pl_hdr = RectF::new(x0 + pad_x, y, sb.w - pad_x * 2.0, 28.0);
+        let ne_created_count = if is_netease {
+            self.sidebar_playlists
+                .iter()
+                .filter(|pl| !Self::is_netease_subscribed_playlist_card(pl))
+                .count()
+        } else {
+            0
+        };
         if pl_hdr.bottom() >= nav_clip.y && pl_hdr.y <= nav_clip.bottom() {
             let show_pl_refresh =
                 self.has_sidebar_playlist_credentials(self.settings.playback_backend);
+            let show_ne_create = is_netease
+                && self.netease_account.logged_in
+                && netease_api::has_music_u_cookie(&self.settings.netease_cookie);
             let ref_btn = RectF::new(pl_hdr.right() - 44.0, pl_hdr.y + 3.0, 22.0, 22.0);
+            let create_btn = RectF::new(ref_btn.x - 24.0, pl_hdr.y + 3.0, 22.0, 22.0);
             let ref_hov = show_pl_refresh
                 && nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && RectF::new(ref_btn.x - 3.0, pl_hdr.y, 28.0, pl_hdr.h)
                     .contains(self.mouse_pos.0, self.mouse_pos.1);
+            let create_hov = show_ne_create
+                && nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                && create_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
             let ph_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
                 && pl_hdr.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && !ref_hov;
+                && !ref_hov
+                && !create_hov;
             let ph_t = self.eval_hover_alpha(fnv1a_hover_key("sb_hdr", "pls"), ph_hov);
             if ph_t > 0.01 {
                 let rh = Theme::row_hover();
@@ -1234,13 +1251,23 @@ impl AppUi {
                 );
             }
             let hdr_col = Theme::text_muted().lerp(Theme::text_primary(), ph_t * 0.65);
-            let title_max_w = if show_pl_refresh {
-                (ref_btn.x - (pl_hdr.x + 4.0) - 6.0).max(60.0)
+            let right_edge = if show_ne_create {
+                create_btn.x
+            } else if show_pl_refresh {
+                ref_btn.x
             } else {
-                120.0
+                pl_hdr.right() - 22.0
+            };
+            let title_max_w = (right_edge - (pl_hdr.x + 4.0) - 4.0).max(60.0);
+            let sec_label = if is_bili {
+                "收藏夹".to_string()
+            } else if is_netease {
+                format!("创建的歌单 {ne_created_count}")
+            } else {
+                "播放列表".to_string()
             };
             r.draw_text(
-                if is_bili { "收藏夹" } else { "播放列表" },
+                &sec_label,
                 RectF::new(pl_hdr.x + 4.0, pl_hdr.y, title_max_w, 28.0),
                 12.5,
                 600,
@@ -1249,6 +1276,19 @@ impl AppUi {
                 true,
                 false,
             );
+            if show_ne_create {
+                let ct = self.eval_hover_alpha(fnv1a_hover_key("sb_hdr", "ne_new_pl"), create_hov);
+                r.fill_rounded_rect(
+                    create_btn,
+                    11.0,
+                    Theme::ink(if ct > 0.01 { 0.12 * ct + 0.05 } else { 0.06 }),
+                );
+                r.draw_icon(
+                    SfIcon::Plus,
+                    create_btn.inset(5.5, 5.5),
+                    Theme::text_muted().lerp(Theme::text_primary(), ct),
+                );
+            }
             if show_pl_refresh {
                 let ref_t = self.eval_hover_alpha(fnv1a_hover_key("sb_hdr", "pls_ref"), ref_hov);
                 if ref_t > 0.01 {
@@ -1285,6 +1325,14 @@ impl AppUi {
                     });
                 }
             }
+            if show_ne_create {
+                if let Some(clipped_new) = intersect_rect(create_btn, nav_clip) {
+                    self.hit_regions.push(HitRegion {
+                        rect: clipped_new,
+                        action: UiAction::OpenNetEaseCreatePlaylist,
+                    });
+                }
+            }
         }
         y += 30.0;
 
@@ -1301,7 +1349,15 @@ impl AppUi {
             let pls_extra = self.sidebar_virtual_playlist_extras(&pls_own);
             let primary_count = pls_own
                 .iter()
-                .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
+                .filter(|pl| {
+                    if is_bili {
+                        Self::is_bili_sidebar_favorite_card(pl)
+                    } else if is_netease {
+                        !Self::is_netease_subscribed_playlist_card(pl)
+                    } else {
+                        true
+                    }
+                })
                 .count();
             let pls_count = primary_count + pls_extra.len();
             let mut full_pl_h = (pls_count as f32) * 37.0;
@@ -1342,7 +1398,15 @@ impl AppUi {
 
                 for pl in pls_own
                     .iter()
-                    .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
+                    .filter(|pl| {
+                        if is_bili {
+                            Self::is_bili_sidebar_favorite_card(pl)
+                        } else if is_netease {
+                            !Self::is_netease_subscribed_playlist_card(pl)
+                        } else {
+                            true
+                        }
+                    })
                     .chain(pls_extra.iter())
                 {
                     self.draw_sidebar_playlist_entry_row(
@@ -1363,6 +1427,100 @@ impl AppUi {
                 r.pop_clip();
             }
             y += vis_pl_h;
+        }
+
+        // NetEase-only collapsible section: `收藏的歌单 M`
+        if is_netease {
+            let sub_count = self
+                .sidebar_playlists
+                .iter()
+                .filter(|pl| Self::is_netease_subscribed_playlist_card(pl))
+                .count();
+            y += 6.0;
+            r.draw_line(
+                x0 + pad_x + 4.0,
+                y,
+                x0 + sb.w - pad_x - 4.0,
+                y,
+                Theme::separator(),
+                0.8,
+            );
+            y += 6.0;
+            let sub_t = self.sec_ne_sub_playlists_spring.value.clamp(0.0, 1.0);
+            let sub_hdr = RectF::new(x0 + pad_x, y, sb.w - pad_x * 2.0, 28.0);
+            if sub_hdr.bottom() >= nav_clip.y && sub_hdr.y <= nav_clip.bottom() {
+                let sh_hov = nav_clip.contains(self.mouse_pos.0, self.mouse_pos.1)
+                    && sub_hdr.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let sh_t = self.eval_hover_alpha(fnv1a_hover_key("sb_hdr", "ne_sub_pls"), sh_hov);
+                if sh_t > 0.01 {
+                    let rh = Theme::row_hover();
+                    r.fill_rounded_rect(
+                        RectF::new(x0 + 10.0, sub_hdr.y, sb.w - 20.0, sub_hdr.h),
+                        7.0,
+                        rh.with_alpha(rh.a * 0.65 * sh_t),
+                    );
+                }
+                let hdr_col = Theme::text_muted().lerp(Theme::text_primary(), sh_t * 0.65);
+                r.draw_text(
+                    &format!("收藏的歌单 {sub_count}"),
+                    RectF::new(sub_hdr.x + 4.0, sub_hdr.y, (sub_hdr.w - 26.0).max(60.0), 28.0),
+                    12.5,
+                    600,
+                    hdr_col,
+                    TextAlign::Left,
+                    true,
+                    false,
+                );
+                r.draw_chevron_morph(
+                    RectF::new(sub_hdr.right() - 18.0, sub_hdr.y + 7.5, 13.0, 13.0),
+                    sub_t,
+                    hdr_col,
+                );
+                if let Some(clipped) = intersect_rect(sub_hdr, nav_clip) {
+                    self.hit_regions.push(HitRegion {
+                        rect: clipped,
+                        action: UiAction::ToggleSectionNeSubPlaylists,
+                    });
+                }
+            }
+            y += 30.0;
+            if sub_t > 0.004 && sub_count > 0 {
+                let pls_own = std::mem::take(&mut self.sidebar_playlists);
+                let full_h = (sub_count as f32) * 37.0;
+                let vis_h = full_h * sub_t;
+                let sec_box = RectF::new(x0, y, sb.w - 1.0, vis_h);
+                let sec_clip = intersect_rect(sec_box, nav_clip).unwrap_or_default();
+                let pushed_sec = sub_t < 0.996;
+                if pushed_sec && sec_clip.h > 0.5 {
+                    r.push_clip(sec_clip);
+                }
+                let active_clip = if pushed_sec { sec_clip } else { nav_clip };
+                let mut inner_y = y - (1.0 - sub_t) * 8.0;
+                let row_alpha = sub_t.powf(0.65);
+                if !pushed_sec || sec_clip.h > 0.5 {
+                    for pl in pls_own
+                        .iter()
+                        .filter(|pl| Self::is_netease_subscribed_playlist_card(pl))
+                    {
+                        self.draw_sidebar_playlist_entry_row(
+                            r,
+                            x0,
+                            sb.w,
+                            inner_y,
+                            active_clip,
+                            pl,
+                            sub_t,
+                            row_alpha,
+                        );
+                        inner_y += 37.0;
+                    }
+                }
+                self.sidebar_playlists = pls_own;
+                if pushed_sec && sec_clip.h > 0.5 {
+                    r.pop_clip();
+                }
+                y += vis_h;
+            }
         }
                 }
                 "bili_seasons" => {
@@ -2823,15 +2981,31 @@ impl AppUi {
         }
         y += 4.0;
 
-        // 3. Collapsible Section: `播放列表` (`收藏夹` on Bilibili, default EXPANDED!)
+        // 3. Collapsible Section: `播放列表` (`收藏夹` on Bilibili, `创建的歌单` / `收藏的歌单` on NetEase)
         let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
+        let is_netease = self.settings.playback_backend == PlaybackBackend::NetEase;
+        let ne_created_n = if is_netease {
+            self.sidebar_playlists
+                .iter()
+                .filter(|pl| !Self::is_netease_subscribed_playlist_card(pl))
+                .count()
+        } else {
+            0
+        };
+        let min_pl_lbl = if is_bili {
+            "收藏夹".to_string()
+        } else if is_netease {
+            format!("创建的歌单 {ne_created_n}")
+        } else {
+            "播放列表".to_string()
+        };
         let pl_t = self.minimal_sec_playlists_spring.value.clamp(0.0, 1.0);
         y = self.draw_minimal_section_header(
             r,
             clip,
             y,
             "playlists",
-            if is_bili { "收藏夹" } else { "播放列表" },
+            &min_pl_lbl,
             pl_t,
             UiAction::ToggleMinimalSectionPlaylists,
         );
@@ -2840,7 +3014,15 @@ impl AppUi {
             let pls_extra = self.sidebar_virtual_playlist_extras(&pls_own);
             let primary_count = pls_own
                 .iter()
-                .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
+                .filter(|pl| {
+                    if is_bili {
+                        Self::is_bili_sidebar_favorite_card(pl)
+                    } else if is_netease {
+                        !Self::is_netease_subscribed_playlist_card(pl)
+                    } else {
+                        true
+                    }
+                })
                 .count();
             let pls_count = primary_count + pls_extra.len();
             let full_h = if pls_count == 0 {
@@ -2872,7 +3054,15 @@ impl AppUi {
                 } else {
                     for pl in pls_own
                         .iter()
-                        .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
+                        .filter(|pl| {
+                            if is_bili {
+                                Self::is_bili_sidebar_favorite_card(pl)
+                            } else if is_netease {
+                                !Self::is_netease_subscribed_playlist_card(pl)
+                            } else {
+                                true
+                            }
+                        })
                         .chain(pls_extra.iter())
                     {
                         self.draw_minimal_playlist_entry_row(r, clip, active_clip, iy, pl, pl_t, a);
@@ -2885,6 +3075,52 @@ impl AppUi {
                 r.pop_clip();
             }
             y += vis_h;
+        }
+
+        if is_netease {
+            let sub_count = self
+                .sidebar_playlists
+                .iter()
+                .filter(|pl| Self::is_netease_subscribed_playlist_card(pl))
+                .count();
+            y += 4.0;
+            let sub_t = self.minimal_sec_ne_sub_playlists_spring.value.clamp(0.0, 1.0);
+            y = self.draw_minimal_section_header(
+                r,
+                clip,
+                y,
+                "ne_sub_pls",
+                &format!("收藏的歌单 {sub_count}"),
+                sub_t,
+                UiAction::ToggleMinimalSectionNeSubPlaylists,
+            );
+            if sub_t > 0.004 && sub_count > 0 {
+                let pls_own = std::mem::take(&mut self.sidebar_playlists);
+                let full_h = (sub_count as f32) * 33.0;
+                let vis_h = full_h * sub_t;
+                let sec_clip = intersect_rect(RectF::new(0.0, y, clip.w, vis_h), clip).unwrap_or_default();
+                let pushed = sub_t < 0.996;
+                if pushed && sec_clip.h > 0.5 {
+                    r.push_clip(sec_clip);
+                }
+                let active_clip = if pushed { sec_clip } else { clip };
+                let mut iy = y - (1.0 - sub_t) * 6.0;
+                let a = sub_t.powf(0.65);
+                if !pushed || sec_clip.h > 0.5 {
+                    for pl in pls_own
+                        .iter()
+                        .filter(|pl| Self::is_netease_subscribed_playlist_card(pl))
+                    {
+                        self.draw_minimal_playlist_entry_row(r, clip, active_clip, iy, pl, sub_t, a);
+                        iy += 33.0;
+                    }
+                }
+                self.sidebar_playlists = pls_own;
+                if pushed && sec_clip.h > 0.5 {
+                    r.pop_clip();
+                }
+                y += vis_h;
+            }
         }
 
         if is_bili {
@@ -2986,6 +3222,11 @@ impl AppUi {
             ("lib_local", "本地音乐", SfIcon::Folder, PageRoute::LocalMusic),
             ("lib_dl", "已下载", SfIcon::DownloadCircle, PageRoute::LibDownloads),
         ]
+    }
+
+    #[inline]
+    pub(in crate::app_ui) fn is_netease_subscribed_playlist_card(pl: &MediaCardItem) -> bool {
+        pl.badge.as_deref() == Some("收藏歌单")
     }
 
     #[inline]
@@ -5140,6 +5381,54 @@ impl AppUi {
                     self.draw_top_nav_plugin_btn(r, pr, btn);
                 }
                 _ => {}
+            }
+        }
+        // NetEase private messages (`私信`) envelope button — placed left of Heartbeat so
+        // Heartbeat stays exactly 8px left of Listen Together.
+        self.ne_inbox_btn_anchor = RectF::default();
+        if self.settings.playback_backend == PlaybackBackend::NetEase
+            && self.netease_account.logged_in
+            && netease_api::has_music_u_cookie(&self.settings.netease_cookie)
+        {
+            let mail_r = RectF::new(fn_cursor_r - bh, ty, bh, bh);
+            if mail_r.x >= left_guard {
+                self.ne_inbox_btn_anchor = mail_r;
+                let mail_hov = mail_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let mail_hov_t = self.eval_hover_alpha(fnv1a_hover_key("tb_fn", "ne_mail"), mail_hov);
+                let mail_active = self.ne_inbox.open;
+                r.draw_liquid_glass_floating_button(
+                    mail_r,
+                    br,
+                    if mail_active {
+                        GlassBtnVariant::Tinted(PlaybackBackend::NetEase.accent_color())
+                    } else {
+                        GlassBtnVariant::Regular
+                    },
+                    mail_hov,
+                    self.mouse_down,
+                    self.mouse_pos,
+                    self.glass_off(),
+                );
+                r.draw_icon(
+                    SfIcon::Mail,
+                    mail_r.inset(8.5, 8.5),
+                    if mail_active {
+                        Color::rgb(255, 255, 255)
+                    } else {
+                        self.chrome_icon_color(mail_hov_t)
+                    },
+                );
+                let unread_n = self.ne_inbox.unread.total();
+                if unread_n > 0 {
+                    let dot_cx = mail_r.right() - 4.0;
+                    let dot_cy = mail_r.y + 4.5;
+                    r.fill_circle(dot_cx, dot_cy, 5.2, Theme::bg_primary());
+                    r.fill_circle(dot_cx, dot_cy, 3.8, Color::rgb(236, 65, 65));
+                }
+                self.hit_regions.push(HitRegion {
+                    rect: mail_r,
+                    action: UiAction::OpenNetEaseInbox,
+                });
             }
         }
     }

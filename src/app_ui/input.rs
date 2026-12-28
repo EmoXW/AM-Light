@@ -63,6 +63,12 @@ impl AppUi {
             self.glide_wheel(GlideList::MoreSubmenu, px);
             return;
         }
+        if self.ne_inbox.open {
+            if self.ne_inbox.modal_rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
+                self.ne_inbox.scroll_by(px);
+            }
+            return;
+        }
         if self.listen_together.modal_open {
             if self
                 .listen_together
@@ -585,6 +591,30 @@ impl AppUi {
                 return true;
             }
         }
+        if self.ne_inbox.create_playlist_open {
+            if ch == '\u{1b}' {
+                self.execute_action(UiAction::CloseNetEaseCreatePlaylist);
+            } else if ch == '\u{8}' {
+                self.ne_inbox.create_playlist_name.pop();
+            } else if ch == '\r' || ch == '\n' {
+                self.execute_action(UiAction::SubmitNetEaseCreatePlaylist);
+            } else if !ch.is_control() && self.ne_inbox.create_playlist_name.chars().count() < 40 {
+                self.ne_inbox.create_playlist_name.push(ch);
+            }
+            return true;
+        }
+        if self.ne_inbox.open && self.ne_inbox.active_thread.is_some() && self.ne_inbox.composer_focused {
+            if ch == '\u{1b}' {
+                self.execute_action(UiAction::CloseNetEaseInbox);
+            } else if ch == '\u{8}' {
+                self.ne_inbox.pop_composer_char();
+            } else if ch == '\r' || ch == '\n' {
+                self.execute_action(UiAction::NetEaseInboxSend);
+            } else {
+                self.ne_inbox.push_composer_char(ch);
+            }
+            return true;
+        }
         if self.local_playlist_dialog_input(ch) || self.dialog_char_input(ch) {
             return true;
         }
@@ -797,6 +827,17 @@ impl AppUi {
         if self.language_picker_focused() {
             self.settings_nav.lyrics_font_language_query = pasted.trim().chars()
                 .filter(|c| !c.is_control()).take(24).collect();
+            return true;
+        }
+        if self.ne_inbox.create_playlist_open {
+            let clean: String = pasted.trim().chars().filter(|c| !c.is_control()).take(40).collect();
+            self.ne_inbox.create_playlist_name.push_str(&clean);
+            return true;
+        }
+        if self.ne_inbox.open && self.ne_inbox.active_thread.is_some() && self.ne_inbox.composer_focused {
+            for ch in pasted.chars() {
+                self.ne_inbox.push_composer_char(ch);
+            }
             return true;
         }
         if self.listen_together.modal_open && !self.listen_together.in_room {
@@ -2555,6 +2596,8 @@ impl AppUi {
             || self.whats_new_modal.is_some()
             || self.transfer_modal.is_some()
             || self.listen_together.modal_open
+            || self.ne_inbox.open
+            || self.ne_inbox.create_playlist_open
     }
 
     pub fn on_right_click(&mut self, x: f32, y: f32) -> bool {
@@ -3181,6 +3224,8 @@ impl AppUi {
             || self.whats_new_modal.is_some()
             || self.transfer_modal.is_some()
             || self.listen_together.modal_open
+            || self.ne_inbox.open
+            || self.ne_inbox.create_playlist_open
         {
             return false;
         }
@@ -3338,6 +3383,18 @@ impl AppUi {
                 self.execute_action(UiAction::MinimizePlaylistTransferModal);
             } else {
                 self.execute_action(UiAction::ClosePlaylistTransferModal);
+            }
+            return true;
+        }
+        if self.ne_inbox.create_playlist_open {
+            self.execute_action(UiAction::CloseNetEaseCreatePlaylist);
+            return true;
+        }
+        if self.ne_inbox.open {
+            if self.ne_inbox.active_thread.is_some() {
+                self.execute_action(UiAction::NetEaseInboxBackToList);
+            } else {
+                self.execute_action(UiAction::CloseNetEaseInbox);
             }
             return true;
         }

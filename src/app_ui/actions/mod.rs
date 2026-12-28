@@ -331,6 +331,134 @@ impl AppUi {
                 }
                 self.remember_sidebar_section("bili_seasons", self.sec_bili_seasons_open);
             }
+            UiAction::ToggleSectionNeSubPlaylists => {
+                self.sec_ne_sub_playlists_open = !self.sec_ne_sub_playlists_open;
+                let t = if self.sec_ne_sub_playlists_open { 1.0 } else { 0.0 };
+                self.sec_ne_sub_playlists_spring.target = t;
+                if self.settings.reduce_motion {
+                    self.sec_ne_sub_playlists_spring.snap(t);
+                }
+                self.remember_sidebar_section("ne_sub_playlists", self.sec_ne_sub_playlists_open);
+            }
+            UiAction::ToggleMinimalSectionNeSubPlaylists => {
+                self.minimal_sec_ne_sub_playlists_open = !self.minimal_sec_ne_sub_playlists_open;
+                let t = if self.minimal_sec_ne_sub_playlists_open { 1.0 } else { 0.0 };
+                self.minimal_sec_ne_sub_playlists_spring.target = t;
+                if self.settings.reduce_motion {
+                    self.minimal_sec_ne_sub_playlists_spring.snap(t);
+                }
+            }
+            UiAction::OpenNetEaseCreatePlaylist => {
+                self.ne_inbox.create_playlist_open = true;
+                self.ne_inbox.create_playlist_name.clear();
+                self.ne_inbox.create_playlist_busy = false;
+            }
+            UiAction::CloseNetEaseCreatePlaylist => {
+                self.ne_inbox.create_playlist_open = false;
+                self.ne_inbox.create_playlist_name.clear();
+                self.ne_inbox.create_playlist_busy = false;
+            }
+            UiAction::SubmitNetEaseCreatePlaylist => {
+                let name = self.ne_inbox.create_playlist_name.trim().to_string();
+                let ck = self.settings.netease_cookie.clone();
+                if !name.is_empty() && netease_api::has_music_u_cookie(&ck) && !self.ne_inbox.create_playlist_busy {
+                    self.ne_inbox.create_playlist_busy = true;
+                    let tx = self.tx.clone();
+                    let hwnd = self.wake_hwnd;
+                    self.rt.spawn(async move {
+                        let res = netease_api::create_playlist(&name, &ck).await.map(|pid| (pid, name));
+                        let _ = tx.send(AsyncMsg::NetEasePlaylistCreated(res));
+                        Self::post_ui_wake(hwnd);
+                    });
+                }
+            }
+            UiAction::OpenNetEaseInbox => {
+                if self.ne_inbox.open {
+                    self.ne_inbox.open = false;
+                    self.ne_inbox.composer_focused = false;
+                } else {
+                    self.ne_inbox.open = true;
+                    self.ne_inbox.active_thread = None;
+                    self.ne_inbox.scroll_y = 0.0;
+                    self.ne_inbox.composer_focused = false;
+                    let tab = self.ne_inbox.active_tab;
+                    self.dispatch_netease_inbox_tab_fetch(tab);
+                }
+            }
+            UiAction::CloseNetEaseInbox => {
+                self.ne_inbox.open = false;
+                self.ne_inbox.composer_focused = false;
+            }
+            UiAction::NetEaseInboxSetTab(tab) => {
+                let t = tab.min(3);
+                self.ne_inbox.active_tab = t;
+                self.ne_inbox.active_thread = None;
+                self.ne_inbox.scroll_y = 0.0;
+                self.ne_inbox.composer_focused = false;
+                self.dispatch_netease_inbox_tab_fetch(t);
+            }
+            UiAction::NetEaseInboxOpenThread {
+                peer_uid,
+                nickname,
+                avatar_url,
+            } => {
+                if let Some(c) = self.ne_inbox.conversations.iter_mut().find(|c| c.user_id == peer_uid) {
+                    if c.new_msg_count > 0 {
+                        self.ne_inbox.unread.private_msg = self
+                            .ne_inbox
+                            .unread
+                            .private_msg
+                            .saturating_sub(c.new_msg_count);
+                        c.new_msg_count = 0;
+                    }
+                }
+                self.ne_inbox.active_thread = Some((peer_uid, nickname, avatar_url));
+                self.ne_inbox.thread_messages.clear();
+                self.ne_inbox.scroll_y = 0.0;
+                self.ne_inbox.composer_focused = true;
+                self.dispatch_netease_inbox_thread_fetch(peer_uid);
+            }
+            UiAction::NetEaseInboxBackToList => {
+                self.ne_inbox.active_thread = None;
+                self.ne_inbox.scroll_y = 0.0;
+                self.ne_inbox.composer_focused = false;
+            }
+            UiAction::NetEaseInboxFocusComposer => {
+                self.ne_inbox.composer_focused = true;
+            }
+            UiAction::NetEaseInboxSend => {
+                if let Some((peer_uid, _, _)) = self.ne_inbox.active_thread.as_ref().map(|t| (t.0, (), ())) {
+                    let text = self.ne_inbox.composer_text.trim().to_string();
+                    let ck = self.settings.netease_cookie.clone();
+                    if !text.is_empty() && netease_api::has_music_u_cookie(&ck) && !self.ne_inbox.sending {
+                        self.ne_inbox.sending = true;
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            let res = netease_api::send_private_message(&ck, peer_uid, &text).await;
+                            let _ = tx.send(AsyncMsg::NetEaseInboxSendFinished { peer_uid, text, res });
+                            Self::post_ui_wake(hwnd);
+                        });
+                    }
+                }
+            }
+            UiAction::NetEaseInboxMarkAllRead => {
+                self.ne_inbox.unread = netease_api::NeMsgUnreadCounts::default();
+                for c in &mut self.ne_inbox.conversations {
+                    c.new_msg_count = 0;
+                }
+                let ck = self.settings.netease_cookie.clone();
+                if netease_api::has_music_u_cookie(&ck) {
+                    self.rt.spawn(async move {
+                        let _ = netease_api::mark_all_messages_read(&ck).await;
+                    });
+                }
+                self.set_banner("已将所有网易云消息标为已读".to_string(), false);
+            }
+            UiAction::NetEaseInboxRefresh => {
+                let tab = self.ne_inbox.active_tab;
+                self.dispatch_netease_inbox_tab_fetch(tab);
+            }
             UiAction::FocusSearch => {
                 self.search_focused = true;
                 self.search_cursor = self.search_query.len();
@@ -4322,9 +4450,40 @@ impl AppUi {
                 }
             }
             UiAction::SetBrowseCategoryFilter(filter) => {
-                if self.browse_category_filter != filter.min(4) {
-                    self.browse_category_filter = filter.min(4);
+                let max_tab = if self.settings.playback_backend == PlaybackBackend::NetEase {
+                    (page_netease::NE_BROWSE_TABS.len() - 1) as u8
+                } else {
+                    4
+                };
+                let next = filter.min(max_tab);
+                if self.settings.playback_backend == PlaybackBackend::NetEase
+                    && self.route != PageRoute::Browse
+                {
+                    self.navigate_to(PageRoute::Browse);
+                }
+                if self.browse_category_filter != next {
+                    self.browse_category_filter = next;
                     self.shelves.reveal(self.settings.reduce_motion);
+                }
+                if self.settings.playback_backend == PlaybackBackend::NetEase && next >= 4 {
+                    let cat = page_netease::NE_BROWSE_TABS[next as usize];
+                    if !self.ne_browse_cat_cards.contains_key(cat) {
+                        self.ne_browse_cat_cards.insert(cat.to_string(), Vec::new());
+                        let cat_s = cat.to_string();
+                        let ck = non_empty_opt(&self.settings.netease_cookie);
+                        let tx = self.tx.clone();
+                        let hwnd = self.wake_hwnd;
+                        self.rt.spawn(async move {
+                            let cards = netease_api::fetch_category_playlists(&cat_s, ck.as_deref(), 24)
+                                .await
+                                .unwrap_or_default();
+                            let _ = tx.send(AsyncMsg::NetEaseBrowseCategoryLoaded {
+                                category: cat_s,
+                                cards,
+                            });
+                            Self::post_ui_wake(hwnd);
+                        });
+                    }
                 }
                 self.scroll_y = 0.0;
                 self.scroll_target_y = 0.0;

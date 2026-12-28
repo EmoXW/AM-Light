@@ -22641,6 +22641,7 @@ mod look;
 mod overlays;
 mod lyrics_page;
 mod lyrics_opening;
+mod netease_ui;
 mod plain_motion;
 mod perf_pages;
 mod ui_gallery;

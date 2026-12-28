@@ -458,7 +458,14 @@ impl AppUi {
                 } else {
                     let heading = self.settings.playback_backend.home_heading();
                     let allow_motion = self.settings.playback_backend.supports_motion_artwork();
-                    if !self.home_sections.is_empty() {
+                    if self.settings.playback_backend == PlaybackBackend::NetEase
+                        && !self.home_sections.is_empty()
+                    {
+                        let sections = std::mem::take(&mut self.home_sections);
+                        let out_y = self.draw_netease_home_page(r, x0, start_y, inner_w, &sections);
+                        self.home_sections = sections;
+                        out_y
+                    } else if !self.home_sections.is_empty() {
                         let sections = std::mem::take(&mut self.home_sections);
                         let out_y = self.draw_home_sections_page(
                             r,
@@ -509,7 +516,14 @@ impl AppUi {
                         self.settings.playback_backend,
                         PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb
                     );
-                    if is_am_discover && !self.browse_shelves.is_empty() {
+                    if self.settings.playback_backend == PlaybackBackend::NetEase
+                        && !self.browse_sections.is_empty()
+                    {
+                        let sections = std::mem::take(&mut self.browse_sections);
+                        let out_y = self.draw_netease_browse_page(r, x0, start_y, inner_w, &sections);
+                        self.browse_sections = sections;
+                        out_y
+                    } else if is_am_discover && !self.browse_shelves.is_empty() {
                         let shelves = std::mem::take(&mut self.browse_shelves);
                         let out_y =
                             self.draw_am_discover_page(r, x0, start_y, inner_w, heading, &shelves);
@@ -581,7 +595,14 @@ impl AppUi {
                 self.prefetch_home_motion_targets.clear();
                 self.rendered_home_motion_urls.clear();
                 self.rendered_home_motion_cards.clear();
-                if !self.radio_shelves.is_empty() {
+                if self.settings.playback_backend == PlaybackBackend::NetEase
+                    && !self.radio_shelves.is_empty()
+                {
+                    let shelves = std::mem::take(&mut self.radio_shelves);
+                    let out_y = self.draw_netease_radio_page(r, x0, start_y, inner_w, &shelves);
+                    self.radio_shelves = shelves;
+                    out_y
+                } else if !self.radio_shelves.is_empty() {
                     let shelves = std::mem::take(&mut self.radio_shelves);
                     let out_y = self.draw_editorial_shelves_page(
                         r,

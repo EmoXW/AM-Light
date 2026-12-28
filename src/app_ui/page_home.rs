@@ -1196,9 +1196,17 @@ impl AppUi {
     ) -> f32 {
         self.begin_home_motion(allow_motion);
         let mut scan = MotionScan::default();
-        let mut y = Self::draw_shelf_page_heading(r, x0, y, w, heading);
-        let revealing = self.begin_page_reveal(r, y);
-        y = self.draw_spotify_guest_banner(r, x0, y, w);
+        let mut y = if heading.is_empty() {
+            y
+        } else {
+            Self::draw_shelf_page_heading(r, x0, y, w, heading)
+        };
+        let revealing = !heading.is_empty() && self.begin_page_reveal(r, y);
+        y = if heading.is_empty() {
+            y
+        } else {
+            self.draw_spotify_guest_banner(r, x0, y, w)
+        };
         let page = self.shelf_page(r, x0, w, allow_motion, false);
         let subtitles = !self.settings.playback_backend.is_apple_music();
 
@@ -1962,9 +1970,17 @@ impl AppUi {
     ) -> f32 {
         self.begin_home_motion(allow_motion);
         let mut scan = MotionScan::default();
-        let mut y = Self::draw_shelf_page_heading(r, x0, y, w, heading);
-        let revealing = self.begin_page_reveal(r, y);
-        y = self.draw_spotify_guest_banner(r, x0, y, w);
+        let mut y = if heading.is_empty() {
+            y
+        } else {
+            Self::draw_shelf_page_heading(r, x0, y, w, heading)
+        };
+        let revealing = !heading.is_empty() && self.begin_page_reveal(r, y);
+        y = if heading.is_empty() {
+            y
+        } else {
+            self.draw_spotify_guest_banner(r, x0, y, w)
+        };
         let page = self.shelf_page(r, x0, w, allow_motion, false);
         for (index, shelf) in shelves.iter().enumerate() {
             y = self.draw_editorial_shelf(r, &page, &mut scan, y, shelf, index, shelves.len());

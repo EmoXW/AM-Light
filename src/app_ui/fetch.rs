@@ -3340,7 +3340,7 @@ impl AppUi {
         }
     }
 
-    fn dispatch_sidebar_playlists_fetch(&self, manual: bool) {
+    pub(in crate::app_ui) fn dispatch_sidebar_playlists_fetch(&self, manual: bool) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let backend = self.settings.playback_backend;

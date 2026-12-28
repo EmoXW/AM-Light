@@ -48,6 +48,7 @@ impl AppUi {
         edit_t: f32,
     ) -> Option<SidebarSelRow> {
         let is_bili = self.settings.playback_backend == PlaybackBackend::Bilibili;
+        let is_netease = self.settings.playback_backend == PlaybackBackend::NetEase;
         let detail_id = match &self.route {
             PageRoute::ContainerDetail { id, .. } => Some(id.as_str()),
             _ => None,
@@ -150,7 +151,15 @@ impl AppUi {
                     for pl in self
                         .sidebar_playlists
                         .iter()
-                        .filter(|pl| !is_bili || Self::is_bili_sidebar_favorite_card(pl))
+                        .filter(|pl| {
+                            if is_bili {
+                                Self::is_bili_sidebar_favorite_card(pl)
+                            } else if is_netease {
+                                !Self::is_netease_subscribed_playlist_card(pl)
+                            } else {
+                                true
+                            }
+                        })
                         .chain(extras.iter())
                     {
                         if found.is_none() && detail_id == Some(pl.id.as_str()) {
@@ -158,7 +167,31 @@ impl AppUi {
                         }
                         inner += SIDEBAR_ROW_STEP;
                     }
-                    self.sec_playlists_spring.value
+                    let primary_t = self.sec_playlists_spring.value.clamp(0.0, 1.0);
+                    if let Some((key, row_y)) = found {
+                        return Some(place(key, y, row_y, inner, primary_t));
+                    }
+                    if is_netease {
+                        let sub_t = self.sec_ne_sub_playlists_spring.value.clamp(0.0, 1.0);
+                        let sub_base_y = y + inner * primary_t + 12.0 + 30.0;
+                        let mut sub_inner = 0.0f32;
+                        for pl in self
+                            .sidebar_playlists
+                            .iter()
+                            .filter(|pl| Self::is_netease_subscribed_playlist_card(pl))
+                        {
+                            if found.is_none() && detail_id == Some(pl.id.as_str()) {
+                                found = Some((fnv1a_hover_key("sb_sel_pl", &pl.id), sub_inner));
+                            }
+                            sub_inner += SIDEBAR_ROW_STEP;
+                        }
+                        if let Some((key, row_y)) = found {
+                            return Some(place(key, sub_base_y, row_y, sub_inner, sub_t));
+                        }
+                        y = sub_base_y + sub_inner * sub_t;
+                        continue;
+                    }
+                    primary_t
                 }
                 "bili_seasons" => {
                     for pl in self

@@ -75,8 +75,12 @@ impl AppUi {
 
         let init_sb = if settings.sidebar_collapsed { 0.0 } else { 1.0 };
         let sec_open = |key: &str| !settings.sidebar_closed_sections.iter().any(|k| k == key);
-        let (lib_open, pls_open, seasons_open) =
-            (sec_open("library"), sec_open("playlists"), sec_open("bili_seasons"));
+        let (lib_open, pls_open, seasons_open, ne_sub_open) = (
+            sec_open("library"),
+            sec_open("playlists"),
+            sec_open("bili_seasons"),
+            sec_open("ne_sub_playlists"),
+        );
         let sec_spring =
             |open: bool| lyrics::Spring1D::paced(if open { 1.0 } else { 0.0 }, pace::PANEL);
         let now = Instant::now();
@@ -244,10 +248,12 @@ impl AppUi {
             sec_library_open: lib_open,
             sec_playlists_open: pls_open,
             sec_bili_seasons_open: seasons_open,
+            sec_ne_sub_playlists_open: ne_sub_open,
             sidebar_open_spring: lyrics::Spring1D::paced(init_sb, pace::PANEL),
             sec_library_spring: sec_spring(lib_open),
             sec_playlists_spring: sec_spring(pls_open),
             sec_bili_seasons_spring: sec_spring(seasons_open),
+            sec_ne_sub_playlists_spring: sec_spring(ne_sub_open),
             sidebar_edit_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             sidebar_sel_y_spring: lyrics::Spring1D::paced(0.0, pace::CONTROL),
             sidebar_sel_alpha_spring: lyrics::Spring1D::paced(1.0, pace::CONTROL),
@@ -262,10 +268,12 @@ impl AppUi {
             minimal_sec_library_open: false,
             minimal_sec_playlists_open: true,
             minimal_sec_bili_seasons_open: true,
+            minimal_sec_ne_sub_playlists_open: true,
             minimal_sec_discover_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             minimal_sec_library_spring: lyrics::Spring1D::paced(0.0, pace::PANEL),
             minimal_sec_playlists_spring: lyrics::Spring1D::paced(1.0, pace::PANEL),
             minimal_sec_bili_seasons_spring: lyrics::Spring1D::paced(1.0, pace::PANEL),
+            minimal_sec_ne_sub_playlists_spring: lyrics::Spring1D::paced(1.0, pace::PANEL),
             minimal_scroll_y: 0.0,
             minimal_scroll_target_y: 0.0,
             minimal_scroll_vel_y: 0.0,
@@ -302,6 +310,7 @@ impl AppUi {
             home_shelves: Vec::new(),
             browse_shelves: Vec::new(),
             browse_category_filter: 0,
+            ne_browse_cat_cards: HashMap::new(),
             radio_shelves: Vec::new(),
             home_sections: Vec::new(),
             browse_sections: Vec::new(),
@@ -745,6 +754,8 @@ impl AppUi {
             am_sync_abort: None,
             am_sync_cancel: None,
             listen_together: ListenTogetherUiState::default(),
+            ne_inbox: netease_inbox::NetEaseInboxUiState::default(),
+            ne_inbox_btn_anchor: RectF::default(),
             mini_marquee_title_key: String::new(),
             mini_marquee_start: now,
             mini_marquee_text_w: 0.0,
@@ -3230,7 +3241,9 @@ impl AppUi {
         self.sec_library_open.hash(&mut h);
         self.sec_playlists_open.hash(&mut h);
         self.sec_bili_seasons_open.hash(&mut h);
+        self.sec_ne_sub_playlists_open.hash(&mut h);
         self.minimal_sec_bili_seasons_open.hash(&mut h);
+        self.minimal_sec_ne_sub_playlists_open.hash(&mut h);
         self.sidebar_playlists.len().hash(&mut h);
         self.settings.hidden_sidebar_keys.hash(&mut h);
         self.settings.liquid_glass_enabled.hash(&mut h);
@@ -5469,6 +5482,7 @@ impl AppUi {
             || !self.sec_library_spring.is_settled_norm()
             || !self.sec_playlists_spring.is_settled_norm()
             || !self.sec_bili_seasons_spring.is_settled_norm()
+            || !self.sec_ne_sub_playlists_spring.is_settled_norm()
             || !self.sidebar_edit_spring.is_settled_norm()
             || !self.sidebar_sel_y_spring.is_settled()
             || !self.sidebar_sel_alpha_spring.is_settled_norm()
@@ -5476,6 +5490,7 @@ impl AppUi {
             || !self.minimal_sec_library_spring.is_settled_norm()
             || !self.minimal_sec_playlists_spring.is_settled_norm()
             || !self.minimal_sec_bili_seasons_spring.is_settled_norm()
+            || !self.minimal_sec_ne_sub_playlists_spring.is_settled_norm()
         {
             return true;
         }
@@ -5794,6 +5809,7 @@ impl AppUi {
             || !self.sec_library_spring.is_settled_norm()
             || !self.sec_playlists_spring.is_settled_norm()
             || !self.sec_bili_seasons_spring.is_settled_norm()
+            || !self.sec_ne_sub_playlists_spring.is_settled_norm()
             || !self.sidebar_edit_spring.is_settled_norm()
             || !self.sidebar_sel_y_spring.is_settled()
             || !self.sidebar_sel_alpha_spring.is_settled_norm()
@@ -5801,6 +5817,7 @@ impl AppUi {
             || !self.minimal_sec_library_spring.is_settled_norm()
             || !self.minimal_sec_playlists_spring.is_settled_norm()
             || !self.minimal_sec_bili_seasons_spring.is_settled_norm()
+            || !self.minimal_sec_ne_sub_playlists_spring.is_settled_norm()
         {
             return true;
         }

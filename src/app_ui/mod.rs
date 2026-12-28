@@ -269,6 +269,7 @@ mod modals;
 mod motion;
 use motion::*;
 mod navigation;
+mod netease_inbox;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
 mod page_bili_home;
@@ -279,6 +280,7 @@ mod page_custom_sources;
 mod page_detail;
 mod page_home;
 mod page_local;
+mod page_netease;
 mod page_plugins;
 mod page_search;
 mod page_settings;
@@ -377,10 +379,12 @@ pub struct AppUi {
     pub sec_library_open: bool,
     pub sec_playlists_open: bool,
     pub sec_bili_seasons_open: bool,
+    pub sec_ne_sub_playlists_open: bool,
     pub sidebar_open_spring: lyrics::Spring1D,
     pub sec_library_spring: lyrics::Spring1D,
     pub sec_playlists_spring: lyrics::Spring1D,
     pub sec_bili_seasons_spring: lyrics::Spring1D,
+    pub sec_ne_sub_playlists_spring: lyrics::Spring1D,
     pub sidebar_edit_spring: lyrics::Spring1D,
     pub sidebar_sel_y_spring: lyrics::Spring1D,
     pub sidebar_sel_alpha_spring: lyrics::Spring1D,
@@ -399,10 +403,12 @@ pub struct AppUi {
     pub minimal_sec_library_open: bool,
     pub minimal_sec_playlists_open: bool,
     pub minimal_sec_bili_seasons_open: bool,
+    pub minimal_sec_ne_sub_playlists_open: bool,
     pub minimal_sec_discover_spring: lyrics::Spring1D,
     pub minimal_sec_library_spring: lyrics::Spring1D,
     pub minimal_sec_playlists_spring: lyrics::Spring1D,
     pub minimal_sec_bili_seasons_spring: lyrics::Spring1D,
+    pub minimal_sec_ne_sub_playlists_spring: lyrics::Spring1D,
     pub minimal_scroll_y: f32,
     pub minimal_scroll_target_y: f32,
     pub minimal_scroll_vel_y: f32,
@@ -444,6 +450,7 @@ pub struct AppUi {
     pub home_shelves: Vec<EditorialShelf>,
     pub browse_shelves: Vec<EditorialShelf>,
     pub browse_category_filter: u8,
+    pub ne_browse_cat_cards: HashMap<String, Vec<PlatformCard>>,
     pub radio_shelves: Vec<EditorialShelf>,
     pub home_sections: Vec<HomeSection>,
     pub browse_sections: Vec<HomeSection>,
@@ -926,6 +933,8 @@ pub struct AppUi {
     am_sync_abort: Option<tokio::task::AbortHandle>,
     am_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub listen_together: ListenTogetherUiState,
+    pub ne_inbox: netease_inbox::NetEaseInboxUiState,
+    pub ne_inbox_btn_anchor: RectF,
     mini_marquee_title_key: String,
     mini_marquee_start: Instant,
     mini_marquee_text_w: f32,

@@ -376,10 +376,12 @@ impl AppUi {
         let want_lib = if self.sec_library_open { 1.0f32 } else { 0.0f32 };
         let want_pls = if self.sec_playlists_open { 1.0f32 } else { 0.0f32 };
         let want_bili_seasons = if self.sec_bili_seasons_open { 1.0f32 } else { 0.0f32 };
+        let want_ne_sub = if self.sec_ne_sub_playlists_open { 1.0f32 } else { 0.0f32 };
         let want_min_disc = if self.minimal_sec_discover_open { 1.0f32 } else { 0.0f32 };
         let want_min_lib = if self.minimal_sec_library_open { 1.0f32 } else { 0.0f32 };
         let want_min_pls = if self.minimal_sec_playlists_open { 1.0f32 } else { 0.0f32 };
         let want_min_bili_seasons = if self.minimal_sec_bili_seasons_open { 1.0f32 } else { 0.0f32 };
+        let want_min_ne_sub = if self.minimal_sec_ne_sub_playlists_open { 1.0f32 } else { 0.0f32 };
         let want_edit = if self.sidebar_edit_mode { 1.0f32 } else { 0.0f32 };
 
         // Advance nonlinear page transition, Lyrics expand/collapse spring & full Sidebar springs!
@@ -399,10 +401,12 @@ impl AppUi {
             self.sec_library_spring.snap(want_lib);
             self.sec_playlists_spring.snap(want_pls);
             self.sec_bili_seasons_spring.snap(want_bili_seasons);
+            self.sec_ne_sub_playlists_spring.snap(want_ne_sub);
             self.minimal_sec_discover_spring.snap(want_min_disc);
             self.minimal_sec_library_spring.snap(want_min_lib);
             self.minimal_sec_playlists_spring.snap(want_min_pls);
             self.minimal_sec_bili_seasons_spring.snap(want_min_bili_seasons);
+            self.minimal_sec_ne_sub_playlists_spring.snap(want_min_ne_sub);
             self.sidebar_edit_spring.snap(want_edit);
             self.sidebar_sel_y_spring.snap(self.sidebar_sel_y_spring.target);
             self.sidebar_sel_alpha_spring
@@ -446,6 +450,12 @@ impl AppUi {
                 self.sec_bili_seasons_spring
                     .snap(self.sec_bili_seasons_spring.target);
             }
+            self.sec_ne_sub_playlists_spring.target = want_ne_sub;
+            self.sec_ne_sub_playlists_spring.step(anim_dt);
+            if self.sec_ne_sub_playlists_spring.is_settled_norm() {
+                self.sec_ne_sub_playlists_spring
+                    .snap(self.sec_ne_sub_playlists_spring.target);
+            }
             self.minimal_sec_discover_spring.target = want_min_disc;
             self.minimal_sec_discover_spring.step(anim_dt);
             if self.minimal_sec_discover_spring.is_settled_norm() {
@@ -470,6 +480,12 @@ impl AppUi {
                 self.minimal_sec_bili_seasons_spring
                     .snap(self.minimal_sec_bili_seasons_spring.target);
             }
+            self.minimal_sec_ne_sub_playlists_spring.target = want_min_ne_sub;
+            self.minimal_sec_ne_sub_playlists_spring.step(anim_dt);
+            if self.minimal_sec_ne_sub_playlists_spring.is_settled_norm() {
+                self.minimal_sec_ne_sub_playlists_spring
+                    .snap(self.minimal_sec_ne_sub_playlists_spring.target);
+            }
             self.sidebar_edit_spring.target = want_edit;
             self.sidebar_edit_spring.step(anim_dt);
             if self.sidebar_edit_spring.is_settled_norm() {
@@ -486,6 +502,7 @@ impl AppUi {
             }
         }
         let rm = self.settings.reduce_motion;
+        self.maybe_poll_netease_unread_counts();
         self.menu_turns.set_plain(self.glass_off());
         if let Some(ref cm) = self.context_menu {
             self.closing_context_menu = Some(cm.clone());
@@ -2004,6 +2021,8 @@ impl AppUi {
             if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
                 self.draw_listen_together_modal(r, win_rect);
             }
+            self.draw_netease_inbox_modal(r, win_rect);
+            self.draw_ne_create_playlist_modal(r, win_rect);
             self.draw_comments_modal(r, win_rect);
             self.draw_version_dialogs(r, win_rect);
             if let Some((msg, is_err)) = self
@@ -2759,6 +2778,8 @@ impl AppUi {
         if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
             self.draw_listen_together_modal(r, win_rect);
         }
+        self.draw_netease_inbox_modal(r, win_rect);
+        self.draw_ne_create_playlist_modal(r, win_rect);
         self.draw_version_dialogs(r, win_rect);
         if let Some((msg, is_err)) = self
             .banner_text

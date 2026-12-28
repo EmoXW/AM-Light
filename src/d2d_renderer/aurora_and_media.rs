@@ -3908,6 +3908,13 @@ impl D2DRenderer {
                 self.fill_circle(cx, cy - s * 0.34, (sw * 0.68).max(0.9), color);
                 self.draw_line(cx, cy - s * 0.04, cx, cy + s * 0.38, color, sw * 1.1);
             }
+            SfIcon::Mail => {
+                let sw_m = (s * 0.155).clamp(1.2, 1.85);
+                let body = RectF::new(cx - s * 0.78, cy - s * 0.56, s * 1.56, s * 1.12);
+                self.stroke_rounded_rect(body, s * 0.20, color, sw_m);
+                self.draw_line(cx - s * 0.68, cy - s * 0.42, cx, cy + s * 0.10, color, sw_m);
+                self.draw_line(cx + s * 0.68, cy - s * 0.42, cx, cy + s * 0.10, color, sw_m);
+            }
             // The rest have outlines in `icon_art`.
             _ => {}
         }

@@ -3069,7 +3069,6 @@ impl AppUi {
         if open_t <= 0.012 {
             return;
         }
-        let scrim_a = open_t.clamp(0.0, 1.0);
         let hit_mark = self.hit_regions.len();
         let is_light = Theme::is_light();
         let vip_gold_fg = if is_light {
@@ -3077,54 +3076,28 @@ impl AppUi {
         } else {
             Color::rgb(252, 214, 124)
         };
-        // Backdrop scrim (click outside to dismiss)
-        r.fill_rect(win_rect, Theme::scrim(0.56 * scrim_a));
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: win_rect,
-                action: UiAction::CloseListenTogetherModal,
-            });
-        }
-
         let mw = 584.0f32.min(win_rect.w - 40.0);
         let mh = 528.0f32.min(win_rect.h - 40.0);
-        let modal = RectF::new(
+        let base_modal = RectF::new(
             win_rect.center_x() - mw * 0.5,
             win_rect.center_y() - mh * 0.5,
             mw,
             mh,
         );
-        self.listen_together.modal_rect = modal;
-        if !is_closing {
-            self.hit_regions.push(HitRegion {
-                rect: modal,
-                action: UiAction::SwallowClick,
-            });
-        }
-
-        let morph = self.dialog_frame(modal, self.lt_btn_anchor, 20.0, open_t, is_closing);
-        r.draw_liquid_glass_ex(
-            morph.rect,
-            morph.radius,
-            22.0,
-            if is_light {
-                Color::rgba(252, 252, 255, 0.80)
-            } else {
-                Color::rgba(24, 26, 34, 0.28)
-            },
-            Theme::glass_rim_light(),
-            morph.alpha,
-            morph.shadow_scale,
-            morph.blur_boost,
-            self.glass_off(),
-        );
-        if morph.content_alpha <= 0.015 {
-            if is_closing {
-                self.hit_regions.truncate(hit_mark);
-            }
+        // Clean solid Settings-style modal shell (zero Liquid Glass).
+        let Some((modal, ease, pushed_fade, pushed_clip)) = self.begin_settings_style_modal_shell(
+            r,
+            win_rect,
+            base_modal,
+            open_t,
+            is_closing,
+            UiAction::CloseListenTogetherModal,
+            false,
+            16.0,
+        ) else {
             return;
-        }
-        let morph_guard = self.begin_liquid_glass_more_content(r, modal, &morph);
+        };
+        self.listen_together.modal_rect = modal;
 
         let px = modal.x + 24.0;
         let pw = modal.w - 48.0;
@@ -3199,21 +3172,7 @@ impl AppUi {
                 );
             }
         }
-        let close_hov = close_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_liquid_glass_button(
-            close_r,
-            15.0,
-            GlassBtnVariant::Regular,
-            close_hov,
-            self.mouse_down,
-            self.mouse_pos,
-            self.glass_off(),
-        );
-        r.draw_icon(SfIcon::WinClose, close_r.inset(8.0, 8.0), Theme::text_secondary());
-        self.hit_regions.push(HitRegion {
-            rect: close_r,
-            action: UiAction::CloseListenTogetherModal,
-        });
+        self.draw_modal_close_rect_button(r, close_r, 8.0, UiAction::CloseListenTogetherModal);
 
         let mut cy = modal.y + 52.0;
 
@@ -3230,31 +3189,18 @@ impl AppUi {
                 true,
             );
             let go_btn = RectF::new(px, cy + 86.0, 152.0, 36.0);
-            let go_hov = go_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            self.draw_modal_rect_button(
+                r,
                 go_btn,
-                10.0,
-                GlassBtnVariant::Tinted(accent),
-                go_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
+                8.0,
+                Some(accent),
                 "前往设置登录",
-                go_btn,
                 13.0,
                 600,
                 Theme::on_accent(accent),
-                TextAlign::Center,
-                true,
-                false,
+                Some(UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources)),
             );
-            self.hit_regions.push(HitRegion {
-                rect: go_btn,
-                action: UiAction::OpenSettingsSubpage(settings_nav::SettingsSectionId::Sources),
-            });
-            Self::end_popover_morph_content(r, morph_guard);
+            Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip, 16.0);
             if is_closing {
                 self.hit_regions.truncate(hit_mark);
             }
@@ -3401,26 +3347,16 @@ impl AppUi {
                 false,
             );
             let ref_btn = RectF::new(px + inner_w - 86.0, y, 86.0, 26.0);
-            let ref_hov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && ref_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            self.draw_modal_rect_button(
+                r,
                 ref_btn,
                 7.5,
-                GlassBtnVariant::Regular,
-                ref_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
+                None,
                 "刷新私信",
-                ref_btn,
                 11.6,
                 500,
                 Theme::text_primary(),
-                TextAlign::Center,
-                true,
-                false,
+                None,
             );
             push_clipped_hit(&mut self.hit_regions, ref_btn, UiAction::LtFetchInboxInvites);
             y += 36.0;
@@ -3478,26 +3414,16 @@ impl AppUi {
                             false,
                         );
                         let join_btn = RectF::new(row.right() - 88.0, row.y + 12.0, 76.0, 30.0);
-                        let jhov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                            && join_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        r.draw_liquid_glass_button(
+                        self.draw_modal_rect_button(
+                            r,
                             join_btn,
                             8.0,
-                            GlassBtnVariant::Tinted(accent),
-                            jhov,
-                            self.mouse_down,
-                            self.mouse_pos,
-                            self.glass_off(),
-                        );
-                        r.draw_text(
+                            Some(accent),
                             "加入房间",
-                            join_btn,
                             12.0,
                             600,
                             Theme::on_accent(accent),
-                            TextAlign::Center,
-                            true,
-                            false,
+                            None,
                         );
                         push_clipped_hit(
                             &mut self.hit_regions,
@@ -3524,34 +3450,20 @@ impl AppUi {
             .enumerate()
             {
                 let br = RectF::new(px + (bw + gap) * (i as f32), y, bw, 36.0);
-                let bhov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                    && br.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_liquid_glass_button(
+                self.draw_modal_rect_button(
+                    r,
                     br,
-                    10.0,
-                    if tinted {
-                        GlassBtnVariant::Tinted(accent)
-                    } else {
-                        GlassBtnVariant::Regular
-                    },
-                    bhov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                );
-                r.draw_text(
+                    8.5,
+                    tinted.then_some(accent),
                     lbl,
-                    br.inset(4.0, 0.0),
                     12.2,
-                    if tinted || bhov { 600 } else { 500 },
+                    if tinted { 600 } else { 500 },
                     if tinted {
                         Theme::on_accent(accent)
                     } else {
                         Theme::text_primary()
                     },
-                    TextAlign::Center,
-                    true,
-                    false,
+                    None,
                 );
                 push_clipped_hit(&mut self.hit_regions, br, act);
             }
@@ -3584,26 +3496,16 @@ impl AppUi {
                 false,
             );
             let rf_btn = RectF::new(px + inner_w - 84.0, y, 84.0, 26.0);
-            let rf_hov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && rf_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            self.draw_modal_rect_button(
+                r,
                 rf_btn,
                 7.5,
-                GlassBtnVariant::Regular,
-                rf_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
+                None,
                 "刷新互关",
-                rf_btn,
                 11.5,
                 500,
                 Theme::text_primary(),
-                TextAlign::Center,
-                true,
-                false,
+                None,
             );
             push_clipped_hit(&mut self.hit_regions, rf_btn, UiAction::LtFetchMutualFriends);
             y += 34.0;
@@ -3672,24 +3574,12 @@ impl AppUi {
                         );
                         let invited = lt.invited_friend_ids.contains(&fr.user_id);
                         let inv_btn = RectF::new(row.right() - 94.0, row.y + 10.0, 82.0, 28.0);
-                        let ihov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                            && inv_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                        r.draw_liquid_glass_button(
+                        self.draw_modal_rect_button(
+                            r,
                             inv_btn,
                             8.0,
-                            if invited {
-                                GlassBtnVariant::Regular
-                            } else {
-                                GlassBtnVariant::Tinted(accent)
-                            },
-                            ihov,
-                            self.mouse_down,
-                            self.mouse_pos,
-                            self.glass_off(),
-                        );
-                        r.draw_text(
+                            (!invited).then_some(accent),
                             if invited { "再次邀请" } else { "邀请一起听" },
-                            inv_btn,
                             11.6,
                             600,
                             if invited {
@@ -3697,9 +3587,7 @@ impl AppUi {
                             } else {
                                 Theme::on_accent(accent)
                             },
-                            TextAlign::Center,
-                            true,
-                            false,
+                            None,
                         );
                         push_clipped_hit(
                             &mut self.hit_regions,
@@ -3731,26 +3619,16 @@ impl AppUi {
                 false,
             );
             let copy_btn = RectF::new(info_card.right() - 112.0, info_card.y + 10.0, 100.0, 28.0);
-            let copy_hov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && copy_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            self.draw_modal_rect_button(
+                r,
                 copy_btn,
                 8.0,
-                GlassBtnVariant::Tinted(accent),
-                copy_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
+                Some(accent),
                 "复制邀请链接",
-                copy_btn,
                 11.8,
                 600,
                 Theme::on_accent(accent),
-                TextAlign::Center,
-                true,
-                false,
+                None,
             );
             push_clipped_hit(&mut self.hit_regions, copy_btn, UiAction::LtCopyShareUrl);
 
@@ -3831,34 +3709,20 @@ impl AppUi {
             .enumerate()
             {
                 let br = RectF::new(px + (bw + gap) * (i as f32), y, bw, 34.0);
-                let bhov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                    && br.contains(self.mouse_pos.0, self.mouse_pos.1);
-                r.draw_liquid_glass_button(
+                self.draw_modal_rect_button(
+                    r,
                     br,
-                    9.0,
-                    if danger {
-                        GlassBtnVariant::Tinted(Theme::accent())
-                    } else {
-                        GlassBtnVariant::Regular
-                    },
-                    bhov,
-                    self.mouse_down,
-                    self.mouse_pos,
-                    self.glass_off(),
-                );
-                r.draw_text(
+                    8.5,
+                    danger.then_some(Theme::accent()),
                     lbl,
-                    br,
                     12.2,
-                    if danger || bhov { 600 } else { 500 },
+                    if danger { 600 } else { 500 },
                     if danger {
                         Color::rgb(255, 255, 255)
                     } else {
                         Theme::text_primary()
                     },
-                    TextAlign::Center,
-                    true,
-                    false,
+                    None,
                 );
                 push_clipped_hit(&mut self.hit_regions, br, act);
             }
@@ -3955,26 +3819,16 @@ impl AppUi {
                 false,
             );
             let rf_btn = RectF::new(px + inner_w - 84.0, y, 84.0, 24.0);
-            let rf_hov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                && rf_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-            r.draw_liquid_glass_button(
+            self.draw_modal_rect_button(
+                r,
                 rf_btn,
                 7.0,
-                GlassBtnVariant::Regular,
-                rf_hov,
-                self.mouse_down,
-                self.mouse_pos,
-                self.glass_off(),
-            );
-            r.draw_text(
+                None,
                 "刷新互关",
-                rf_btn,
                 11.2,
                 500,
                 Theme::text_primary(),
-                TextAlign::Center,
-                true,
-                false,
+                None,
             );
             push_clipped_hit(&mut self.hit_regions, rf_btn, UiAction::LtFetchMutualFriends);
             y += 32.0;
@@ -4020,24 +3874,12 @@ impl AppUi {
                     );
                     let invited = lt.invited_friend_ids.contains(&fr.user_id);
                     let inv_btn = RectF::new(row.right() - 78.0, row.y + 9.0, 68.0, 26.0);
-                    let ihov = body_rect.contains(self.mouse_pos.0, self.mouse_pos.1)
-                        && inv_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
-                    r.draw_liquid_glass_button(
+                    self.draw_modal_rect_button(
+                        r,
                         inv_btn,
                         7.5,
-                        if invited {
-                            GlassBtnVariant::Regular
-                        } else {
-                            GlassBtnVariant::Tinted(accent)
-                        },
-                        ihov,
-                        self.mouse_down,
-                        self.mouse_pos,
-                        self.glass_off(),
-                    );
-                    r.draw_text(
+                        (!invited).then_some(accent),
                         if invited { "已邀请" } else { "邀请" },
-                        inv_btn,
                         11.5,
                         600,
                         if invited {
@@ -4045,9 +3887,7 @@ impl AppUi {
                         } else {
                             Theme::on_accent(accent)
                         },
-                        TextAlign::Center,
-                        true,
-                        false,
+                        None,
                     );
                     push_clipped_hit(
                         &mut self.hit_regions,
@@ -4087,7 +3927,7 @@ impl AppUi {
             );
         }
         self.listen_together = lt;
-        Self::end_popover_morph_content(r, morph_guard);
+        Self::finish_settings_style_modal_shell(r, modal, ease, pushed_fade, pushed_clip, 16.0);
         if is_closing {
             self.hit_regions.truncate(hit_mark);
         }

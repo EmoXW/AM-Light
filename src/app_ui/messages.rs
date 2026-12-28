@@ -3096,6 +3096,95 @@ impl AppUi {
                         self.listen_together.status_text = message;
                     }
                 }
+                AsyncMsg::NetEaseBrowseCategoryLoaded { category, cards } => {
+                    self.ne_browse_cat_cards.insert(category, cards);
+                }
+                AsyncMsg::NetEaseInboxUnreadLoaded(cnt) => {
+                    self.ne_inbox.unread = cnt;
+                }
+                AsyncMsg::NetEaseInboxConversationsLoaded(res) => {
+                    self.ne_inbox.loading = false;
+                    match res {
+                        Ok(list) => {
+                            self.ne_inbox.conversations = list;
+                            self.ne_inbox.error = None;
+                        }
+                        Err(e) => {
+                            self.ne_inbox.error = Some(e);
+                        }
+                    }
+                }
+                AsyncMsg::NetEaseInboxThreadLoaded { peer_uid, res } => {
+                    if self.ne_inbox.active_thread.as_ref().is_some_and(|t| t.0 == peer_uid) {
+                        self.ne_inbox.thread_loading = false;
+                        match res {
+                            Ok(msgs) => {
+                                self.ne_inbox.thread_messages = msgs;
+                                self.ne_inbox.scroll_y = self.ne_inbox.max_scroll_y;
+                            }
+                            Err(e) => {
+                                self.set_banner(format!("加载私信失败：{e}"), true);
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::NetEaseInboxSendFinished { peer_uid, text, res } => {
+                    self.ne_inbox.sending = false;
+                    match res {
+                        Ok(()) => {
+                            self.ne_inbox.composer_text.clear();
+                            if self.ne_inbox.active_thread.as_ref().is_some_and(|t| t.0 == peer_uid) {
+                                let now_ms = (current_unix_sec() as i64) * 1000;
+                                self.ne_inbox.thread_messages.push(netease_api::NePrivateMessageItem {
+                                    id: now_ms as u64,
+                                    from_uid: self.settings.netease_uid,
+                                    to_uid: peer_uid,
+                                    text: text.clone(),
+                                    time_ms: now_ms,
+                                    is_self: true,
+                                    invite_room_id: listen_together::parse_invite_input(&text).map(|i| i.room_id),
+                                });
+                            }
+                            if let Some(conv) = self.ne_inbox.conversations.iter_mut().find(|c| c.user_id == peer_uid) {
+                                conv.last_msg_preview = text;
+                                conv.last_msg_time_ms = (current_unix_sec() as i64) * 1000;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_banner(format!("发送私信失败：{e}"), true);
+                        }
+                    }
+                }
+                AsyncMsg::NetEaseInboxNoticesLoaded { tab, res } => {
+                    self.ne_inbox.loading = false;
+                    match res {
+                        Ok(list) => {
+                            match tab {
+                                1 => self.ne_inbox.comments = list,
+                                2 => self.ne_inbox.mentions = list,
+                                _ => self.ne_inbox.notices = list,
+                            }
+                            self.ne_inbox.error = None;
+                        }
+                        Err(e) => {
+                            self.ne_inbox.error = Some(e);
+                        }
+                    }
+                }
+                AsyncMsg::NetEasePlaylistCreated(res) => {
+                    self.ne_inbox.create_playlist_busy = false;
+                    match res {
+                        Ok((_pid, name)) => {
+                            self.ne_inbox.create_playlist_open = false;
+                            self.ne_inbox.create_playlist_name.clear();
+                            self.set_banner(format!("已创建歌单“{name}”"), false);
+                            self.dispatch_sidebar_playlists_fetch(true);
+                        }
+                        Err(e) => {
+                            self.set_banner(format!("创建歌单失败：{e}"), true);
+                        }
+                    }
+                }
                 AsyncMsg::AmAutoAddPendingCountUpdated(cnt) => {
                     self.am_auto_add_pending_count = cnt;
                 }
