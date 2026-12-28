@@ -524,11 +524,27 @@ fn only_rows_with_readings_are_taller() {
     let with = heights(&p);
     let added: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
     let (lines, _) = p.ui.lyrics_view.reading_rects();
-    let tall = lines[0][0].h;
-    assert!(added[0] > tall * 0.5 && added[0] < tall * 1.2, "one row of two: {added:?}, {tall}");
-    assert!(added[1] > tall * 0.5 && added[1] < tall * 1.2, "one row of two: {added:?}, {tall}");
-    assert!(added[2].abs() < 0.5, "no kanji: {added:?}");
-    assert!(added[3] > tall * 0.5 && added[3] < tall * 1.2, "English below: {added:?}, {tall}");
+    let reading_rows = |rects: &[RectF]| -> usize {
+        let mut ys: Vec<f32> = Vec::new();
+        for rc in rects {
+            if ys.iter().all(|y| (y - rc.y).abs() > 1.0) {
+                ys.push(rc.y);
+            }
+        }
+        ys.len()
+    };
+    for i in [0, 1, 3] {
+        let n = reading_rows(&lines[i]);
+        let max_h = lines[i].iter().map(|rc| rc.h).fold(0.0f32, f32::max);
+        let room = (max_h / 1.22) * 1.04;
+        assert!(n >= 1, "line {i} should have readings: {:?}", lines[i]);
+        assert!(
+            (added[i] - room * n as f32).abs() < 0.8,
+            "line {i}: added {} != {n} * {room} (all added={added:?})",
+            added[i]
+        );
+    }
+    assert!(lines[2].is_empty() && added[2].abs() < 0.5, "no kanji: {added:?}");
     p.play(3.0, 5.4);
     p.shot("furigana_rows_second");
     p.play(5.4, 5.95);

@@ -659,6 +659,7 @@ fn test_netease_listen_together_eapi_crypto_invite_parser_and_sync_engine() {
         "code": 200,
         "data": {
             "inRoom": true,
+            "serverTime": 1_700_000_010_000u64,
             "roomInfo": {
                 "roomId": "R_777",
                 "creatorId": 1001,
@@ -671,6 +672,7 @@ fn test_netease_listen_together_eapi_crypto_invite_parser_and_sync_engine() {
                 "targetSongId": "186016",
                 "playStatus": "PLAY",
                 "progress": 42500,
+                "timestamp": 1_700_000_010_000u64,
                 "clientSeq": 9
             }
         }
@@ -728,6 +730,17 @@ fn test_netease_listen_together_eapi_crypto_invite_parser_and_sync_engine() {
     };
     assert_eq!(
         evaluate_remote_sync_action(Some("ne:186016"), true, 0, &empty_st, 5.0, 9, 1001),
+        RemoteSyncAction::Noop,
+        "transient empty status without explicit inRoom=false must not close the room"
+    );
+    let explicit_closed_st = ListenTogetherStatus {
+        code: 200,
+        in_room: false,
+        explicit_not_in_room: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_remote_sync_action(Some("ne:186016"), true, 0, &explicit_closed_st, 5.0, 9, 1001),
         RemoteSyncAction::RoomClosed
     );
 
