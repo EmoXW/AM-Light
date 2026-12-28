@@ -261,17 +261,23 @@ impl AppUi {
             return;
         }
 
-        let base_panel = Self::settings_overlay_panel_rect(win_rect);
-        // The panel grows the last few percent into place, as sheets do.
-        let scale = 0.965 + 0.035 * ease;
-        let panel = base_panel.inset(
-            base_panel.w * (1.0 - scale) * 0.5,
-            base_panel.h * (1.0 - scale) * 0.5,
+        let dpi = r.dpi_scale.max(1.0);
+        let snap_px = |v: f32| (v * dpi).round() / dpi;
+        let raw_panel = Self::settings_overlay_panel_rect(win_rect);
+        let base_panel = RectF::new(
+            snap_px(raw_panel.x),
+            snap_px(raw_panel.y),
+            snap_px(raw_panel.w),
+            snap_px(raw_panel.h),
         );
+        // Keep Settings text at exact 1:1 pixel scale throughout the transition so Direct2D
+        // never changes glyph rasterization/snapping mid-animation; settle via opacity + integer-px drift.
+        let ease = smoothstep(0.0, 0.72, ease);
+        let dy = snap_px((1.0 - ease) * 10.0);
+        let panel = RectF::new(base_panel.x, base_panel.y + dy, base_panel.w, base_panel.h);
         self.settings_overlay_rect = panel;
 
         // Soft modal backdrop blur + scrim
-        let ease = smoothstep(0.0, 0.7, ease);
         if !self.settings.reduce_transparency {
             let blurred = r.draw_window_backdrop_blur(win_rect, 11.0 * ease, ease);
             let scrim_a = if blurred { 0.24 } else { 0.36 };
@@ -295,9 +301,10 @@ impl AppUi {
         let pushed_clip = r.push_rounded_clip(panel, 18.0);
         let prev_output_anchor = self.output_device_popover_anchor;
         self.output_device_popover_anchor = RectF::default();
+        r.restore_default_dc_aa_state();
         r.set_transform(&windows_numerics::Matrix3x2 {
-            M11: scale,
-            M22: scale,
+            M11: 1.0,
+            M22: 1.0,
             M31: panel.x,
             M32: panel.y,
             ..Default::default()
@@ -1405,7 +1412,9 @@ impl SettingsSurface {
                     (1.0f32, 0.0f32)
                 } else {
                     let eased = pace::settle(raw);
-                    (0.08 + 0.92 * eased, (1.0 - eased) * 6.0)
+                    let dpi = r.dpi_scale.max(1.0);
+                    let dy = (((1.0 - eased) * 6.0) * dpi).round() / dpi;
+                    (0.08 + 0.92 * eased, dy)
                 }
             } else {
                 (1.0, 0.0)

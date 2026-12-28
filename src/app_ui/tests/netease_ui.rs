@@ -544,3 +544,347 @@ fn netease_sidebar_split_inbox_and_non_glass_listen_together_proofs() {
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn netease_home_extras_preserve_section_indices_and_feature_play_hits() {
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightNeHomePlayFix"));
+    renderer.resize(1280, 900, 1.0);
+    upload_demo_art(&mut renderer);
+
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    seed_netease_ui(&mut ui);
+    ui.home_sections.push(HomeSection {
+        id: "ne-week-ranking".to_string(),
+        title: "本周听歌排行".to_string(),
+        subtitle: "近 7 天".to_string(),
+        layout: HomeSectionLayout::RankedTracks,
+        items: vec![],
+        tracks: vec![AgentTrackInput {
+            id: "ne:9001".to_string(),
+            kind: Some("ne-song".to_string()),
+            name: "排行第一".to_string(),
+            artist_name: "歌手 A".to_string(),
+            duration_sec: 210.0,
+            ..Default::default()
+        }],
+        more: ShelfMoreTarget::None,
+    });
+    ui.home_sections.push(HomeSection {
+        id: "ne-new-songs".to_string(),
+        title: "推荐新音乐".to_string(),
+        subtitle: "最新上线".to_string(),
+        layout: HomeSectionLayout::TrackGrid,
+        items: vec![],
+        tracks: vec![AgentTrackInput {
+            id: "ne:9002".to_string(),
+            kind: Some("ne-song".to_string()),
+            name: "新歌第一".to_string(),
+            artist_name: "歌手 B".to_string(),
+            duration_sec: 195.0,
+            ..Default::default()
+        }],
+        more: ShelfMoreTarget::None,
+    });
+    let expected_rank_idx = ui
+        .home_sections
+        .iter()
+        .position(|s| s.id == "ne-week-ranking")
+        .expect("week ranking section");
+    let expected_new_idx = ui
+        .home_sections
+        .iter()
+        .position(|s| s.id == "ne-new-songs")
+        .expect("new songs section");
+    assert!(expected_rank_idx >= 3 && expected_new_idx > expected_rank_idx);
+
+    ui.route = PageRoute::Home;
+    ui.scroll_y = 620.0;
+    ui.scroll_target_y = 620.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+
+    let shelf_indices: Vec<usize> = ui
+        .hit_regions
+        .iter()
+        .filter_map(|h| match h.action {
+            UiAction::PlayShelfTrack {
+                from_browse: false,
+                section_index,
+                track_index: 0,
+            } => Some(section_index),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        shelf_indices.contains(&expected_rank_idx),
+        "expected week ranking index {expected_rank_idx}, got {shelf_indices:?}"
+    );
+    assert!(
+        shelf_indices.contains(&expected_new_idx),
+        "expected new songs index {expected_new_idx}, got {shelf_indices:?}"
+    );
+
+    // Feature cards (`每日推荐`, `私人雷达`, ...) must expose PlayContainer on their hover play circle.
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(
+            &h.action,
+            UiAction::PlayContainer { kind, id, shuffle: false } if kind == "ne-daily" && id == "daily"
+        )),
+        "每日推荐 feature card must expose a direct PlayContainer hit region on its play button"
+    );
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn queue_next_container_menu_and_order_preservation() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightQueueNextMenu"));
+    r.resize(1280, 820, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.smtc.title = "正在播放".to_string();
+    ui.smtc.backend_mode = "netease".to_string();
+    ui.playing_backend = Some(PlaybackBackend::NetEase);
+
+    let make_track = |id: &str, name: &str| AgentTrackInput {
+        id: id.to_string(),
+        kind: Some("ne-song".to_string()),
+        name: name.to_string(),
+        artist_name: "Tester".to_string(),
+        duration_sec: 180.0,
+        ..Default::default()
+    };
+
+    // Seed an existing play-next track to verify inserted playlists play immediately next in order.
+    ui.play_next_queue.push_back(make_track("ne:existing", "原有下一首"));
+    ui.execute_action(UiAction::QueueNextContainerTracks {
+        title: "插播合集".to_string(),
+        tracks: std::sync::Arc::from(vec![
+            make_track("ne:1", "第一首"),
+            make_track("ne:2", "第二首"),
+            make_track("ne:3", "第三首"),
+        ]),
+    });
+    let ids: Vec<&str> = ui.play_next_queue.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["ne:1", "ne:2", "ne:3", "ne:existing"]);
+
+    // Context menu rendered on PlaylistCard and Container must expose the experimental actions.
+    let win = RectF::new(0.0, 0.0, 1280.0, 820.0);
+    let card = MediaCardItem {
+        id: "12345".to_string(),
+        kind: "ne-playlist".to_string(),
+        title: "测试歌单".to_string(),
+        ..Default::default()
+    };
+    ui.context_menu = Some(ContextMenuState::new(
+        RectF::new(100.0, 100.0, 30.0, 30.0),
+        ContextMenuTarget::PlaylistCard {
+            backend: PlaybackBackend::NetEase,
+            card,
+        },
+        false,
+    ));
+    ui.context_menu_open_spring.snap(1.0);
+    ui.hit_regions.clear();
+    r.begin_draw(Color::rgb(20, 20, 24));
+    ui.draw_context_menu(&mut r, win);
+    r.end_window_draw_and_present(0.0, false, 0);
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(
+            &h.action,
+            UiAction::QueueNextContainer { kind, id, .. } if kind == "ne-playlist" && id == "12345"
+        )),
+        "PlaylistCard menu must expose QueueNextContainer hit region"
+    );
+
+    ui.context_menu = Some(ContextMenuState::new(
+        RectF::new(100.0, 100.0, 30.0, 30.0),
+        ContextMenuTarget::Container {
+            kind: "bili-season".to_string(),
+            id: "999".to_string(),
+            title: "测试合集".to_string(),
+            subtitle: String::new(),
+            artwork_url: None,
+            tracks: std::sync::Arc::from(vec![make_track("bili:1", "BV1")]),
+        },
+        false,
+    ));
+    ui.hit_regions.clear();
+    r.begin_draw(Color::rgb(20, 20, 24));
+    ui.draw_context_menu(&mut r, win);
+    r.end_window_draw_and_present(0.0, false, 0);
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(
+            &h.action,
+            UiAction::QueueNextContainerTracks { title, tracks } if title == "测试合集" && tracks.len() == 1
+        )),
+        "Container menu must expose QueueNextContainerTracks hit region"
+    );
+    assert_eq!(i18n::translate_ui_text_for("插播到下一首（实验性）", i18n::ResolvedLang::En), "Play Next (Experimental)");
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn lyrics_white_and_dark_border_covers_stay_comfortable_without_flash() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightWhiteCoverExposure"));
+    r.resize(640, 360, 1.0);
+    let make_art = |f: &dyn Fn(u32, u32) -> [u8; 3]| -> crate::d2d_renderer::DecodedArtworkCpu {
+        let (w, h) = (64u32, 64u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let [rr, gg, bb] = f(x, y);
+                let idx = ((y * w + x) * 4) as usize;
+                pixels[idx] = bb;
+                pixels[idx + 1] = gg;
+                pixels[idx + 2] = rr;
+                pixels[idx + 3] = 255;
+            }
+        }
+        crate::d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: w,
+            height: h,
+            palette: [Color::rgb(184, 184, 184); 4],
+        }
+    };
+    let white_key = "https://example.test/pure-white.jpg";
+    let border_key = "https://example.test/dark-border-white-center.jpg";
+    let dark_key = "https://example.test/dark-rich.jpg";
+    assert!(r.upload_decoded_artwork(white_key.to_string(), make_art(&|_, _| [255, 255, 255]), true));
+    assert!(r.upload_decoded_artwork(
+        border_key.to_string(),
+        make_art(&|x, y| {
+            if x < 10 || x >= 54 || y < 10 || y >= 54 {
+                [24, 24, 32]
+            } else {
+                [255, 255, 255]
+            }
+        }),
+        true
+    ));
+    assert!(r.upload_decoded_artwork(dark_key.to_string(), make_art(&|_, _| [42, 64, 138]), true));
+
+    let proof_dir = std::env::var("AM_LIGHT_NE_PROOF_DIR")
+        .ok()
+        .map(std::path::PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let sample_luma = |r: &mut D2DRenderer, key: &str, pal: [Color; 4], save_name: &str| -> (f32, f32) {
+        r.begin_draw(Color::rgb(8, 8, 12));
+        let drew = r.draw_lyrics_artwork_mesh_bg(
+            RectF::new(0.0, 0.0, 640.0, 360.0),
+            Some(key),
+            0.25,
+            0.85,
+            &pal,
+            true,
+        );
+        assert!(drew, "mesh bg should render for {key}");
+        r.end_window_draw_and_present(0.0, false, 0);
+        if let Some(ref d) = proof_dir {
+            let _ = r.save_backbuffer_to_png(&d.join(save_name));
+        }
+        let (rw, rh, bgra) = r.readback_backbuffer_bgra().expect("readback");
+        let mut sum = 0.0f64;
+        let mut max_l = 0.0f32;
+        let mut count = 0u64;
+        // Sample interior pixels (excluding the 4px window rim highlight drawn on present).
+        for y in 4..rh.saturating_sub(4) {
+            for x in 4..rw.saturating_sub(4) {
+                let idx = ((y * rw + x) * 4) as usize;
+                let l = (0.2126 * bgra[idx + 2] as f32 + 0.7152 * bgra[idx + 1] as f32 + 0.0722 * bgra[idx] as f32) / 255.0;
+                sum += l as f64;
+                if l > max_l {
+                    max_l = l;
+                }
+                count += 1;
+            }
+        }
+        ((sum / count.max(1) as f64) as f32, max_l)
+    };
+
+    let (w_mean, w_max) = sample_luma(&mut r, white_key, [Color::rgb(184, 184, 184); 4], "fix_white_cover_bg.png");
+    let (b_mean, b_max) = sample_luma(&mut r, border_key, [Color::rgb(96, 96, 102); 4], "fix_dark_border_white_center_bg.png");
+    let (d_mean, _) = sample_luma(&mut r, dark_key, [Color::rgb(42, 64, 138); 4], "fix_dark_cover_bg.png");
+    assert!(w_mean < 0.36 && w_max < 0.44, "pure white cover still overexposed: mean={w_mean:.3}, max={w_max:.3}");
+    assert!(b_mean < 0.38 && b_max < 0.48, "dark-border white-center cover flashed: mean={b_mean:.3}, max={b_max:.3}");
+    assert!(d_mean > 0.08 && d_mean < 0.40, "dark cover shouldn't crush to black: mean={d_mean:.3}");
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn settings_overlay_transition_keeps_one_to_one_scale_and_smooth_text_params() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams2;
+
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightSettingsTransitionFont"));
+    r.resize(1280, 820, 1.0);
+    let proof_dir = std::env::var("AM_LIGHT_NE_PROOF_DIR")
+        .ok()
+        .map(std::path::PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = false;
+    ui.settings.theme_mode = crate::theme::AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.open_settings_overlay(None);
+
+    let win = RectF::new(0.0, 0.0, 1280.0, 820.0);
+    let sig_of = |r: &D2DRenderer| unsafe {
+        r.dc.GetTextRenderingParams().ok().map(|p| {
+            let grid = p.cast::<IDWriteRenderingParams2>().ok().map(|p2| p2.GetGridFitMode().0);
+            (p.GetRenderingMode().0, grid)
+        })
+    };
+    let expected_sig = sig_of(&r);
+
+    ui.settings_overlay_open_t = 0.35;
+    r.begin_draw(Color::rgb(16, 16, 20));
+    ui.draw_settings_overlay_modal(&mut r, win, 0.016);
+    let mid_rect = ui.settings_overlay_rect;
+    let mid_sig = sig_of(&r);
+    r.end_window_draw_and_present(0.0, false, 0);
+    if let Some(ref d) = proof_dir {
+        let _ = r.save_backbuffer_to_png(&d.join("fix_settings_mid_transition.png"));
+    }
+
+    ui.settings_overlay_open_t = 1.0;
+    r.begin_draw(Color::rgb(16, 16, 20));
+    ui.draw_settings_overlay_modal(&mut r, win, 0.016);
+    let end_rect = ui.settings_overlay_rect;
+    let end_sig = sig_of(&r);
+    r.end_window_draw_and_present(0.0, false, 0);
+    if let Some(ref d) = proof_dir {
+        let _ = r.save_backbuffer_to_png(&d.join("fix_settings_settled.png"));
+    }
+
+    assert_eq!(mid_rect.w, end_rect.w, "Settings panel width must stay 1:1 during transition (no glyph rescaling)");
+    assert_eq!(mid_rect.h, end_rect.h, "Settings panel height must stay 1:1 during transition (no glyph rescaling)");
+    assert_eq!(mid_sig, expected_sig);
+    assert_eq!(end_sig, expected_sig);
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

@@ -2314,6 +2314,7 @@ impl AppUi {
             ContextMenuTarget::Container {
                 kind,
                 id,
+                title,
                 subtitle,
                 tracks,
                 ..
@@ -2398,6 +2399,15 @@ impl AppUi {
                             shuffle: true,
                         },
                     });
+                    if !is_artist {
+                        items.push(CtxMenuItem::Action {
+                            label: "插播到下一首（实验性）".to_string(),
+                            action: UiAction::QueueNextContainerTracks {
+                                title: title.clone(),
+                                tracks: std::sync::Arc::clone(tracks),
+                            },
+                        });
+                    }
                 }
                 if can_sort {
                     if !tracks.is_empty() {
@@ -2508,6 +2518,19 @@ impl AppUi {
                             shuffle: true,
                         },
                     });
+                    if !matches!(
+                        card.kind.as_str(),
+                        "ne-station" | "qq-radio" | "kg-fm" | "bili-radio" | "sp-radio" | "stations" | "station"
+                    ) {
+                        items.push(CtxMenuItem::Action {
+                            label: "插播到下一首（实验性）".to_string(),
+                            action: UiAction::QueueNextContainer {
+                                kind: card.kind.clone(),
+                                id: card.id.clone(),
+                                title_hint: card.title.clone(),
+                            },
+                        });
+                    }
                 }
                 if matches!(card.kind.as_str(), "albums" | "playlists") {
                     items.push(CtxMenuItem::Action {

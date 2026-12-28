@@ -2711,6 +2711,11 @@ static ROWS: &[Row] = &[
     ("免费听书", ["免費聽書", "Free Books", "無料オーディオブック", "무료 오디오북"]),
     ("创建的歌单 {n}", ["建立的歌單 {}", "Created Playlists {}", "作成したプレイリスト {}", "만든 플레이리스트 {}"]),
     ("收藏的歌单 {n}", ["收藏的歌單 {}", "Subscribed Playlists {}", "お気に入りプレイリスト {}", "구독한 플레이리스트 {}"]),
+    ("插播到下一首（实验性）", ["插播到下一首（實驗性）", "Play Next (Experimental)", "次に再生へ割り込み（実験的）", "다음에 재생으로 끼워넣기 (실험적)"]),
+    ("已将《{t}》的 {n} 首曲目插播到下一首", ["已將《{}》的 {} 首曲目插播到下一首", "Queued from “{}” ({} tracks) next", "「{}」の {} 曲を次に再生します", "“{}”의 {}곡을 다음에 재생합니다"]),
+    ("该歌单或合集暂无可插播曲目", ["該歌單或合集暫無可插播曲目", "No playable tracks in this playlist or collection", "このプレイリストまたはコレクションに再生可能な曲はありません", "이 재생목록 또는 컬렉션에 재생할 수 있는 곡이 없습니다"]),
+    ("无法获取该列表的曲目", ["無法取得該列表的曲目", "Unable to load tracks for this list", "このリストの曲を読み込めませんでした", "이 목록의 곡을 불러올 수 없습니다"]),
+    ("正在获取《{t}》曲目…", ["正在取得《{}》曲目…", "Loading tracks from “{}”…", "「{}」の曲を読み込み中…", "“{}”의 곡을 불러오는 중…"]),
 ];
 
 /// Everyday words that are also real song, album or creator names. `draw_text` translates every

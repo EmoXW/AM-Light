@@ -1194,6 +1194,34 @@ impl AppUi {
         allow_motion: bool,
         from_browse: bool,
     ) -> f32 {
+        self.draw_home_sections_page_filtered(
+            r,
+            x0,
+            y,
+            w,
+            heading,
+            sections,
+            allow_motion,
+            from_browse,
+            |_| true,
+        )
+    }
+
+    /// Renders matching sections while preserving each section's original index in `sections`
+    /// so `UiAction::PlayShelfTrack { section_index, .. }` always resolves to the right shelf.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app_ui) fn draw_home_sections_page_filtered(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        heading: &str,
+        sections: &[HomeSection],
+        allow_motion: bool,
+        from_browse: bool,
+        include: impl Fn(&HomeSection) -> bool,
+    ) -> f32 {
         self.begin_home_motion(allow_motion);
         let mut scan = MotionScan::default();
         let mut y = if heading.is_empty() {
@@ -1211,7 +1239,7 @@ impl AppUi {
         let subtitles = !self.settings.playback_backend.is_apple_music();
 
         for (index, sec) in sections.iter().enumerate() {
-            if sec.items.is_empty() && sec.tracks.is_empty() {
+            if !include(sec) || (sec.items.is_empty() && sec.tracks.is_empty()) {
                 continue;
             }
             let id = if sec.id.is_empty() { sec.title.as_str() } else { sec.id.as_str() };

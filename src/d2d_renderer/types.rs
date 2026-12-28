@@ -1753,6 +1753,9 @@ pub struct CachedArtwork {
     /// Cached `width.max(height)` decoded dimension used for resolution-upgrade checks and no-downgrade guards.
     pub decoded_max_dim: u32,
     pub palette: [Color; 4],
+    /// `(mean_luma, p90_luma)` sampled from the raw cover pixels (`0.0..=1.0`) so white or
+    /// bright-centered covers can pull down lyrics background exposure without dimming dark art.
+    pub luma_stats: (f32, f32),
     /// `Some(Instant)` ONLY when this artwork stem was seen for the very first time (smooth 180ms fade-in);
     /// `None` when upgraded or already cached so re-renders NEVER flash black!
     pub fade_in_start: Option<std::time::Instant>,

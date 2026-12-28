@@ -833,6 +833,10 @@ pub enum AsyncMsg {
     },
     BannerNotice(String),
     BannerError(String),
+    QueueNextContainerLoaded {
+        title: String,
+        tracks: Vec<AgentTrackInput>,
+    },
     AmLibraryItemAdded,
     /// A song could not be started. `auto`: it was not the user who asked for it.
     TrackStartFailed {
@@ -2103,6 +2107,15 @@ pub enum UiAction {
     },
     CloseContextMenu,
     PlayNextTrack(AgentTrackInput),
+    QueueNextContainer {
+        kind: String,
+        id: String,
+        title_hint: String,
+    },
+    QueueNextContainerTracks {
+        title: String,
+        tracks: std::sync::Arc<[AgentTrackInput]>,
+    },
     ToggleContextPlaylistSubmenu,
     ToggleContextDisplaySubmenu,
     ToggleContextArtistSubmenu,

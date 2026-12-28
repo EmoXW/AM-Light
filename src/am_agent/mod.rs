@@ -465,12 +465,12 @@ pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
     }
 }
 
-pub async fn play_container_by_api(
+pub async fn fetch_container_tracks_by_api(
     kind: String,
     id: String,
     user_token: Option<String>,
     storefront: Option<String>,
-) -> Result<SmtcState, String> {
+) -> Result<Vec<AgentTrackInput>, String> {
     let sf = storefront
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -797,7 +797,16 @@ pub async fn play_container_by_api(
     if tracks.is_empty() {
         return Err("未解析到可播放曲目".to_string());
     }
+    Ok(tracks)
+}
 
+pub async fn play_container_by_api(
+    kind: String,
+    id: String,
+    user_token: Option<String>,
+    storefront: Option<String>,
+) -> Result<SmtcState, String> {
+    let tracks = fetch_container_tracks_by_api(kind, id, user_token, storefront).await?;
     let start_idx = if get_desired_shuffle() && tracks.len() > 1 {
         crate::backends::random_start_index(tracks.len())
     } else {

@@ -234,9 +234,17 @@ impl AppUi {
         }
 
         // 4. Remaining sections (recent songs, week ranking, new songs, new albums, popular artists)
-        let extras: Vec<HomeSection> = sections
-            .iter()
-            .filter(|s| {
+        // Preserve original indices in `self.home_sections` so `PlayShelfTrack` hits the right shelf.
+        y = self.draw_home_sections_page_filtered(
+            r,
+            x0,
+            y,
+            w,
+            "",
+            sections,
+            false,
+            false,
+            |s| {
                 !matches!(
                     s.id.as_str(),
                     "ne-feature-cards"
@@ -244,32 +252,13 @@ impl AppUi {
                         | "ne-personalized-playlists"
                         | "ne-official-charts"
                 )
-            })
-            .cloned()
-            .collect();
-        if !extras.is_empty() {
-            let saved_y = y;
-            y = self.draw_home_sections_page_body_only(r, x0, saved_y, w, &extras, false, false);
-        }
+            },
+        );
 
         if revealing {
             r.pop_layer();
         }
         y
-    }
-
-    /// Helper that draws a slice of `HomeSection`s without painting the large page heading again.
-    fn draw_home_sections_page_body_only(
-        &mut self,
-        r: &mut D2DRenderer,
-        x0: f32,
-        y: f32,
-        w: f32,
-        sections: &[HomeSection],
-        allow_motion: bool,
-        from_browse: bool,
-    ) -> f32 {
-        self.draw_home_sections_page(r, x0, y, w, "", sections, allow_motion, from_browse)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -456,6 +445,16 @@ impl AppUi {
                 }
             };
             push_clipped(&mut self.hit_regions, area, rect, open_action);
+            push_clipped(
+                &mut self.hit_regions,
+                area,
+                play_btn,
+                UiAction::PlayContainer {
+                    kind: card.kind.clone(),
+                    id: card.id.clone(),
+                    shuffle: false,
+                },
+            );
         }
 
         let rows = count.div_ceil(cols.max(1));
@@ -878,10 +877,17 @@ impl AppUi {
             }
             3 => {
                 // `歌手`
-                if let Some(art) = find_sec("ne-browse-artists") {
-                    let extras = vec![art.clone()];
-                    y = self.draw_home_sections_page_body_only(r, x0, y, w, &extras, false, true);
-                }
+                y = self.draw_home_sections_page_filtered(
+                    r,
+                    x0,
+                    y,
+                    w,
+                    "",
+                    sections,
+                    false,
+                    true,
+                    |s| s.id == "ne-browse-artists",
+                );
             }
             _ => {
                 // Category playlists (`VIP`, `欧美`, `电音`, `情歌`, `运动`, `跑步`)

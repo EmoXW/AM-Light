@@ -2545,6 +2545,9 @@ impl AppUi {
                     }
                 }
                 AsyncMsg::BannerNotice(s) => self.set_banner(s, false),
+                AsyncMsg::QueueNextContainerLoaded { title, tracks } => {
+                    self.queue_next_tracks(title, tracks);
+                }
                 AsyncMsg::AmLibraryItemAdded => {
                     // The library pages read their lists anew the next time they are opened.
                     for be in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {

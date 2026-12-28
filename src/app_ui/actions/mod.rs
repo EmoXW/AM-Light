@@ -4731,6 +4731,18 @@ impl AppUi {
                     self.set_banner(format!("将在下一首播放《{tname}》"), false);
                 }
             }
+            UiAction::QueueNextContainerTracks { title, tracks } => {
+                self.context_menu = None;
+                self.queue_next_tracks(title, tracks.to_vec());
+            }
+            UiAction::QueueNextContainer {
+                kind,
+                id,
+                title_hint,
+            } => {
+                self.context_menu = None;
+                self.handle_action_queue_next_container(kind, id, title_hint);
+            }
             UiAction::AddTrackToPlaylist {
                 playlist_id,
                 playlist_name,

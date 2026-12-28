@@ -74,48 +74,70 @@ Native Windows multi-backend desktop music player built with Rust, Direct2D, and
 
 ## What's new in v0.5.0
 
-For full history since v0.4.1, see [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases).
+181 non-merge commits since v0.4.1; full history is available on [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases).
 
 ### New Features
 - Add redesigned NetEase Home, Featured, and Podcast views with badges and category tabs.
 - Add split NetEase sidebar sections for Created and Subscribed playlists with quick creation.
 - Add NetEase Messages, Comments, Mentions, and Notices popover with replies and Listen Together join.
-- Add Bilibili video playback with danmaku, portrait/1:1 layouts, PiP, and web shortcuts.
-- Add Bilibili SponsorBlock ad skipping and synced danmaku blocklist controls.
-- Add bit-perfect WASAPI exclusive output with toggles in non-AM player menus.
-- Add Japanese furigana readings above kanji in lyrics (thanks ShiomiMio).
+- Add Bilibili video mode, Range streaming, multi-codec HW/SW decode, danmaku, and web shortcuts (contributor: @ShiomiMio).
+- Add Bilibili portrait/1:1/4:3 layouts, scroll-driven PiP, SponsorBlock skipping, and danmaku blocklists.
+- Add bit-perfect WASAPI exclusive output with toggles in non-AM player menus (contributor: @ShiomiMio).
+- Add Frosted Glass surface material, Windows high-contrast themes, and continuous corner styling (contributor: @ShiomiMio).
+- Add rebuilt Settings structure, embedded/standalone window toggle, animation speed slider, and default theme pack (contributor: @ShiomiMio).
+- Add Local Music table view, batch actions, CUE sheets, local playlists, and A–Z index strip (contributor: @ShiomiMio).
+- Add queue cover art and drag reordering, cross-restart queue restore, and player-bar output device menu (contributor: @ShiomiMio).
+- Add Japanese furigana readings above kanji in lyrics (contributor: @ShiomiMio).
 - Add higher quality audio tiers for NetEase Cloud and QQ Music.
 - Add Stable and Early Access update channels with dev build timestamps.
-- Add embedded/standalone Settings toggle, animation speed slider, and default theme pack.
 - Add live supporters and contributors page plus What's New button under About.
 - Add Apple Music Turkey (`TR`) storefront detection and manual selector.
 - Add optional player-bar time labels (off by default) and collapsible volume popover.
-- Add Frosted Glass surface style, Windows high-contrast support, and keyboard focus navigation.
+- Add lyrics anti-aliasing tier switch, custom backgrounds, and sidebar profile toggle.
+- Add keyboard focus navigation, shortcuts, horizontal wheel, touch panning, and Snap Layouts (contributor: @ShiomiMio).
+- Add icon tooltips, native-style context menus, and taskbar thumbnail controls (contributor: @ShiomiMio).
+- Add search landing page, mixed top results, and centered empty states (contributor: @ShiomiMio).
+- Add redesigned Windows installer with progress bar, dark mode, and five languages (contributor: @ShiomiMio).
 - Add Custom JS audio source backend support for LX Music and MusicFree scripts.
-- Add redesigned Windows installer with progress, dark mode, and five languages.
+- And many more improvements.
 
 ### Bug Fixes
 - Fix NetEase Listen Together sync loops, seek rollbacks, and premature disconnects.
-- Fix lyrics text sharpness regression on resize and hidden picture emoji on active lines.
-- Fix misaligned lyrics translations, disabled pronunciation leaks, and clipped credits.
+- Fix lyrics text sharpness regression on resize and hidden picture emoji on active lines (contributor: @ShiomiMio).
+- Fix misaligned lyrics translations, disabled pronunciation leaks, and clipped credits (contributor: @ShiomiMio).
 - Fix Bilibili audio-before-video, A/V drift, low-opacity danmaku shadows, and scroll stutters.
-- Fix HiDPI settings blur offset and underlying card hover bleed behind the player bar.
-- Fix NetEase VIP playback and download failures misreported as missing copyright.
-- Fix Spotify authorization cooldown and redundant EME init (thanks JayJiang511).
-- Fix playlist transfer blocking navigation, sidebar double-click, and toggle flicker.
-- Fix local library scanning, multi-disc sorting, FLAC decoding, and multichannel downmix.
-- Fix paused listening counts, gapless transitions, and proxy change recovery.
-- Fix installer layout on small displays, custom-path upgrades, and uninstall cleanup.
+- Fix Bilibili long-GOP seeking, portrait quality, mute badge, danmaku density, and follow button contrast (contributor: @ShiomiMio).
+- Fix HiDPI settings blur offset and underlying card hover bleed behind the player bar (contributor: @ShiomiMio).
+- Fix NetEase VIP error reporting, play-count scrobbling, library paging, and cloud-disk metadata (contributor: @ShiomiMio).
+- Fix QQ Music parallel paging/retries and KuGou full playlist loading and errors (contributor: @ShiomiMio).
+- Fix Spotify authorization cooldown and redundant EME init (contributor: @JayJiang511).
+- Fix Spotify token renewal races, full playlists, and skip handling (contributor: @ShiomiMio).
+- Fix Apple Music duplicate playlist tracks, localized names, token storms, and Web AM recovery (contributor: @ShiomiMio).
+- Fix custom source starting track selection, transfer blocking navigation, and sidebar double-click (contributor: @ShiomiMio).
+- Fix local library scanning, multi-disc sorting, FLAC decode, same-named albums, and index saves (contributor: @ShiomiMio).
+- Fix multichannel downmix, exclusive device release on pause, fade transitions, and gapless playback (contributor: @ShiomiMio).
+- Fix network/device recovery, paused listening time tracking, and COM shutdown crashes (contributor: @ShiomiMio).
+- Fix atomic settings saves, resumable update downloads, log redaction, and proxy hot-switching (contributor: @ShiomiMio).
+- Fix installer small-screen layout, non-admin upgrades, and uninstall cleanup (contributor: @ShiomiMio).
+- And many more improvements.
 
 ### Other Changes
 - Sync upstream AMExclusive to 1.93 (Nocturne) and rebuild the hook DLL.
 - Switch Listen Together, What's New, and Transfer dialogs to clean solid styling (no glass).
-- Set default Liquid Glass dispersion to 0 and unify popover timing and continuous corners.
-- Remove light-mode button shadows and standardize icon weight and five-language strings.
-- Align desktop lyrics word motion with the lyrics page and simplify lock/settings access.
+- Set default Liquid Glass dispersion to 0 and unify popover timing and shared spring motion (contributor: @ShiomiMio).
+- Remove light-mode button shadows and standardize 1px borders, icons, and five-language copy (contributor: @ShiomiMio).
+- Fix bold CJK faces and JP/TC baselines; align content-aware top bar and overlay sidebar (contributor: @ShiomiMio).
+- Refine lyrics cover launch, full-window color fade, and desktop lyrics motion/lock controls (contributor: @ShiomiMio).
 - Update Apple Music Discover layout with 2026 Year-End and holiday filters.
-- Optimize idle rendering, motion artwork cache, audio prefetch, and scroll feel.
+- Optimize idle partial repaints, background pause, VSync pacing, prefetch, and FIR resampling (contributor: @ShiomiMio).
 - Remove redundant status text from desktop lyrics menu entries.
+- And many more improvements.
+
+## Contributors
+
+Thanks to our contributors across v0.4.1–v0.5.0:
+- [@ShiomiMio](https://github.com/ShiomiMio) (PR #12, #15, #17–#25)
+- [@JayJiang511](https://github.com/JayJiang511) (PR #14)
 
 ## Playback backends
 

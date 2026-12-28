@@ -86,6 +86,8 @@ pub(in crate::app_ui) fn group(action: &UiAction) -> u8 {
         UiAction::Navigate(_)
         | UiAction::MinimalOpenRoute(_)
         | UiAction::PlayNextTrack(_)
+        | UiAction::QueueNextContainer { .. }
+        | UiAction::QueueNextContainerTracks { .. }
         | UiAction::PlayDetailTracks { .. }
         | UiAction::PlayContainer { .. } => 1,
         UiAction::ToggleContextPlaylistSubmenu
@@ -116,7 +118,9 @@ pub(in crate::app_ui) fn icon(action: &UiAction) -> Option<SfIcon> {
                 SfIcon::PlaylistNote
             }
         }
-        UiAction::PlayNextTrack(_) => SfIcon::QueueList,
+        UiAction::PlayNextTrack(_)
+        | UiAction::QueueNextContainer { .. }
+        | UiAction::QueueNextContainerTracks { .. } => SfIcon::QueueList,
         UiAction::PlayDetailTracks { shuffle: true, .. }
         | UiAction::PlayContainer { shuffle: true, .. } => SfIcon::Shuffle,
         UiAction::PlayDetailTracks { .. } | UiAction::PlayContainer { .. } => SfIcon::Play,

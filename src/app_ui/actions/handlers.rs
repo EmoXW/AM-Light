@@ -1194,6 +1194,171 @@ impl AppUi {
         });
     }
 
+    /// Inserts all queueable tracks of a playlist or collection directly at the front of
+    /// `play_next_queue` (preserving track order), or starts playing if idle.
+    pub(in crate::app_ui) fn queue_next_tracks(
+        &mut self,
+        title: String,
+        tracks: Vec<AgentTrackInput>,
+    ) {
+        if self.settings.playback_backend == PlaybackBackend::ExternalSmtc {
+            self.set_banner("外置 SMTC 模式下请在原播放器中选择歌曲".to_string(), false);
+            return;
+        }
+        let valid: Vec<AgentTrackInput> = tracks
+            .into_iter()
+            .filter(|tr| self.can_queue(tr))
+            .collect();
+        if valid.is_empty() {
+            self.set_banner("该歌单或合集暂无可插播曲目".to_string(), false);
+            return;
+        }
+        if self.smtc.title.is_empty() {
+            self.play_tracks_async(valid, 0);
+            return;
+        }
+        let count = valid.len();
+        self.lyrics_queue_version = self.lyrics_queue_version.wrapping_add(1);
+        for tr in valid.into_iter().rev() {
+            self.play_next_queue.push_front(tr);
+        }
+        self.play_next_changed();
+        let display_title = if title.trim().is_empty() {
+            "播放列表".to_string()
+        } else {
+            title
+        };
+        self.set_banner(
+            format!("已将《{display_title}》的 {count} 首曲目插播到下一首"),
+            false,
+        );
+    }
+
+    /// Experimental: fetches a playlist or collection's tracks and prepends them to play next.
+    pub(in crate::app_ui) fn handle_action_queue_next_container(
+        &mut self,
+        kind: String,
+        id: String,
+        title_hint: String,
+    ) {
+        if is_artist_media_kind(&kind) {
+            return;
+        }
+        if self.settings.playback_backend == PlaybackBackend::ExternalSmtc {
+            self.set_banner("外置 SMTC 模式下请在原播放器中选择歌曲".to_string(), false);
+            return;
+        }
+        if kind == "am-virtual-playlist" || am_import::is_virtual_playlist_id(&id) {
+            let list = am_import::merge_hybrid_tracks(&[], &self.am_pending_sync, Some(&id));
+            self.queue_next_tracks(title_hint, list);
+            return;
+        }
+        if self
+            .detail_data
+            .as_ref()
+            .is_some_and(|d| d.id == id && d.kind == kind && !d.tracks.is_empty())
+        {
+            let list = self.detail_tracks_sorted();
+            let title = if title_hint.trim().is_empty() {
+                self.detail_data
+                    .as_ref()
+                    .map(|d| d.title.clone())
+                    .unwrap_or_default()
+            } else {
+                title_hint
+            };
+            self.queue_next_tracks(title, list);
+            return;
+        }
+
+        let display_title = if title_hint.trim().is_empty() {
+            id.clone()
+        } else {
+            title_hint.clone()
+        };
+        self.set_banner(format!("正在获取《{display_title}》曲目…"), false);
+
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        let be = Self::infer_backend_for_container_kind(&kind, self.settings.playback_backend);
+        let ne_ck = non_empty_opt(&self.settings.netease_cookie);
+        let qq_ck = non_empty_opt(&self.settings.qq_cookie);
+        let kg_ck = non_empty_opt(&self.settings.kugou_cookie);
+        let bili_ck = non_empty_opt(&self.settings.bili_cookie);
+        let sp_tok = self.settings.spotify_token.trim().to_string();
+        let sources = self.settings.local_sources.clone();
+        let utok = non_empty_opt(&self.settings.user_token);
+        let sf = self.settings.storefront.clone();
+
+        self.rt.spawn(async move {
+            let res: Result<Vec<AgentTrackInput>, String> = match be {
+                PlaybackBackend::NetEase => {
+                    if kind == "ne-station" {
+                        netease_api::fetch_station_tracks(&id, ne_ck.as_deref()).await
+                    } else {
+                        netease_api::fetch_platform_detail(&kind, &id, &title_hint, ne_ck.as_deref())
+                            .await
+                            .map(|d| d.tracks)
+                    }
+                }
+                PlaybackBackend::QQMusic => {
+                    if kind == "qq-radio" {
+                        qq_api::fetch_radio_tracks(&id, qq_ck.as_deref()).await
+                    } else {
+                        qq_api::fetch_platform_detail(&kind, &id, &title_hint, qq_ck.as_deref())
+                            .await
+                            .map(|d| d.tracks)
+                    }
+                }
+                PlaybackBackend::KuGou => {
+                    if kind == "kg-fm" {
+                        kugou_api::fetch_fm_songs(&id, 30, kg_ck.as_deref()).await
+                    } else {
+                        kugou_api::fetch_platform_detail(&kind, &id, &title_hint, kg_ck.as_deref())
+                            .await
+                            .map(|d| d.tracks)
+                    }
+                }
+                PlaybackBackend::Local => local_media::fetch_detail(&sources, &kind, &id)
+                    .await
+                    .map(|d| d.tracks),
+                PlaybackBackend::Bilibili => {
+                    bilibili_api::fetch_platform_detail(&kind, &id, bili_ck.as_deref())
+                        .await
+                        .map(|d| d.tracks)
+                }
+                PlaybackBackend::Spotify => {
+                    spotify_api::fetch_platform_detail(&kind, &id, &sp_tok)
+                        .await
+                        .map(|d| d.tracks)
+                }
+                PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                    am_agent::fetch_container_tracks_by_api(kind, id, utok, Some(sf)).await
+                }
+                PlaybackBackend::CustomSource | PlaybackBackend::ExternalSmtc => {
+                    Err("无法获取该列表的曲目".to_string())
+                }
+            };
+            match res {
+                Ok(tracks) if !tracks.is_empty() => {
+                    let _ = tx.send(AsyncMsg::QueueNextContainerLoaded {
+                        title: display_title,
+                        tracks,
+                    });
+                }
+                Ok(_) => {
+                    let _ = tx.send(AsyncMsg::BannerError(
+                        "该歌单或合集暂无可插播曲目".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::BannerError(e));
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
     pub(in crate::app_ui) fn handle_action_start_netease_heartbeat(
         &mut self,
         song_id: Option<String>,

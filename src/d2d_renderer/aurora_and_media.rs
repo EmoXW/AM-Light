@@ -23,6 +23,7 @@ struct MeshCover {
     bmp: ID2D1Bitmap1,
     w: f32,
     h: f32,
+    luma_stats: (f32, f32),
 }
 
 /// Blend of the lyrics background from one song's cover to the next.
@@ -48,16 +49,64 @@ impl MeshCoverFade {
     }
 }
 
-/// Extra dark veil over the lyrics background for bright covers, so that white text stays readable.
-/// `0.0` for everything up to a medium-light cover. The palette is capped at 0.72 per channel.
+/// Normalized `[0.0, 1.0]` bright-cover exposure control curve.
+/// Remains `0.0` for dark and medium-light covers (`<= 0.46`) so vibrant covers stay unchanged,
+/// and ramps smoothly up to `1.0` for pure white covers (`1.0`).
+#[inline]
+fn aurora_bright_t(luma: f32) -> f32 {
+    let t = ((luma - 0.46) / 0.54).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Combines average cover luminance and 90th-percentile luminance so covers with a dark frame
+/// and a large bright-white center are caught and toned down like fully white covers.
+#[inline]
+fn aurora_effective_cover_luma(mean_luma: f32, p90_luma: f32) -> f32 {
+    mean_luma.max(mean_luma * 0.45 + p90_luma * 0.55).clamp(0.0, 1.0)
+}
+
+/// Extra dark veil over the lyrics background for bright covers, so white lyrics stay readable
+/// without an overexposed white flash on light/white album art.
 fn aurora_bright_veil(palette: &[Color; 4]) -> f32 {
     let luma = palette
         .iter()
         .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
         .sum::<f32>()
         / 4.0;
-    let t = ((luma - 0.46) / 0.24).clamp(0.0, 1.0);
-    0.24 * t * t * (3.0 - 2.0 * t)
+    0.48 * aurora_bright_t(luma)
+}
+
+/// Fast 16×16 grid sampler computing `(mean_luma, p90_luma)` on raw decoded BGRA pixels.
+fn compute_artwork_luma_stats(bgra: &[u8], w: u32, h: u32) -> (f32, f32) {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return (0.25, 0.35);
+    }
+    let step_x = (w / 16).max(1);
+    let step_y = (h / 16).max(1);
+    let mut samples = Vec::with_capacity(289);
+    let mut sum = 0.0f32;
+    let mut y = 0u32;
+    while y < h {
+        let mut x = 0u32;
+        while x < w {
+            let idx = ((y * w + x) * 4) as usize;
+            let b = (bgra[idx] as f32) / 255.0;
+            let g = (bgra[idx + 1] as f32) / 255.0;
+            let r = (bgra[idx + 2] as f32) / 255.0;
+            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            sum += l;
+            samples.push(l);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if samples.is_empty() {
+        return (0.25, 0.35);
+    }
+    let mean = (sum / samples.len() as f32).clamp(0.0, 1.0);
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p90_idx = ((samples.len() - 1) * 9 / 10).min(samples.len() - 1);
+    (mean, samples[p90_idx].clamp(0.0, 1.0))
 }
 
 /// Physical-pixel `B8G8R8A8_UNORM` cache surface holding the exact D2D FP16 upscaled + TPDF
@@ -345,6 +394,7 @@ impl D2DRenderer {
                 bmp: art.bitmap.clone(),
                 w: art.width as f32,
                 h: art.height as f32,
+                luma_stats: art.luma_stats,
             };
             Some((std::borrow::Cow::Borrowed(stem), cover))
         });
@@ -373,8 +423,30 @@ impl D2DRenderer {
         let half_f: f32 = mesh_f * 0.5;
         let scale_f: f32 = mesh_f / 320.0;
         let crop_inset: f32 = if use_fp16 { 20.0 } else { 16.0 };
-        let veil_alpha =
-            if free_blur { 0.24f32 } else { 0.34f32 } + aurora_bright_veil(palette);
+        let palette_luma = palette
+            .iter()
+            .map(|c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b)
+            .sum::<f32>()
+            / 4.0;
+        let cur_eff_luma = aurora_effective_cover_luma(cover.luma_stats.0, cover.luma_stats.1)
+            .max(palette_luma);
+        let fade_preview_t = self.mesh_cover_fade.progress();
+        let eff_luma = match self.mesh_cover_fade.from.as_ref() {
+            Some(prev) if fade_preview_t < 1.0 && self.mesh_last_art_stem == stem => {
+                let prev_luma = aurora_effective_cover_luma(prev.luma_stats.0, prev.luma_stats.1);
+                // Bias slightly toward the brighter veil while transitioning onto bright art
+                // so frame 0 never flashes white before the cover fully settles.
+                (prev_luma + (cur_eff_luma - prev_luma) * fade_preview_t).max(cur_eff_luma * 0.85)
+            }
+            Some(prev) if self.mesh_last_art_stem != stem => {
+                let prev_luma = aurora_effective_cover_luma(prev.luma_stats.0, prev.luma_stats.1);
+                prev_luma.max(cur_eff_luma)
+            }
+            _ => cur_eff_luma,
+        };
+        let bright_s = aurora_bright_t(eff_luma);
+        let base_veil = if free_blur { 0.24f32 } else { 0.34f32 };
+        let veil_alpha = (base_veil + 0.48 * bright_s).clamp(0.0, 0.86);
 
         unsafe {
             let (ready, need_alloc) = if self.hold_lyrics_backdrop {
@@ -448,7 +520,7 @@ impl D2DRenderer {
                     right: mesh_f,
                     bottom: mesh_f,
                 };
-                let breath = 1.0 + bass_energy * 0.10;
+                let breath = 1.0 + bass_energy * (0.10 * (1.0 - 0.65 * bright_s));
                 match fade_from.filter(|_| fade_t < 1.0) {
                     Some(from) => {
                         self.paint_mesh_cover(&from, phase, breath, mesh_f, use_fp16, free_blur);
@@ -533,25 +605,39 @@ impl D2DRenderer {
                     let mb = if use_fp16 {
                         if free_blur {
                             mat5x4_bytes(Self::build_aurora_vibrancy_veil_matrix(
-                                1.44, 1.06, 0.010, veil_alpha,
+                                1.44 - 0.20 * bright_s,
+                                1.06 - 0.18 * bright_s,
+                                0.010 * (1.0 - bright_s),
+                                veil_alpha,
                             ))
                         } else {
                             mat5x4_bytes(Self::build_aurora_vibrancy_veil_matrix(
-                                1.38, 1.03, 0.005, veil_alpha,
+                                1.38 - 0.18 * bright_s,
+                                1.03 - 0.17 * bright_s,
+                                0.005 * (1.0 - bright_s),
+                                veil_alpha,
                             ))
                         }
                     } else if free_blur {
-                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.44, 1.06, 0.010))
+                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(
+                            1.44 - 0.20 * bright_s,
+                            1.06 - 0.18 * bright_s,
+                            0.010 * (1.0 - bright_s),
+                        ))
                     } else {
-                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(1.38, 1.03, 0.005))
+                        mat5x4_bytes(Self::build_glass_vibrancy_matrix(
+                            1.38 - 0.18 * bright_s,
+                            1.03 - 0.17 * bright_s,
+                            0.005 * (1.0 - bright_s),
+                        ))
                     };
-                    let _ = vib.SetValue(
+                    let set_res = vib.SetValue(
                         D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
-                        D2D1_PROPERTY_TYPE_BLOB,
+                        D2D1_PROPERTY_TYPE_MATRIX_5X4,
                         &mb,
                     );
                     if let Ok(out) = vib.GetOutput() {
-                        veil_folded = use_fp16;
+                        veil_folded = use_fp16 && set_res.is_ok();
                         Some(out)
                     } else {
                         src_bmp.cast().ok()
@@ -828,7 +914,8 @@ impl D2DRenderer {
         free_blur: bool,
     ) {
         let base_bg = palette[0].lerp(Color::rgb(8, 8, 12), 0.72);
-        let veil_alpha = if free_blur { 0.24f32 } else { 0.34f32 };
+        let veil_alpha =
+            (if free_blur { 0.24f32 } else { 0.34f32 } + aurora_bright_veil(palette)).clamp(0.0, 0.86);
         let w = win_rect.w.max(1.0);
         let h = win_rect.h.max(1.0);
         let max_wh = w.max(h);
@@ -1295,6 +1382,11 @@ impl D2DRenderer {
         }
         let stamp = self.art_lru_clock.get().wrapping_add(1);
         self.art_lru_clock.set(stamp);
+        let luma_stats = compute_artwork_luma_stats(
+            &decoded_cpu.pixels,
+            decoded_cpu.width,
+            decoded_cpu.height,
+        );
         let cached = CachedArtwork {
             bitmap,
             brush,
@@ -1302,6 +1394,7 @@ impl D2DRenderer {
             height: decoded_cpu.height,
             decoded_max_dim: incoming_dim,
             palette: decoded_cpu.palette,
+            luma_stats,
             fade_in_start: is_brand_new.then_some(now),
             last_used: Cell::new(stamp),
         };
@@ -5404,9 +5497,14 @@ mod aurora_veil_tests {
         assert_eq!(aurora_bright_veil(&flat(0.10)), 0.0);
         assert_eq!(aurora_bright_veil(&flat(0.45)), 0.0);
         let light = aurora_bright_veil(&flat(0.60));
-        let white = aurora_bright_veil(&flat(0.72));
-        assert!(light > 0.05 && light < white, "{light} {white}");
-        assert!(white > 0.22 && white < 0.25);
+        let capped = aurora_bright_veil(&flat(0.72));
+        let white = aurora_bright_veil(&flat(1.0));
+        assert!(light > 0.05 && light < capped, "{light} {capped}");
+        assert!(capped > 0.22 && capped < 0.25, "{capped}");
+        assert!(white > 0.46 && white <= 0.481, "{white}");
+        // Dark border + bright white center must still darken aggressively.
+        let eff = aurora_effective_cover_luma(0.44, 1.0);
+        assert!(eff > 0.72, "eff={eff}");
     }
 }
 
