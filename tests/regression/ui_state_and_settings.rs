@@ -1455,6 +1455,7 @@ fn test_bug3_cover_artwork_accuracy_smtc_renderer_and_app_ui() {
         frame_seq: 1,
         bgra: Arc::new(vec![0xAA; 64 * 64 * 4]),
         dxgi_texture: None,
+        _dxgi_lease: None,
         target_dim: 64,
     };
     let frame_b = MotionFrameSnapshot {
@@ -1464,6 +1465,7 @@ fn test_bug3_cover_artwork_accuracy_smtc_renderer_and_app_ui() {
         frame_seq: 1, // identical frame_seq & dims, distinct Arc buffer (e.g. new song!)
         bgra: Arc::new(vec![0x55; 64 * 64 * 4]),
         dxgi_texture: None,
+        _dxgi_lease: None,
         target_dim: 64,
     };
 

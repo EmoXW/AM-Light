@@ -2046,6 +2046,7 @@ avc_1080.m3u8
         frame_seq: 1,
         bgra: Arc::new(Vec::new()), // intentionally empty for DXVA zero-copy!
         dxgi_texture: Some(gpu_tex.clone()),
+        _dxgi_lease: None,
         target_dim: 256,
     };
     let card_rect = RectF::new(100.0, 100.0, 220.0, 220.0);
@@ -2090,6 +2091,7 @@ avc_1080.m3u8
         frame_seq: 2,
         bgra: Arc::new(blue_cpu),
         dxgi_texture: None,
+        _dxgi_lease: None,
         target_dim: 256,
     };
     renderer.begin_draw(Color::rgb(220, 20, 20)); // bright red static base
@@ -2123,6 +2125,7 @@ avc_1080.m3u8
             frame_seq: 1,
             bgra: Arc::new(Vec::new()),
             dxgi_texture: Some(gpu_tex.clone()),
+            _dxgi_lease: None,
             target_dim: 256,
         };
         assert!(renderer.draw_motion_artwork(&s, card_rect, 8.0, 1.0));
