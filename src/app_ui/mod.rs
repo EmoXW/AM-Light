@@ -648,6 +648,7 @@ pub struct AppUi {
     pub bili_account: bilibili_api::BiliAccountInfo,
     pub bili_qr: Option<NetEaseQrState>,
     bili_qr_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub qr_zoom_open: bool,
     pub sleep_timer: SleepTimerMode,
     sleep_timer_gen: u64,
     sleep_timer_abort: Option<tokio::task::AbortHandle>,

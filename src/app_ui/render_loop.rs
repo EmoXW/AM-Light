@@ -1835,6 +1835,9 @@ impl AppUi {
                 self.draw_artist_picker_modal(r, win_rect);
             }
             self.draw_local_playlist_dialog(r, win_rect);
+            if self.qr_zoom_open {
+                self.draw_qr_zoom_modal(r, win_rect);
+            }
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -1925,6 +1928,9 @@ impl AppUi {
                 self.draw_banner_toast(r, win_rect, &msg, is_err);
             }
             self.draw_local_playlist_dialog(r, win_rect);
+            if self.qr_zoom_open {
+                self.draw_qr_zoom_modal(r, win_rect);
+            }
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -2044,6 +2050,9 @@ impl AppUi {
                 self.draw_artist_picker_modal(r, win_rect);
             }
             self.draw_local_playlist_dialog(r, win_rect);
+            if self.qr_zoom_open {
+                self.draw_qr_zoom_modal(r, win_rect);
+            }
             if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
                 self.draw_close_prompt_modal(r, win_rect);
             }
@@ -2908,6 +2917,9 @@ impl AppUi {
         }
         self.draw_comments_modal(r, win_rect);
         self.draw_local_playlist_dialog(r, win_rect);
+        if self.qr_zoom_open {
+            self.draw_qr_zoom_modal(r, win_rect);
+        }
         if self.close_prompt_open || self.close_prompt_open_spring.value > 0.012 {
             self.draw_close_prompt_modal(r, win_rect);
         }

@@ -1993,6 +1993,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         | UiAction::ConfirmLocalFolderPickerModal => "LocalFolderPickerModal",
         UiAction::RevealLocalTrackInExplorer(_) => "RevealLocalTrackInExplorer",
         UiAction::StartQQQrLogin(_) | UiAction::CancelQQQrLogin => "QQQrLogin",
+        UiAction::OpenQrZoomModal | UiAction::CloseQrZoomModal => "QrZoomModal",
         UiAction::ToggleLyricsAutoHideTradZhTranslation => "ToggleLyricsAutoHideTradZhTranslation",
         UiAction::ToggleLyricsShowTranslation => "ToggleLyricsShowTranslation",
         UiAction::ToggleLyricsShowRomaji => "ToggleLyricsShowRomaji",

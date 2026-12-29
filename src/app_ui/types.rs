@@ -1657,6 +1657,8 @@ pub enum UiAction {
     ToggleLyricsOverlay,
     ToggleQueuePopover,
     ToggleMorePopover,
+    OpenQrZoomModal,
+    CloseQrZoomModal,
     JumpQueueIndex(usize),
     RemoveQueueIndex(usize),
     ClearUpcomingQueue,

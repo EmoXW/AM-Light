@@ -341,7 +341,8 @@ impl AppUi {
     }
 
     pub(crate) fn settings_overlay_has_child_modal(&self) -> bool {
-        self.show_output_device_popover
+        self.qr_zoom_open
+            || self.show_output_device_popover
             || self.local_folder_modal.is_some()
             || self.listen_together.modal_open
             || self.update_modal.is_some()

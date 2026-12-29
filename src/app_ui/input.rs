@@ -578,6 +578,12 @@ impl AppUi {
         if self.activate_key_focus(ch) {
             return true;
         }
+        if self.qr_zoom_open {
+            if ch == '\u{1b}' || ch == '\r' {
+                self.execute_action(UiAction::CloseQrZoomModal);
+            }
+            return true;
+        }
         if self.close_prompt_open {
             if let Some(prompt) = self.confirm_prompt.as_ref() {
                 if ch == '\r' {
@@ -817,6 +823,9 @@ impl AppUi {
                 self.text_field_paste(TextFieldId::PlaylistName, pasted);
             }
             return true;
+        }
+        if self.qr_zoom_open {
+            return false;
         }
         if self.close_prompt_open {
             return false;
@@ -3322,6 +3331,10 @@ impl AppUi {
             if self.wake_hwnd != 0 {
                 Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
             }
+            return true;
+        }
+        if self.qr_zoom_open {
+            self.execute_action(UiAction::CloseQrZoomModal);
             return true;
         }
         if self.close_prompt_open {

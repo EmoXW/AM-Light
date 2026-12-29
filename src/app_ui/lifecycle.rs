@@ -512,6 +512,7 @@ impl AppUi {
             bili_account: init_bili_account,
             bili_qr: None,
             bili_qr_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            qr_zoom_open: false,
             sleep_timer: SleepTimerMode::Off,
             sleep_timer_gen: 0,
             sleep_timer_abort: None,

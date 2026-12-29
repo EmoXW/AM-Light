@@ -620,10 +620,165 @@ impl AppUi {
         (rects, y + 28.0)
     }
 
+    fn inline_qr_side(cw: f32) -> f32 {
+        (cw - 218.0).clamp(156.0, 212.0)
+    }
+
+    fn draw_qr_plate(r: &mut D2DRenderer, qr_box: RectF, radius: f32, code: &QrImage, _overlap: f32) {
+        r.fill_rounded_rect(qr_box, radius, Color::rgb(255, 255, 255));
+        match code {
+            QrImage::Modules(width, modules) if *width > 0 && modules.len() == width * width => {
+                // Enforce ISO 18004 4-module quiet zone around the QR matrix and merge horizontal
+                // dark runs with tiny vertical seam guard (+0.08 DIP) so enlarged QR codes have
+                // zero subpixel hairlines without bloating bar widths.
+                let w = *width;
+                let cell = qr_box.w / (w as f32 + 8.0);
+                let quiet = cell * 4.0;
+                let ink = Color::rgb(12, 14, 18);
+                for y in 0..w {
+                    let row = &modules[y * w..(y + 1) * w];
+                    let ry = qr_box.y + quiet + y as f32 * cell;
+                    let rh = cell + 0.08;
+                    let mut x = 0;
+                    while x < w {
+                        if !row[x] {
+                            x += 1;
+                            continue;
+                        }
+                        let start = x;
+                        while x < w && row[x] {
+                            x += 1;
+                        }
+                        let rx = qr_box.x + quiet + start as f32 * cell;
+                        let rw = (x - start) as f32 * cell + 0.06;
+                        r.fill_rect(RectF::new(rx, ry, rw, rh), ink);
+                    }
+                }
+            }
+            QrImage::Artwork(Some(key)) => {
+                let inset = (qr_box.w * 0.045).clamp(8.0, 18.0);
+                let _ = r.draw_rounded_artwork(key, true, qr_box.inset(inset, inset), 6.0, 1.0);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::app_ui) fn draw_qr_zoom_modal(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let Some(qr) = self.settings_account_card().and_then(|c| c.qr) else {
+            self.qr_zoom_open = false;
+            return;
+        };
+        let is_light = Theme::is_light();
+        r.fill_rect(win_rect, Theme::scrim(0.72));
+        self.hit_regions.push(HitRegion {
+            rect: win_rect,
+            action: UiAction::CloseQrZoomModal,
+        });
+
+        let qr_side = (win_rect.w - 112.0)
+            .min(win_rect.h - 230.0)
+            .clamp(220.0, 400.0);
+        let mw = qr_side + 56.0;
+        let mh = (24.0 + 28.0 + 14.0 + qr_side + 16.0 + 24.0 + 20.0 + 16.0 + 30.0 + 24.0)
+            .min((win_rect.h - 28.0).max(320.0));
+        let modal = RectF::new(
+            win_rect.center_x() - mw * 0.5,
+            win_rect.center_y() - mh * 0.5,
+            mw,
+            mh,
+        );
+        let card_bg = if is_light {
+            Color::rgb(248, 248, 250)
+        } else {
+            Color::rgb(30, 32, 38)
+        };
+        let rim = if is_light {
+            Color::rgba(0, 0, 0, 0.08)
+        } else {
+            Color::rgba(255, 255, 255, 0.12)
+        };
+        r.fill_rounded_rect(modal, 24.0, card_bg);
+        r.stroke_rounded_rect(modal, 24.0, rim, 1.0);
+        self.hit_regions.push(HitRegion {
+            rect: modal,
+            action: UiAction::SwallowClick,
+        });
+
+        r.draw_text(
+            &i18n::ui_label(qr.title),
+            RectF::new(modal.x + 24.0, modal.y + 24.0, modal.w - 48.0, 28.0),
+            17.0,
+            600,
+            Theme::text_primary(),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        let qr_box = RectF::new(
+            modal.center_x() - qr_side * 0.5,
+            modal.y + 66.0,
+            qr_side,
+            qr_side,
+        );
+        Self::draw_qr_plate(r, qr_box, 16.0, &qr.code, 0.04);
+        self.hit_regions.push(HitRegion {
+            rect: qr_box,
+            action: UiAction::CloseQrZoomModal,
+        });
+
+        let status_y = qr_box.bottom() + 16.0;
+        r.draw_text(
+            &i18n::ui_label(&qr.status),
+            RectF::new(modal.x + 24.0, status_y, modal.w - 48.0, 24.0),
+            13.5,
+            500,
+            qr.status_color,
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_text(
+            &i18n::ui_label("点击空白处或按 Esc 关闭"),
+            RectF::new(modal.x + 24.0, status_y + 24.0, modal.w - 48.0, 20.0),
+            11.5,
+            400,
+            Self::settings_note_color(),
+            TextAlign::Center,
+            true,
+            false,
+        );
+
+        let btn_y = (status_y + 56.0).min(modal.bottom() - 50.0);
+        let refresh_w = Self::settings_button_width(r, "刷新二维码");
+        let close_w = Self::settings_button_width(r, "关闭");
+        let total_w = refresh_w + 10.0 + close_w;
+        let bx = modal.center_x() - total_w * 0.5;
+        self.draw_ipad_pill_btn(
+            r,
+            RectF::new(bx, btn_y, refresh_w, 30.0),
+            "刷新二维码",
+            None,
+            false,
+            Some(qr.refresh),
+        );
+        self.draw_ipad_pill_btn(
+            r,
+            RectF::new(bx + refresh_w + 10.0, btn_y, close_w, 30.0),
+            "关闭",
+            None,
+            false,
+            Some(UiAction::CloseQrZoomModal),
+        );
+    }
+
     fn account_card_height(r: &mut D2DRenderer, cw: f32, card: &AccountCard) -> f32 {
         let detail_h = if card.detail.is_some() { 20.0 } else { 0.0 };
         let buttons_h = Self::account_buttons_layout(r, cw, &card.buttons).1 + 22.0;
-        let qr_h = if card.qr.is_some() { 180.0 } else { 0.0 };
+        let qr_h = if card.qr.is_some() {
+            Self::inline_qr_side(cw) + 46.0
+        } else {
+            0.0
+        };
         NOTE_H + detail_h + buttons_h + qr_h
     }
 
@@ -715,36 +870,43 @@ impl AppUi {
         let Some(qr) = card.qr else { return };
         let qy = by + buttons_h + 22.0;
         Self::draw_ipad_divider(r, cx, cw, qy);
-        let qr_box = RectF::new(cx + 22.0, qy + 12.0, 156.0, 156.0);
-        r.fill_rounded_rect(qr_box, 10.0, Color::rgba(255, 255, 255, 0.98));
-        match &qr.code {
-            QrImage::Modules(width, modules) if *width > 0 && modules.len() == width * width => {
-                // Enforce ISO 18004 4-module quiet zone around the QR matrix and keep dark
-                // module overlap minimal (+0.05 DIP) so dense Bilibili URLs scan cleanly.
-                let cell = qr_box.w / (*width as f32 + 8.0);
-                let quiet = cell * 4.0;
-                for (i, _) in modules.iter().enumerate().filter(|(_, dark)| **dark) {
-                    r.fill_rect(
-                        RectF::new(
-                            qr_box.x + quiet + (i % width) as f32 * cell,
-                            qr_box.y + quiet + (i / width) as f32 * cell,
-                            cell + 0.05,
-                            cell + 0.05,
-                        ),
-                        Color::rgb(14, 16, 20),
-                    );
-                }
-            }
-            QrImage::Artwork(Some(key)) => {
-                let _ = r.draw_rounded_artwork(key, true, qr_box.inset(8.0, 8.0), 6.0, 1.0);
-            }
-            _ => {}
+        let qr_side = Self::inline_qr_side(cw);
+        let qr_box = RectF::new(cx + 22.0, qy + 12.0, qr_side, qr_side);
+        let qr_hit = RectF::new(qr_box.x, qr_box.y, qr_box.w, qr_box.h + 24.0);
+        let qr_hov = qr_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+        if qr_hov {
+            r.stroke_rounded_rect(
+                qr_box.inset(-3.0, -3.0),
+                15.0,
+                Theme::accent().with_alpha(0.55),
+                1.5,
+            );
         }
+        Self::draw_qr_plate(r, qr_box, 12.0, &qr.code, 0.05);
+        r.draw_text(
+            &i18n::ui_label("点击二维码查看大图"),
+            RectF::new(qr_box.x, qr_box.bottom() + 6.0, qr_box.w, 18.0),
+            11.2,
+            if qr_hov { 600 } else { 400 },
+            if qr_hov {
+                Theme::text_primary()
+            } else {
+                Self::settings_note_color()
+            },
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: qr_hit,
+            action: UiAction::OpenQrZoomModal,
+        });
         let ix = qr_box.right() + 18.0;
         let iw = (cx + cw - 18.0 - ix).max(160.0);
+        let text_y = qy + 12.0 + (qr_side - 150.0).max(0.0) * 0.5;
         r.draw_text(
             &i18n::ui_label(qr.title),
-            RectF::new(ix, qy + 18.0, iw, 22.0),
+            RectF::new(ix, text_y + 6.0, iw, 22.0),
             14.5,
             600,
             Theme::text_primary(),
@@ -754,7 +916,7 @@ impl AppUi {
         );
         r.draw_text(
             &i18n::ui_label(&qr.status),
-            RectF::new(ix, qy + 46.0, iw, 22.0),
+            RectF::new(ix, text_y + 34.0, iw, 22.0),
             12.8,
             500,
             qr.status_color,
@@ -764,7 +926,7 @@ impl AppUi {
         );
         r.draw_text(
             &i18n::ui_label(qr.note),
-            RectF::new(ix, qy + 74.0, iw, 36.0),
+            RectF::new(ix, text_y + 62.0, iw, 36.0),
             11.6,
             400,
             Self::settings_note_color(),
@@ -777,13 +939,23 @@ impl AppUi {
             let w = Self::settings_button_width(r, label);
             self.draw_ipad_pill_btn(
                 r,
-                RectF::new(bx, qy + 120.0, w, 28.0),
+                RectF::new(bx, text_y + 108.0, w, 28.0),
                 label,
                 None,
                 false,
                 Some(action),
             );
             bx += w + 8.0;
+        }
+    }
+
+    pub(in crate::app_ui) fn has_active_account_qr(&self) -> bool {
+        match self.settings.playback_backend {
+            PlaybackBackend::NetEase => self.netease_qr.is_some(),
+            PlaybackBackend::QQMusic => self.qq_qr_session.is_some(),
+            PlaybackBackend::KuGou => self.kugou_qr.is_some(),
+            PlaybackBackend::Bilibili => self.bili_qr.is_some(),
+            _ => false,
         }
     }
 

@@ -24779,6 +24779,34 @@ fn remove_from_playlist_and_library_and_bili_qr_proof() {
             .expect("save bili_sources_qr_dark_1280x820");
     }
 
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::OpenQrZoomModal)),
+        "inline QR code must expose OpenQrZoomModal hit region"
+    );
+    ui.execute_action(UiAction::OpenQrZoomModal);
+    assert!(ui.qr_zoom_open);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::CloseQrZoomModal)),
+        "enlarged QR lightbox must expose CloseQrZoomModal hit region"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|h| matches!(h.action, UiAction::StartBiliQrLogin)),
+        "enlarged QR lightbox must keep Refresh QR button"
+    );
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("bili_qr_zoom_modal_dark_1280x820.png"))
+            .expect("save bili_qr_zoom_modal_dark_1280x820");
+    }
+    assert!(ui.handle_escape_key(), "Esc must close QR zoom modal");
+    assert!(!ui.qr_zoom_open);
+
     assert_eq!(r.total_d2d_end_draw_errors(), 0);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);

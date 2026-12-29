@@ -1765,8 +1765,17 @@ impl AppUi {
                     }
                 });
             }
+            UiAction::OpenQrZoomModal => {
+                if self.has_active_account_qr() {
+                    self.qr_zoom_open = true;
+                }
+            }
+            UiAction::CloseQrZoomModal => {
+                self.qr_zoom_open = false;
+            }
             UiAction::CancelNetEaseQrLogin => {
                 self.netease_qr = None;
+                self.qr_zoom_open = false;
             }
             UiAction::PasteNetEaseCookie => {
                 if let Some(clip) = read_clipboard_unicode_text() {
@@ -1849,6 +1858,7 @@ impl AppUi {
                 self.qq_qr_session = None;
                 self.qq_qr_art_key = None;
                 self.qq_qr_poll_in_flight = false;
+                self.qr_zoom_open = false;
             }
             UiAction::PasteQQCookie => {
                 if let Some(clip) = read_clipboard_unicode_text() {
@@ -2346,6 +2356,7 @@ impl AppUi {
             }
             UiAction::CancelKuGouQrLogin => {
                 self.kugou_qr = None;
+                self.qr_zoom_open = false;
             }
             UiAction::PasteKuGouCookie => {
                 if let Some(clip) = read_clipboard_unicode_text() {
@@ -2488,6 +2499,7 @@ impl AppUi {
                 self.bili_qr_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.bili_qr = None;
+                self.qr_zoom_open = false;
             }
             UiAction::PasteBiliCookie => {
                 if let Some(clip) = read_clipboard_unicode_text() {
