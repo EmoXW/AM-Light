@@ -655,6 +655,58 @@ impl ParsedLyrics {
             })
     }
 
+    /// Serializes parsed lyrics to standard LRC text (or plain text if `self.is_plain_text()`).
+    /// When `include_translation` is true, appends matching-timestamp translation lines immediately
+    /// after each original line so players (including AM-Light's own LRC parser) restore dual lines.
+    pub fn to_lrc_string(&self, include_translation: bool) -> String {
+        let mut out = String::new();
+        let is_plain = self.is_plain_text();
+        for line in &self.lines {
+            let text = line.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if is_plain {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+                if include_translation {
+                    if let Some(trans) = line
+                        .translation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push('\n');
+                        out.push_str(trans);
+                    }
+                }
+                continue;
+            }
+            let ms = (line.start_sec.max(0.0) * 1000.0).round() as u64;
+            let mins = ms / 60_000;
+            let secs = (ms / 1000) % 60;
+            let cs = (ms % 1000) / 10;
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            use std::fmt::Write;
+            let _ = write!(out, "[{mins:02}:{secs:02}.{cs:02}]{text}");
+            if include_translation {
+                if let Some(trans) = line
+                    .translation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = write!(out, "\n[{mins:02}:{secs:02}.{cs:02}]{trans}");
+                }
+            }
+        }
+        out
+    }
+
     /// Deterministic 64-bit FNV-1a fingerprint covering source, sync granularity, all line texts,
     /// translations, backing vocals, and millisecond timestamps so source switches & edits
     /// always invalidate layout/bitmap/animator caches cleanly.
@@ -12197,5 +12249,30 @@ mod column_motion_tests {
             assert!((now - last).abs() < 0.09, "jump at {}", i as f32 * 0.01);
             last = now;
         }
+    }
+
+    #[test]
+    fn to_lrc_string_round_trips_synced_dual_language_and_plain_lyrics() {
+        let lrc_in = "[00:05.20]Hello world\n[00:05.20]你好世界\n[00:12.05]Second line\n";
+        let parsed = parse_lrc_lyrics(lrc_in, None, "test").expect("parse lrc");
+        let lrc_out = parsed.to_lrc_string(true);
+        assert!(lrc_out.contains("[00:05.20]Hello world"));
+        assert!(lrc_out.contains("[00:05.20]你好世界"));
+        assert!(lrc_out.contains("[00:12.05]Second line"));
+        let reparsed = parse_lrc_lyrics(&lrc_out, None, "roundtrip").expect("reparse lrc");
+        assert_eq!(reparsed.lines.len(), 2);
+        assert_eq!(reparsed.lines[0].text, "Hello world");
+        assert_eq!(reparsed.lines[0].translation.as_deref(), Some("你好世界"));
+        assert!((reparsed.lines[0].start_sec - 5.20).abs() < 0.02);
+        assert_eq!(reparsed.lines[1].text, "Second line");
+
+        let no_trans = parsed.to_lrc_string(false);
+        assert!(!no_trans.contains("你好世界"));
+
+        let plain_raw = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5";
+        let plain = parse_unsynced_plain_lyrics(plain_raw, 120.0, "plain").expect("plain");
+        let plain_out = plain.to_lrc_string(true);
+        assert_eq!(plain_out, plain_raw);
+        assert!(!plain_out.contains("[00:00.50]"));
     }
 }

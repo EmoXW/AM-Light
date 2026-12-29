@@ -190,6 +190,9 @@ index! {
         "重新扫描", "重新扫描曲库 刷新 本地音乐" => RescanLocalLibrary,
         "歌词文件夹", "歌词库 本地歌词 歌词目录 lrc ttml" => PickLyricsLibraryDir,
         "下载目录", "下载位置 路径 更改目录 保存位置" => PickDownloadDir,
+        "下载时自动内嵌标签与封面", "音频标签 元数据 封面 歌词 MusicTag ID3 Vorbis FLAC MP3 M4A" => ToggleDownloadEmbedTags,
+        "同时内嵌同步歌词", "音频标签 内嵌歌词 同步歌词 USLT LYRICS" => ToggleDownloadEmbedLyrics,
+        "同步保存 .lrc 歌词文件", "音频标签 lrc 歌词导出 同目录 歌词文件" => ToggleDownloadExportLrc,
     }
     Appearance () => {
         "外观", "外观与主题",

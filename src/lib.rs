@@ -8,6 +8,8 @@ pub mod am_exclusive;
 pub mod am_import;
 #[cfg(feature = "full-app")]
 pub mod amp_compat;
+#[cfg(feature = "full-app")]
+pub mod audio_tags;
 pub mod audio_viz;
 pub mod bpm_detector;
 pub mod chorus_detector;

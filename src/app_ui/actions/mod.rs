@@ -1350,6 +1350,45 @@ impl AppUi {
                     self.set_banner(format!("已清理 {removed} 条已完成下载记录"), false);
                 }
             }
+            UiAction::ToggleDownloadEmbedTags => {
+                self.settings.download_embed_tags = !self.settings.download_embed_tags;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.download_embed_tags {
+                        "已开启下载时自动内嵌标签与封面"
+                    } else {
+                        "已关闭下载时自动内嵌标签与封面"
+                    }
+                    .to_string(),
+                    false,
+                );
+            }
+            UiAction::ToggleDownloadEmbedLyrics => {
+                self.settings.download_embed_lyrics = !self.settings.download_embed_lyrics;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.download_embed_lyrics {
+                        "已开启下载时同时内嵌同步歌词"
+                    } else {
+                        "已关闭下载时同时内嵌同步歌词"
+                    }
+                    .to_string(),
+                    false,
+                );
+            }
+            UiAction::ToggleDownloadExportLrc => {
+                self.settings.download_export_lrc = !self.settings.download_export_lrc;
+                self.save_settings();
+                self.set_banner(
+                    if self.settings.download_export_lrc {
+                        "已开启同步保存 .lrc 歌词文件"
+                    } else {
+                        "已关闭同步保存 .lrc 歌词文件"
+                    }
+                    .to_string(),
+                    false,
+                );
+            }
             UiAction::PickDownloadDir => {
                 if FILE_DIALOG_OPEN
                     .compare_exchange(
@@ -6724,6 +6763,128 @@ impl AppUi {
                         false,
                     );
                 }
+            }
+            UiAction::WriteLocalTrackTags(tr) => {
+                self.context_menu = None;
+                let resolved_path = local_media::find_local_track_path(&tr.id).or_else(|| {
+                    tr.id
+                        .strip_prefix("local:")
+                        .filter(|p| !p.contains("#cue:"))
+                        .map(std::path::PathBuf::from)
+                });
+                let Some(audio_path) = resolved_path.filter(|p| p.is_file()) else {
+                    self.set_banner(format!("未找到《{}》对应的本地音频文件", tr.name), true);
+                    return;
+                };
+                let title = tr.name.clone();
+                if self.wake_hwnd == 0 {
+                    self.set_banner(format!("将为《{title}》写入音频标签"), false);
+                    return;
+                }
+                let tag_cfg = self.current_download_tag_config();
+                let export_lrc = tag_cfg.export_lrc;
+                let lyrics_pref = tag_cfg.lyrics_pref;
+                let storefront = tag_cfg.storefront.clone();
+                let user_token = tag_cfg.user_token.clone();
+                self.set_banner(format!("正在为《{title}》补全并写入音频标签…"), false);
+                let tx = self.tx.clone();
+                let hwnd = self.wake_hwnd;
+                self.rt.spawn(async move {
+                    let cover_fut = async {
+                        let initial_url = tr.artwork_url.clone().filter(|u| {
+                            u.starts_with("http://") || u.starts_with("https://")
+                        });
+                        let url_opt = if initial_url.is_some() {
+                            initial_url
+                        } else {
+                            local_media::match_online_cover_for_local_track(
+                                &tr.id,
+                                &tr.name,
+                                &tr.artist_name,
+                                &tr.album_name,
+                                tr.duration_sec,
+                            )
+                            .await
+                        };
+                        crate::audio_tags::fetch_artwork_bytes(url_opt.as_deref()).await
+                    };
+                    let lyrics_fut = async {
+                        if tr.name.trim().is_empty() {
+                            return None;
+                        }
+                        let parsed = tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            lyrics::fetch_lyrics_with_pref(
+                                lyrics_pref,
+                                Some(tr.id.clone()),
+                                tr.name.clone(),
+                                tr.artist_name.clone(),
+                                tr.album_name.clone(),
+                                tr.duration_sec,
+                                storefront,
+                                user_token,
+                                false,
+                            ),
+                        )
+                        .await
+                        .ok()??;
+                        let lrc = parsed.to_lrc_string(true);
+                        if lrc.trim().is_empty() {
+                            None
+                        } else {
+                            Some(lrc)
+                        }
+                    };
+                    let (cover_opt, lyrics_opt) = tokio::join!(cover_fut, lyrics_fut);
+                    let (cover_bytes, cover_mime) = match cover_opt {
+                        Some((b, m)) => (Some(b), Some(m.to_string())),
+                        None => (None, None),
+                    };
+                    let meta = crate::audio_tags::AudioTagMetadata {
+                        title: Some(tr.name.clone()),
+                        artist: Some(tr.artist_name.clone()),
+                        album: Some(tr.album_name.clone()),
+                        album_artist: Some(tr.artist_name.clone()),
+                        lyrics: lyrics_opt.clone(),
+                        cover_bytes,
+                        cover_mime,
+                        ..Default::default()
+                    };
+                    let path_for_write = audio_path.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let mut out = crate::audio_tags::write_audio_tags_atomic(
+                            &path_for_write,
+                            &meta,
+                            &crate::audio_tags::TagWriteOptions {
+                                preserve_existing: true,
+                            },
+                        )?;
+                        if export_lrc {
+                            if let Some(ref lrc_text) = lyrics_opt {
+                                match crate::audio_tags::write_sidecar_lrc(
+                                    &path_for_write,
+                                    lrc_text,
+                                ) {
+                                    Ok(lrc_path) => out.wrote_lrc_path = Some(lrc_path),
+                                    Err(e) => crate::logger::warn(
+                                        "TAGS",
+                                        &format!("sidecar .lrc export skipped: {e}"),
+                                    ),
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .map_err(|e| format!("标签写入任务异常: {e}"))
+                    .and_then(|r| r);
+                    let _ = tx.send(AsyncMsg::LocalTrackTagsWritten {
+                        track_id: tr.id,
+                        title: tr.name,
+                        outcome,
+                    });
+                    Self::post_ui_wake(hwnd);
+                });
             }
             UiAction::ToggleReduceMotion => {
                 self.settings.toggle_reduce_motion();

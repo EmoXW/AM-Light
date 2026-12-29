@@ -4,7 +4,9 @@
 //! and the Settings -> Sources sub-page can mount the exact same Apple-HIG inset-grouped management UI
 //! with minimal edits to shared files.
 
-use super::settings_widgets::{RowKind, SETTINGS_NOTE_ROW_H};
+use super::settings_widgets::{
+    RowKind, SettingsToggleId, SETTINGS_DEPENDENT_ROW_H, SETTINGS_NOTE_ROW_H,
+};
 use super::*;
 use crate::custom_sources::downloader::{self, DownloadTaskSnapshot, DownloadTaskStatus};
 use crate::custom_sources::{CustomSourceFormat, CustomSourceQuality, CustomSourceRegistry};
@@ -201,19 +203,35 @@ impl AppUi {
             bili_cdn_pref: bili_cdn,
             bili_prefer_dolby: bili_dolby,
         };
+        let tag_cfg = self.current_download_tag_config();
         let hwnd = self.wake_hwnd;
-        let snap = downloader::enqueue_download_task(
+        let snap = downloader::enqueue_download_task_with_tags(
             self.rt.handle(),
             track.clone(),
             target_dir,
             quality,
             spec,
+            Some(tag_cfg),
             move || {
                 Self::post_ui_wake(hwnd);
             },
         );
         self.sync_custom_download_tasks();
         self.set_banner(format!("已加入下载队列：{}", snap.track.name), false);
+    }
+
+    /// Builds the current post-download embedded tag / cover / lyrics configuration from settings.
+    pub(in crate::app_ui) fn current_download_tag_config(
+        &self,
+    ) -> crate::audio_tags::DownloadTagConfig {
+        crate::audio_tags::DownloadTagConfig {
+            embed_tags: self.settings.download_embed_tags,
+            embed_lyrics: self.settings.download_embed_tags && self.settings.download_embed_lyrics,
+            export_lrc: self.settings.download_export_lrc,
+            lyrics_pref: self.lyrics_view.source_pref,
+            storefront: self.settings.storefront.clone(),
+            user_token: non_empty_opt(&self.settings.user_token),
+        }
     }
 
     /// Renders the dedicated Home page when `PlaybackBackend::CustomSource` is active.
@@ -283,7 +301,8 @@ impl AppUi {
         y += 12.0;
 
         y = self.draw_custom_sources_section(r, cx, y, cw, view_h);
-        self.draw_downloads_section(r, cx, y, cw, view_h)
+        y = self.draw_downloads_section(r, cx, y, cw, view_h);
+        self.draw_download_tag_options_card(r, cx, y, cw, view_h)
     }
 
     /// The link field keeps its place after its page is left, so ask before using that place.
@@ -761,7 +780,9 @@ impl AppUi {
                     );
                     let act_r = RectF::new(cx + cw - 16.0 - act_w, ty + 16.0, act_w, 28.0);
                     match &task.status {
-                        DownloadTaskStatus::Queued | DownloadTaskStatus::Downloading { .. } => {
+                        DownloadTaskStatus::Queued
+                        | DownloadTaskStatus::Downloading { .. }
+                        | DownloadTaskStatus::Tagging => {
                             self.draw_ipad_pill_btn(
                                 r,
                                 act_r,
@@ -839,10 +860,18 @@ impl AppUi {
                             ),
                             accent,
                         ),
-                        DownloadTaskStatus::Completed { .. } => (
-                            format!("已完成 · {}", task.file_name),
-                            Theme::signal_green(),
+                        DownloadTaskStatus::Tagging => (
+                            "正在写入标签与封面…".to_string(),
+                            accent,
                         ),
+                        DownloadTaskStatus::Completed { .. } => {
+                            let label = if let Some(ref note) = task.tag_note {
+                                format!("已完成 · {} · {note}", task.file_name)
+                            } else {
+                                format!("已完成 · {}", task.file_name)
+                            };
+                            (label, Theme::signal_green())
+                        }
                         DownloadTaskStatus::Failed { error } => (
                             format!("失败 · {error}"),
                             if is_light {
@@ -889,6 +918,70 @@ impl AppUi {
         }
 
         y
+    }
+
+    /// Post-download audio tagging & `.lrc` sidecar toggles (shown in Settings > Library and Custom Source Home).
+    pub(in crate::app_ui) fn draw_download_tag_options_card(
+        &mut self,
+        r: &mut D2DRenderer,
+        cx: f32,
+        y: f32,
+        cw: f32,
+        view_h: f32,
+    ) -> f32 {
+        let embed_tags = self.settings.download_embed_tags;
+        let embed_lyrics = self.settings.download_embed_lyrics;
+        let export_lrc = self.settings.download_export_lrc;
+        let h = SETTINGS_NOTE_ROW_H
+            + if embed_tags {
+                SETTINGS_DEPENDENT_ROW_H
+            } else {
+                0.0
+            }
+            + SETTINGS_NOTE_ROW_H;
+        let total = 27.0 + h + 24.0;
+        if settings_widgets::near_view(y, total, view_h) {
+            let cy = Self::draw_settings_card(r, cx, y, cw, "音频标签", h);
+            let mut ry = cy;
+            let row1 = RectF::new(cx, ry, cw, SETTINGS_NOTE_ROW_H);
+            self.draw_settings_toggle_row(
+                r,
+                row1,
+                RowKind::First,
+                SettingsToggleId::LibraryDownloadEmbedTags,
+                "下载时自动内嵌标签与封面",
+                "自动写入歌名、艺人、专辑与高清封面至音频文件",
+                embed_tags,
+                UiAction::ToggleDownloadEmbedTags,
+            );
+            ry += SETTINGS_NOTE_ROW_H;
+            if embed_tags {
+                let row2 = RectF::new(cx, ry, cw, SETTINGS_DEPENDENT_ROW_H);
+                self.draw_settings_toggle_row(
+                    r,
+                    row2,
+                    RowKind::Dependent,
+                    SettingsToggleId::LibraryDownloadEmbedLyrics,
+                    "同时内嵌同步歌词",
+                    "",
+                    embed_lyrics,
+                    UiAction::ToggleDownloadEmbedLyrics,
+                );
+                ry += SETTINGS_DEPENDENT_ROW_H;
+            }
+            let row3 = RectF::new(cx, ry, cw, SETTINGS_NOTE_ROW_H);
+            self.draw_settings_toggle_row(
+                r,
+                row3,
+                RowKind::Next,
+                SettingsToggleId::LibraryDownloadExportLrc,
+                "同步保存 .lrc 歌词文件",
+                "在音频同目录导出同名 .lrc 歌词文件",
+                export_lrc,
+                UiAction::ToggleDownloadExportLrc,
+            );
+        }
+        y + total
     }
 }
 
@@ -980,6 +1073,7 @@ pub(in crate::app_ui) mod tests {
             status: DownloadTaskStatus::Completed {
                 path: r"C:\Users\Demo\Music\AM-Light Downloads\周杰伦 - 晴天.flac".to_string(),
             },
+            tag_note: Some("已内嵌标签·封面·歌词".to_string()),
             created_at_unix: 1_700_000_300,
         },
         DownloadTaskSnapshot {
@@ -999,6 +1093,7 @@ pub(in crate::app_ui) mod tests {
                 received_bytes: 28_400_000,
                 total_bytes: Some(42_600_000),
             },
+            tag_note: None,
             created_at_unix: 1_700_000_310,
         },
     ]

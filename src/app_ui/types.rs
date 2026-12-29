@@ -933,6 +933,11 @@ pub enum AsyncMsg {
     LocalCoversBatchRematchFinished {
         matched_count: usize,
     },
+    LocalTrackTagsWritten {
+        track_id: String,
+        title: String,
+        outcome: Result<crate::audio_tags::TagWriteOutcome, String>,
+    },
     PlaybackControlRejected {
         error: String,
         refresh: Option<SmtcState>,
@@ -1686,6 +1691,9 @@ pub enum UiAction {
     CancelDownloadTask(u64),
     RetryDownloadTask(u64),
     ClearFinishedDownloads,
+    ToggleDownloadEmbedTags,
+    ToggleDownloadEmbedLyrics,
+    ToggleDownloadExportLrc,
     PickDownloadDir,
     OpenTrackDownloadDir,
     RevealDownloadedFile(String),
@@ -2322,6 +2330,7 @@ pub enum UiAction {
     RematchAllLocalCovers,
     RematchCurrentLyrics,
     RematchLocalTrackLyrics(AgentTrackInput),
+    WriteLocalTrackTags(AgentTrackInput),
     CheckForUpdates,
     TogglePlaybackProxy,
     ToggleUpdateProxy,

@@ -77,6 +77,10 @@ pub(in crate::app_ui) enum SettingsToggleId {
     BackendBiliDanmakuBlocklist = 807,
 
     CompanionGateway = 901,
+
+    LibraryDownloadEmbedTags = 1001,
+    LibraryDownloadEmbedLyrics = 1002,
+    LibraryDownloadExportLrc = 1003,
 }
 
 /// Where a row stands in its card.

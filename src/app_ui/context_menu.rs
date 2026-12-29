@@ -2230,6 +2230,12 @@ impl AppUi {
                             label: "重新匹配歌词".to_string(),
                             action: UiAction::RematchLocalTrackLyrics(tr.clone()),
                         });
+                        if tr.id.starts_with("local:") && !tr.id.contains("#cue:") {
+                            items.push(CtxMenuItem::Action {
+                                label: "写入音频标签".to_string(),
+                                action: UiAction::WriteLocalTrackTags(tr.clone()),
+                            });
+                        }
                     }
                     if is_ne_in_am {
                         items.push(CtxMenuItem::Action {

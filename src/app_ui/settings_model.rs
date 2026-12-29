@@ -1269,6 +1269,15 @@ pub struct AppSettings {
     /// User-configured track download directory (empty = default `%USERPROFILE%\Music\AM-Light Downloads`).
     #[serde(default)]
     pub download_dir: String,
+    /// Automatically embed metadata (title, artist, album) and cover art into downloaded audio files.
+    #[serde(default = "default_true")]
+    pub download_embed_tags: bool,
+    /// Automatically fetch and embed synced lyrics into downloaded audio files (when `download_embed_tags` is on).
+    #[serde(default = "default_true")]
+    pub download_embed_lyrics: bool,
+    /// Also save a sidecar `.lrc` lyrics file alongside downloaded audio files.
+    #[serde(default)]
+    pub download_export_lrc: bool,
     /// Preferred audio quality for Custom Audio Sources (`128k` / `320k` / `flac` / `flac24bit`).
     #[serde(default)]
     pub custom_source_quality: crate::custom_sources::CustomSourceQuality,
@@ -1576,6 +1585,9 @@ impl Default for AppSettings {
             search_bar_glass_enabled: false,
             search_bar_recessed: false,
             download_dir: String::new(),
+            download_embed_tags: true,
+            download_embed_lyrics: true,
+            download_export_lrc: false,
             custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
             active_theme_pack_id: None,
             active_theme_pack_name: None,

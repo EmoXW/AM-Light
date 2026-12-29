@@ -82,6 +82,8 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Add "Remove from Library" for Apple Music, NetEase, QQ Music saved playlists, and Spotify (with confirmation for containers).
 - Add KuGou Concept Edition app QR login option.
 - Add click-to-enlarge modal for login QR codes with live status updates and `Esc` dismissal.
+- Automatically embed title, artist, album, cover art, and synced lyrics into downloaded audio (FLAC, MP3, M4A, OGG, Opus, WAV), with optional sidecar `.lrc` export.
+- Add "Write Audio Tags" to the local music context menu to fetch and embed missing cover art and lyrics for existing local files.
 
 ### Bug Fixes
 - Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.

@@ -38,6 +38,7 @@ pub enum DownloadTaskStatus {
         received_bytes: u64,
         total_bytes: Option<u64>,
     },
+    Tagging,
     Completed {
         path: String,
     },
@@ -49,7 +50,7 @@ pub enum DownloadTaskStatus {
 
 impl DownloadTaskStatus {
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Queued | Self::Downloading { .. })
+        matches!(self, Self::Queued | Self::Downloading { .. } | Self::Tagging)
     }
 
     pub fn progress_fraction(&self) -> f32 {
@@ -60,6 +61,7 @@ impl DownloadTaskStatus {
                 total_bytes: Some(total),
             } if *total > 0 => (*received_bytes as f32 / *total as f32).clamp(0.0, 1.0),
             Self::Downloading { .. } => 0.15,
+            Self::Tagging => 0.96,
             Self::Completed { .. } => 1.0,
             Self::Failed { .. } | Self::Cancelled => 0.0,
         }
@@ -75,6 +77,8 @@ pub struct DownloadTaskSnapshot {
     pub target_dir: String,
     pub file_name: String,
     pub status: DownloadTaskStatus,
+    #[serde(default)]
+    pub tag_note: Option<String>,
     pub created_at_unix: u64,
 }
 
@@ -103,6 +107,7 @@ struct ManagedTaskEntry {
     snapshot: DownloadTaskSnapshot,
     cancel: Arc<AtomicBool>,
     spec: DownloadStreamSpec,
+    tag_config: Option<crate::audio_tags::DownloadTagConfig>,
 }
 
 static DOWNLOAD_TASKS: Lazy<Mutex<Vec<ManagedTaskEntry>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -277,6 +282,7 @@ pub fn set_tasks_for_preview(tasks: Vec<DownloadTaskSnapshot>) {
             snapshot: snap,
             cancel: Arc::new(AtomicBool::new(false)),
             spec: DownloadStreamSpec::Resolved(ResolvedAudioStream::default()),
+            tag_config: None,
         });
     }
     bump_rev();
@@ -312,10 +318,11 @@ pub fn clear_finished_downloads() -> usize {
     removed
 }
 
-fn update_task_status(
+fn update_task_status_ex(
     task_id: u64,
     status: DownloadTaskStatus,
     file_name: Option<String>,
+    tag_note: Option<Option<String>>,
 ) {
     let mut guard = DOWNLOAD_TASKS
         .lock()
@@ -325,8 +332,19 @@ fn update_task_status(
         if let Some(fname) = file_name {
             entry.snapshot.file_name = fname;
         }
+        if let Some(note) = tag_note {
+            entry.snapshot.tag_note = note;
+        }
         bump_rev();
     }
+}
+
+fn update_task_status(
+    task_id: u64,
+    status: DownloadTaskStatus,
+    file_name: Option<String>,
+) {
+    update_task_status_ex(task_id, status, file_name, None);
 }
 
 /// Resolves a direct stream for any supported track backend (`cs:`, `ne:`, `qq:`, `bili:`, or `http(s)://`).
@@ -464,16 +482,16 @@ async fn resolve_download_stream(
     }
 }
 
-/// Streams `stream` to `target_dir/<Artist> - <Title>.<ext>` via a `.part` temp file + atomic rename,
-/// invoking `on_progress(received_bytes, total_bytes)` on every chunk and honoring `cancel`.
-pub async fn download_stream_to_dir<F>(
+/// Streams `stream` into a `.part` staging file inside `target_dir`, returning `(part_path, final_path)`
+/// so callers can perform post-download tagging before the atomic rename.
+async fn download_stream_to_part<F>(
     stream: &ResolvedAudioStream,
     artist: &str,
     title: &str,
     target_dir: &Path,
     cancel: Arc<AtomicBool>,
     mut on_progress: F,
-) -> Result<PathBuf, String>
+) -> Result<(PathBuf, PathBuf), String>
 where
     F: FnMut(u64, Option<u64>),
 {
@@ -564,7 +582,7 @@ where
     }
     .await;
 
-    // Close file handle before rename or cleanup (required on Windows!)
+    // Close file handle before tagging, rename, or cleanup (required on Windows!)
     drop(file);
 
     if let Err(err) = write_res {
@@ -580,11 +598,28 @@ where
         return Err("CANCELLED".to_string());
     }
 
+    Ok((part_path, final_path))
+}
+
+/// Streams `stream` to `target_dir/<Artist> - <Title>.<ext>` via a `.part` temp file + atomic rename,
+/// invoking `on_progress(received_bytes, total_bytes)` on every chunk and honoring `cancel`.
+pub async fn download_stream_to_dir<F>(
+    stream: &ResolvedAudioStream,
+    artist: &str,
+    title: &str,
+    target_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let (part_path, final_path) =
+        download_stream_to_part(stream, artist, title, target_dir, cancel, on_progress).await?;
     fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&part_path);
         format!("完成下载后重命名文件失败: {e}")
     })?;
-
     Ok(final_path)
 }
 
@@ -601,6 +636,24 @@ pub fn enqueue_download_task<N>(
 where
     N: Fn() + Send + Sync + 'static,
 {
+    enqueue_download_task_with_tags(rt_handle, track, target_dir, quality, spec, None, on_notify)
+}
+
+/// Enqueues a track download task with optional post-download embedded tagging and `.lrc` export.
+/// Tagging runs on the `.part` file before atomic rename and is best-effort so a metadata/network
+/// issue never discards a successfully downloaded audio file.
+pub fn enqueue_download_task_with_tags<N>(
+    rt_handle: &tokio::runtime::Handle,
+    track: AgentTrackInput,
+    target_dir: PathBuf,
+    quality: String,
+    spec: DownloadStreamSpec,
+    tag_config: Option<crate::audio_tags::DownloadTagConfig>,
+    on_notify: N,
+) -> DownloadTaskSnapshot
+where
+    N: Fn() + Send + Sync + 'static,
+{
     let task_id = NEXT_DOWNLOAD_TASK_ID.fetch_add(1, Ordering::AcqRel);
     let initial_name = build_sanitized_track_filename(&track.artist_name, &track.name, "mp3");
     let snapshot = DownloadTaskSnapshot {
@@ -610,6 +663,7 @@ where
         target_dir: target_dir.to_string_lossy().to_string(),
         file_name: initial_name,
         status: DownloadTaskStatus::Queued,
+        tag_note: None,
         created_at_unix: now_unix_secs(),
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -621,6 +675,7 @@ where
             snapshot: snapshot.clone(),
             cancel: Arc::clone(&cancel),
             spec: spec.clone(),
+            tag_config: tag_config.clone(),
         });
         // Keep queue list bounded at 64 entries (evicting oldest non-active entries first)
         while guard.len() > 64 {
@@ -683,7 +738,7 @@ where
 
         let mut last_notify = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let notify_prog = Arc::clone(&notify);
-        let res = download_stream_to_dir(
+        let part_res = download_stream_to_part(
             &stream,
             &track.artist_name,
             &track.name,
@@ -711,25 +766,92 @@ where
         )
         .await;
 
-        match res {
-            Ok(final_path) => {
+        let (part_path, final_path) = match part_res {
+            Ok(pair) => pair,
+            Err(e) if e == "CANCELLED" => {
+                update_task_status(task_id, DownloadTaskStatus::Cancelled, None);
+                notify();
+                return;
+            }
+            Err(error) => {
+                update_task_status(task_id, DownloadTaskStatus::Failed { error }, None);
+                notify();
+                return;
+            }
+        };
+
+        let mut tag_outcome = crate::audio_tags::TagWriteOutcome::default();
+        let mut pending_sidecar_lrc: Option<String> = None;
+        if let Some(ref cfg) = tag_config {
+            if cfg.needs_any_work() {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = fs::remove_file(&part_path);
+                    update_task_status(task_id, DownloadTaskStatus::Cancelled, None);
+                    notify();
+                    return;
+                }
+                update_task_status(task_id, DownloadTaskStatus::Tagging, None);
+                notify();
+                match crate::audio_tags::enrich_staged_audio_file(&part_path, &track, cfg, false)
+                    .await
+                {
+                    Ok((outcome, sidecar_lrc)) => {
+                        tag_outcome = outcome;
+                        pending_sidecar_lrc = sidecar_lrc;
+                    }
+                    Err(err) => {
+                        crate::logger::warn(
+                            "DOWNLOAD",
+                            &format!("post-download tag embed skipped for '{}': {err}", track.name),
+                        );
+                    }
+                }
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&part_path);
+            update_task_status(task_id, DownloadTaskStatus::Cancelled, None);
+            notify();
+            return;
+        }
+
+        match fs::rename(&part_path, &final_path) {
+            Ok(()) => {
+                if let Some(ref lrc_text) = pending_sidecar_lrc {
+                    match crate::audio_tags::write_sidecar_lrc(&final_path, lrc_text) {
+                        Ok(lrc_path) => tag_outcome.wrote_lrc_path = Some(lrc_path),
+                        Err(err) => {
+                            crate::logger::warn(
+                                "DOWNLOAD",
+                                &format!("sidecar .lrc export skipped for '{}': {err}", track.name),
+                            );
+                        }
+                    }
+                }
                 let fname = final_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string());
-                update_task_status(
+                let badge = crate::audio_tags::format_tag_outcome_badge(&tag_outcome);
+                update_task_status_ex(
                     task_id,
                     DownloadTaskStatus::Completed {
                         path: final_path.to_string_lossy().to_string(),
                     },
                     fname,
+                    Some(badge),
                 );
             }
-            Err(e) if e == "CANCELLED" => {
-                update_task_status(task_id, DownloadTaskStatus::Cancelled, None);
-            }
-            Err(error) => {
-                update_task_status(task_id, DownloadTaskStatus::Failed { error }, None);
+            Err(e) => {
+                let _ = fs::remove_file(&part_path);
+                update_task_status(
+                    task_id,
+                    DownloadTaskStatus::Failed {
+                        error: format!("完成下载后重命名文件失败: {e}"),
+                    },
+                    None,
+                );
             }
         }
         notify();
@@ -760,11 +882,12 @@ where
                     PathBuf::from(&e.snapshot.target_dir),
                     e.snapshot.quality.clone(),
                     e.spec.clone(),
+                    e.tag_config.clone(),
                 )
             })
     }?;
-    Some(enqueue_download_task(
-        rt_handle, cloned.0, cloned.1, cloned.2, cloned.3, on_notify,
+    Some(enqueue_download_task_with_tags(
+        rt_handle, cloned.0, cloned.1, cloned.2, cloned.3, cloned.4, on_notify,
     ))
 }
 

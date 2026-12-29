@@ -2876,7 +2876,8 @@ impl AppUi {
         }
         y += group_height(header, h, 0.0);
 
-        self.draw_downloads_section(r, cx, y, cw, view_h)
+        let y = self.draw_downloads_section(r, cx, y, cw, view_h);
+        self.draw_download_tag_options_card(r, cx, y, cw, view_h)
     }
 
     /// A folder or server under the row that adds them. Names and paths are shown as they are.

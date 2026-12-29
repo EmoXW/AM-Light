@@ -2051,6 +2051,10 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::RematchAllLocalCovers => "RematchAllLocalCovers",
         UiAction::RematchCurrentLyrics => "RematchCurrentLyrics",
         UiAction::RematchLocalTrackLyrics(_) => "RematchLocalTrackLyrics",
+        UiAction::WriteLocalTrackTags(_) => "WriteLocalTrackTags",
+        UiAction::ToggleDownloadEmbedTags => "ToggleDownloadEmbedTags",
+        UiAction::ToggleDownloadEmbedLyrics => "ToggleDownloadEmbedLyrics",
+        UiAction::ToggleDownloadExportLrc => "ToggleDownloadExportLrc",
         UiAction::ToggleBinauralEnabled
         | UiAction::ToggleBinauralBypass
         | UiAction::SetBinauralPreset(_) => "BinauralConfig",

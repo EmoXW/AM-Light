@@ -1055,6 +1055,22 @@ impl AppUi {
                         self.set_banner("未找到新的封面".to_string(), false);
                     }
                 }
+                AsyncMsg::LocalTrackTagsWritten {
+                    track_id: _,
+                    title,
+                    outcome,
+                } => match outcome {
+                    Ok(out) => {
+                        if let Some(badge) = crate::audio_tags::format_tag_outcome_badge(&out) {
+                            self.set_banner(format!("已为《{title}》写入音频标签（{badge}）"), false);
+                        } else {
+                            self.set_banner(format!("《{title}》的标签已是最新，无需更新"), false);
+                        }
+                    }
+                    Err(err) => {
+                        self.set_banner(format!("写入《{title}》标签失败：{err}"), true);
+                    }
+                },
                 AsyncMsg::PlayingLocalTrackCoverMatched {
                     track_id,
                     artwork_url,
