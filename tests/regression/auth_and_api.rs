@@ -1993,8 +1993,21 @@ fn test_v0213_playlist_transfer_concurrency_and_abort() {
     ui.execute_action(UiAction::ClosePlaylistTransferModal);
     assert!(ui.transfer_modal.is_none());
     assert!(
+        ui.bg_playlist_transfer.is_some(),
+        "closing a running transfer modal must keep it in the background"
+    );
+    assert!(
+        ui.is_playlist_transfer_in_flight(),
+        "minimizing a running transfer modal must not abort the in-flight transfer"
+    );
+    ui.execute_action(UiAction::ReopenPlaylistTransferModal);
+    assert!(ui.transfer_modal.is_some());
+    ui.execute_action(UiAction::CancelPlaylistTransfer);
+    assert!(ui.transfer_modal.is_none());
+    assert!(ui.bg_playlist_transfer.is_none());
+    assert!(
         !ui.is_playlist_transfer_in_flight(),
-        "closing transfer modal must immediately abort in-flight transfer handle"
+        "cancelling transfer must immediately abort in-flight transfer handle"
     );
 }
 

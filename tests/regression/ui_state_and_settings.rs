@@ -1913,7 +1913,11 @@ fn test_phase2_perf_gpu_strip_vram_true_lru_caches_and_lyrics_o1() {
     let st_lyr = r.frame_stats();
     assert_eq!(st_lyr.glass_snapshot_flushes, 0, "non-aurora lyrics frame must incur 0 glass flushes");
     assert_eq!(st_lyr.glass_snapshot_blurs, 0, "non-aurora lyrics frame must incur 0 glass blurs");
-    assert!(st_lyr.glass_snapshot_cache_hits >= 1, "non-aurora lyrics frame must reuse cached glass strip");
+    assert_eq!(st_lyr.glass_push_layers, 0, "non-aurora lyrics frame must have 0 glass PushLayers");
+    assert_eq!(
+        st_lyr.glass_snapshot_cache_hits, 0,
+        "standard lyrics chrome no longer snapshots glass strips"
+    );
 
     unsafe {
         let _ = DestroyWindow(hwnd);
@@ -4279,12 +4283,21 @@ fn test_v040_release_metadata_tray_tooltip_and_app_defaults() {
     use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
     use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-    assert_eq!(APP_VERSION, "0.4.1");
+    assert_eq!(APP_VERSION, "0.5.0");
+    assert!(is_newer_version("0.4.1", "v0.5.0"));
+    assert!(!is_newer_version("0.5.0", "v0.5.0"));
     assert!(is_newer_version("0.4.0", "v0.4.1"));
     assert!(!is_newer_version("0.4.1", "v0.4.1"));
     assert!(is_newer_version("0.3.1", "v0.4.0"));
     assert!(is_newer_version("0.3.0", "v0.3.1"));
     assert!(is_newer_version("0.2.17", "v0.3.0"));
+
+    let notes50 = embedded_changelog_summary("0.5.0");
+    assert!(notes50.contains("新增内容"));
+    assert!(notes50.contains("Bug 修复"));
+    assert!(notes50.contains("其他改动"));
+    assert!(notes50.contains("ShiomiMio"));
+    assert!(notes50.contains("网易云"));
 
     let notes41 = embedded_changelog_summary("0.4.1");
     assert!(notes41.contains("新增内容"));

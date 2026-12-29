@@ -1773,8 +1773,8 @@ fn test_m1_liquid_glass_pipeline_optimization() {
     ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
     let st_lyr = renderer.frame_stats();
     assert_eq!(st_lyr.glass_push_layers, 0, "LyricsViewState must have 0 PushLayers");
-    assert_eq!(st_lyr.glass_snapshot_flushes, 1, "LyricsViewState strip wrapper must issue 1 flush");
-    assert_eq!(st_lyr.glass_snapshot_blurs, 1, "LyricsViewState strip wrapper must issue 1 blur");
+    assert_eq!(st_lyr.glass_snapshot_flushes, 0, "standard lyrics chrome no longer captures glass strips");
+    assert_eq!(st_lyr.glass_snapshot_blurs, 0, "standard lyrics chrome no longer blurs glass strips");
 
     // 8. Iteration 2 Regressions:
     //    8a. Single-frame readback_backbuffer_bgra() after Present() returns the exact just-presented frame

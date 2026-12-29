@@ -72,6 +72,28 @@
   </tr>
 </table>
 
+## 开发版（dev）更新要点
+
+以下为 `v0.5.0` 之后的开发版累计改动，预发布安装包见 [dev 预发布页](https://github.com/N20xDuli/AM-Light/releases/tag/dev)。
+
+### 新增内容
+- 新增歌单与合集「插播到下一首（实验性）」功能。
+- 新增在线歌单「从播放列表中移除」操作（支持网易云、QQ 音乐自建歌单、B 站收藏夹/稍后再看与 Spotify 喜欢）。
+- 新增「从资料库移除」操作（支持 Apple Music、网易云、QQ 音乐收藏歌单与 Spotify，移除合集前弹确认提示）。
+- 新增酷狗概念版 App 扫码登录入口。
+- 新增登录二维码点击查看大图弹窗，支持实时状态同步与按 `Esc` 关闭。
+
+### Bug 修复
+- 修复网易云首页听歌排行、推荐新音乐及桌面首页卡片点击无法播放问题。
+- 修复打开设置过渡动画期间字体清晰度跳变问题。
+- 修复歌词页浅色封面下背景过曝闪烁问题。
+- 修复 Apple Music 主页动态封面悬停偶发闪烁问题。
+- 修复 B 站扫码登录二维码过小难以识别、凭证解析与轮询报错静默问题。
+- 修复酷狗概念版 VIP 曲目仍限 1 分钟试听的问题，并区分「概念版 VIP」与「超级 VIP」标识。
+
+### 其他改动
+- 调整设置页内联登录二维码尺寸并优化暗色模块渲染。
+
 ## v0.5.0 更新要点
 
 自 v0.4.1 起共包含 181 条非合并提交，涵盖以下主要变更；完整记录见 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases)。
@@ -183,7 +205,8 @@
 ### 2. 下载与安装
 
 1. 从 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) 下载 `AM-Light-Setup-v0.5.0-x64.exe` 并运行。
-2. 如需静默安装，运行以下命令：
+2. 如需抢先体验开发版，可从 [dev 预发布页](https://github.com/N20xDuli/AM-Light/releases/tag/dev) 下载 `AM-Light-Setup-dev-x64.exe`，或在设置中切换至「抢鲜体验」更新通道。
+3. 如需静默安装，运行以下命令：
 
 ```powershell
 .\AM-Light-Setup-v0.5.0-x64.exe --silent --dir="C:\Path\To\AM-Light"

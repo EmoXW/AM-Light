@@ -72,6 +72,28 @@ Native Windows multi-backend desktop music player built with Rust, Direct2D, and
   </tr>
 </table>
 
+## What's new in dev
+
+Cumulative development changes after `v0.5.0`; pre-release installers are published on the [dev pre-release page](https://github.com/N20xDuli/AM-Light/releases/tag/dev).
+
+### New Features
+- Add experimental "Queue Next" action for playlists and albums.
+- Add "Remove from Playlist" for online playlists (NetEase, owned QQ Music playlists, Bilibili Favorites/Watch Later, and Spotify Liked).
+- Add "Remove from Library" for Apple Music, NetEase, QQ Music saved playlists, and Spotify (with confirmation for containers).
+- Add KuGou Concept Edition app QR login option.
+- Add click-to-enlarge modal for login QR codes with live status updates and `Esc` dismissal.
+
+### Bug Fixes
+- Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.
+- Fix font sharpness shifting during the Settings open transition.
+- Fix lyrics background overexposure flash on bright/white covers.
+- Fix intermittent hover flicker on Apple Music Home motion covers.
+- Fix Bilibili QR login code size, credential parsing, and silent polling errors.
+- Fix KuGou Concept VIP tracks capping at 1-minute previews and distinguish Concept VIP from Super VIP badges.
+
+### Other Changes
+- Enlarge inline Settings login QR codes and refine dark module rendering.
+
 ## What's new in v0.5.0
 
 181 non-merge commits since v0.4.1; full history is available on [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases).
@@ -183,7 +205,8 @@ If official Apple Music skips tracks or stalls at `0:00` with no sound, open **S
 ### 2. Download and install
 
 1. Download `AM-Light-Setup-v0.5.0-x64.exe` from [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases) and run it.
-2. For a silent install, run:
+2. For early access builds, download `AM-Light-Setup-dev-x64.exe` from the [dev pre-release page](https://github.com/N20xDuli/AM-Light/releases/tag/dev) or switch to the Early Access update channel in Settings.
+3. For a silent install, run:
 
 ```powershell
 .\AM-Light-Setup-v0.5.0-x64.exe --silent --dir="C:\Path\To\AM-Light"

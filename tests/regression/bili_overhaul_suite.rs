@@ -760,10 +760,16 @@ fn bili_overhaul_state_transitions_and_direct2d_1280x820_proofs() {
         ui.bili_video_stage.left_scroll_y = 0.0;
         ui.bili_video_stage.left_scroll_target_y = 0.0;
         ui.bili_video_stage.left_scroll_vel_y = 0.0;
-        ui.mouse_pos = (
-            ui.bili_video_stage.left_scroll_rect.center_x(),
-            ui.bili_video_stage.left_scroll_rect.center_y(),
+        let comment_x = ui.bili_video_stage.left_scroll_rect.center_x();
+        let comment_y = (ui.bili_video_stage.player_rect.bottom() + 32.0)
+            .min(ui.bili_video_stage.left_scroll_rect.bottom() - 20.0);
+        assert!(
+            comment_y >= 44.0
+                && !ui.bili_video_stage.player_rect.contains(comment_x, comment_y)
+                && !ui.bili_video_stage.pip_info_rect.contains(comment_x, comment_y),
+            "test mouse position must be below player_rect to scroll comments"
         );
+        ui.mouse_pos = (comment_x, comment_y);
         ui.on_wheel(-2.0);
         assert!(ui.bili_video_stage.left_scroll_target_y > 100.0);
         assert!(ui.bili_video_stage.left_scroll_y < ui.bili_video_stage.left_scroll_target_y);
