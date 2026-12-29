@@ -120,10 +120,21 @@ index! {
         "自动下载更新，下次启动时安装", "自动更新 静默更新 静默安装 升级" [AUTO_CHECK] => ToggleAutoDownloadSilentInstall,
     }
     General (Hotkeys) => {
-        "全局媒体快捷键", "热键 组合键 hotkey keyboard shortcut" => ToggleGlobalHotkeys,
+        "全局媒体快捷键", "热键 组合键 hotkey keyboard shortcut",
+        "启用全局媒体快捷键", "热键 组合键 hotkey" => ToggleGlobalHotkeys,
         "播放 / 暂停", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PlayPause),
         "下一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::NextTrack),
         "上一首", "全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::PrevTrack),
+        "再听一遍", "重播 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::RestartTrack),
+        "音量 +", "增大音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeUp),
+        "音量 -", "减小音量 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::VolumeDown),
+        "静音/取消静音", "静音 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMute),
+        "喜欢当前歌曲", "红心 收藏 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::LikeCurrentTrack),
+        "显示/隐藏窗口", "托盘 最小化 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleWindow),
+        "桌面歌词 开/关", "悬浮歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyrics),
+        "桌面歌词 锁定/解锁", "锁词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleDesktopLyricsLock),
+        "迷你窗口 开/关", "精简模式 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleMinimalMode),
+        "歌词页 开/关", "全屏歌词 全局媒体快捷键 热键 hotkey" [HOTKEYS] => StartRecordGlobalHotkey(GlobalHotkeySlot::ToggleLyricsOverlay),
     }
     General (Proxy) => {
         "网络代理", "proxy",

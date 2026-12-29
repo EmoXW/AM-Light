@@ -62,6 +62,8 @@ pub mod local_media;
 pub mod logger;
 #[cfg(feature = "full-app")]
 pub mod lyrics;
+#[cfg(target_os = "windows")]
+pub(crate) mod lyrics_backdrop_gpu;
 #[cfg(feature = "full-app")]
 pub mod motion_art;
 #[cfg(feature = "full-app")]
@@ -82,6 +84,8 @@ pub mod qq_api;
 pub mod smtc;
 #[cfg(feature = "full-app")]
 pub mod spotify_api;
+#[cfg(all(feature = "full-app", target_os = "windows"))]
+pub(crate) mod tray_menu;
 #[cfg(feature = "full-app")]
 pub mod supporters;
 #[cfg(feature = "full-app")]
@@ -790,7 +794,8 @@ mod win_app {
         AppThemeMode, AppUi, CloseWindowAction, GlobalHotkeyBinding, GlobalHotkeySlot, PageRoute,
         UiAction, WM_APP_GLOBAL_HOTKEY_FALLBACK, WM_APP_SYNC_FULLSCREEN_WINDOW,
         WM_APP_SYNC_GLOBAL_HOTKEYS, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME,
-        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
+        WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_POPUP_ACTION,
+        WM_APP_TRAY_POPUP_CLOSED, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_TOGGLE_WINDOW,
         WM_APP_TRAY_UPDATE_TOOLTIP,
     };
     use crate::theme::Theme;
@@ -926,7 +931,8 @@ mod win_app {
         tray_tooltip_gate: crate::TrayTooltipGate,
         tray_tooltip_timer_armed: bool,
         tray_hint_shown: bool,
-        hotkey_statuses: [HotkeySlotStatus; 3],
+        tray_menu: Option<crate::tray_menu::TrayMenuWindow>,
+        hotkey_statuses: [HotkeySlotStatus; win_compat::GLOBAL_HOTKEY_SLOT_COUNT],
         hotkey_debouncer: HotkeyRepeatDebouncer,
         hotkey_ll_fallback: LowLevelHotkeyFallback,
     }
@@ -1158,8 +1164,12 @@ mod win_app {
     /// 3. Opt-in-on-fallback `WH_KEYBOARD_LL` thread ONLY for bound slots that failed native registration
     /// 4. Mark `conflict = true` ONLY when both native and LL fallback fail.
     unsafe fn sync_global_hotkeys_for_hwnd(hwnd: HWND) {
-        let mut snapshot: Option<(bool, bool, [GlobalHotkeyBinding; 3], LowLevelHotkeyFallback)> =
-            None;
+        let mut snapshot: Option<(
+            bool,
+            bool,
+            [GlobalHotkeyBinding; GlobalHotkeySlot::COUNT],
+            LowLevelHotkeyFallback,
+        )> = None;
         WIN_CTX.with(|cell| {
             if let Ok(mut borrow) = cell.try_borrow_mut() {
                 if let Some(ctx) = borrow.as_mut() {
@@ -1167,7 +1177,7 @@ mod win_app {
                     snapshot = Some((
                         ctx.ui.settings.global_hotkeys_enabled,
                         ctx.ui.recording_global_hotkey.is_some(),
-                        ctx.ui.settings.all_global_hotkeys(),
+                        ctx.ui.settings.effective_global_hotkeys(),
                         ll,
                     ));
                 }
@@ -1177,23 +1187,11 @@ mod win_app {
             return;
         };
 
-        let specs = [
-            HotkeySlotSpec::new(
-                GlobalHotkeySlot::PlayPause.win32_id(),
-                bindings[0].modifiers,
-                bindings[0].vk,
-            ),
-            HotkeySlotSpec::new(
-                GlobalHotkeySlot::NextTrack.win32_id(),
-                bindings[1].modifiers,
-                bindings[1].vk,
-            ),
-            HotkeySlotSpec::new(
-                GlobalHotkeySlot::PrevTrack.win32_id(),
-                bindings[2].modifiers,
-                bindings[2].vk,
-            ),
-        ];
+        let mut specs = [HotkeySlotSpec::default(); win_compat::GLOBAL_HOTKEY_SLOT_COUNT];
+        for slot in GlobalHotkeySlot::ALL {
+            let idx = slot.index();
+            specs[idx] = HotkeySlotSpec::new(slot.win32_id(), bindings[idx].modifiers, bindings[idx].vk);
+        }
 
         let outcome = win_compat::sync_hotkeys_with_fallback(
             enabled,
@@ -1862,7 +1860,110 @@ mod win_app {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 
-    unsafe fn show_tray_context_menu(hwnd: HWND) {
+    fn build_tray_menu_state(ctx: &WindowContext) -> crate::tray_menu::TrayMenuState {
+        crate::tray_menu::TrayMenuState {
+            title: ctx.ui.smtc.title.clone(),
+            artist: ctx.ui.smtc.artist.clone(),
+            artwork_key: ctx.ui.smtc.artwork_url.clone(),
+            is_playing: ctx.ui.smtc.status == "Playing",
+            is_liked: ctx.ui.is_current_track_liked(),
+            can_like: ctx.ui.can_like_current_track(),
+            desktop_lyrics_enabled: ctx.ui.settings.desktop_lyrics_enabled,
+            desktop_lyrics_locked: ctx.ui.settings.desktop_lyrics_locked,
+            minimal_mode: ctx.ui.minimal_mode,
+            is_light: crate::theme::Theme::is_light(),
+            accent: crate::theme::Theme::accent(),
+        }
+    }
+
+    unsafe fn refresh_tray_menu_if_open(ctx: &mut WindowContext) {
+        let state = build_tray_menu_state(ctx);
+        let needs_refresh = ctx
+            .tray_menu
+            .as_ref()
+            .is_some_and(|tm| tm.is_visible() && *tm.last_state() != state);
+        if !needs_refresh {
+            return;
+        }
+        let cover_bmp = state
+            .artwork_key
+            .as_deref()
+            .and_then(|k| ctx.renderer.get_cached_artwork_bitmap(k));
+        if let Some(ref mut tm) = ctx.tray_menu {
+            let _ = tm.refresh(&ctx.renderer.dwrite, state, cover_bmp.as_ref());
+        }
+    }
+
+    /// Shows the custom frosted Direct2D/DirectComposition tray popup menu, falling back to
+    /// native Win32 `TrackPopupMenu` only when DirectComposition is unavailable (Win7) or fails.
+    /// Returns `true` if a synchronous native fallback menu already ran and closed.
+    unsafe fn show_tray_context_menu(hwnd: HWND) -> bool {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+
+        let opened_custom = WIN_CTX.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let Some(ctx) = borrow.as_mut() else {
+                return false;
+            };
+            let Some(dcomp) = ctx.renderer.dcomp_device.clone() else {
+                return false;
+            };
+            let rebuild = ctx
+                .tray_menu
+                .as_ref()
+                .is_none_or(|tm| !tm.matches_device(&dcomp_guard_device(&ctx.renderer)));
+            if rebuild {
+                ctx.tray_menu = None;
+                match crate::tray_menu::TrayMenuWindow::create(
+                    hwnd,
+                    &ctx.renderer.d2d_device,
+                    &ctx.renderer.dxgi_device,
+                    &dcomp,
+                ) {
+                    Ok(w) => ctx.tray_menu = Some(w),
+                    Err(err) => {
+                        crate::logger::warn(
+                            "tray",
+                            &format!("Custom tray popup creation failed ({err}); using native fallback"),
+                        );
+                        return false;
+                    }
+                }
+            }
+            let state = build_tray_menu_state(ctx);
+            let cover_bmp = state
+                .artwork_key
+                .as_deref()
+                .and_then(|k| ctx.renderer.get_cached_artwork_bitmap(k));
+            if let Some(ref mut tm) = ctx.tray_menu {
+                match tm.show_at_cursor((pt.x, pt.y), &ctx.renderer.dwrite, state, cover_bmp.as_ref()) {
+                    Ok(()) => return true,
+                    Err(err) => {
+                        crate::logger::warn(
+                            "tray",
+                            &format!("Custom tray popup show failed ({err}); using native fallback"),
+                        );
+                    }
+                }
+            }
+            false
+        });
+        if opened_custom {
+            return false;
+        }
+        show_tray_context_menu_native_fallback(hwnd);
+        true
+    }
+
+    #[inline]
+    fn dcomp_guard_device(r: &D2DRenderer) -> &windows::Win32::Graphics::Direct2D::ID2D1Device {
+        &r.d2d_device
+    }
+
+    unsafe fn show_tray_context_menu_native_fallback(hwnd: HWND) {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
@@ -3871,16 +3972,18 @@ mod win_app {
                                 .unwrap_or(true)
                         });
                         if should_open {
-                            show_tray_context_menu(hwnd);
-                            let closed_at = Instant::now();
-                            WIN_CTX.with(|cell| {
-                                if let Ok(mut borrow) = cell.try_borrow_mut() {
-                                    if let Some(ctx) = borrow.as_mut() {
-                                        ctx.tray_menu_guard
-                                            .record_menu_closed(from_rbutton_up, closed_at);
+                            let closed_sync = show_tray_context_menu(hwnd);
+                            if closed_sync {
+                                let closed_at = Instant::now();
+                                WIN_CTX.with(|cell| {
+                                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                        if let Some(ctx) = borrow.as_mut() {
+                                            ctx.tray_menu_guard
+                                                .record_menu_closed(from_rbutton_up, closed_at);
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                         }
                     }
                     TrayCallbackEvent::Ignore => {}
@@ -3896,6 +3999,139 @@ mod win_app {
             WM_APP_TRAY_RESTORE_WINDOW => {
                 crate::logger::info("tray", "Restoring main window via WM_APP_TRAY_RESTORE_WINDOW");
                 restore_and_focus_window(hwnd);
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_TOGGLE_WINDOW => {
+                let is_shown = IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && !win_compat::is_window_cloaked(hwnd);
+                if is_shown {
+                    hide_window_to_tray(hwnd);
+                } else {
+                    restore_and_focus_window(hwnd);
+                }
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_POPUP_CLOSED => {
+                let closed_at = Instant::now();
+                WIN_CTX.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(ctx) = borrow.as_mut() {
+                            ctx.tray_menu_guard.record_menu_closed(true, closed_at);
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+
+            WM_APP_TRAY_POPUP_ACTION => {
+                if lparam.0 == 1 {
+                    // Hover repaint only.
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                let state = build_tray_menu_state(ctx);
+                                let cover_bmp = state
+                                    .artwork_key
+                                    .as_deref()
+                                    .and_then(|k| ctx.renderer.get_cached_artwork_bitmap(k));
+                                if let Some(ref mut tm) = ctx.tray_menu {
+                                    let _ = tm.refresh(&ctx.renderer.dwrite, state, cover_bmp.as_ref());
+                                }
+                            }
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                let Some(item) = crate::tray_menu::TrayMenuItemId::from_cmd_id(wparam.0) else {
+                    return LRESULT(0);
+                };
+                if !item.keeps_popup_open() {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                if let Some(ref mut tm) = ctx.tray_menu {
+                                    tm.hide();
+                                }
+                                ctx.tray_menu_guard.record_menu_closed(true, Instant::now());
+                            }
+                        }
+                    });
+                }
+                match item {
+                    crate::tray_menu::TrayMenuItemId::OpenApp => restore_and_focus_window(hwnd),
+                    crate::tray_menu::TrayMenuItemId::OpenSettings => {
+                        restore_and_focus_window(hwnd);
+                        settings::open(hwnd);
+                    }
+                    crate::tray_menu::TrayMenuItemId::CheckUpdates => {
+                        restore_and_focus_window(hwnd);
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.ui.execute_action(UiAction::CheckForUpdates);
+                                    ctx.dirty = true;
+                                }
+                            }
+                        });
+                    }
+                    crate::tray_menu::TrayMenuItemId::ToggleMinimalMode => {
+                        restore_and_focus_window(hwnd);
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.ui.execute_action(UiAction::ToggleMinimalMode);
+                                    ctx.dirty = true;
+                                }
+                            }
+                        });
+                    }
+                    crate::tray_menu::TrayMenuItemId::ExitApp => {
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    ctx.force_exit = true;
+                                }
+                            }
+                        });
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {
+                        WIN_CTX.with(|cell| {
+                            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                if let Some(ctx) = borrow.as_mut() {
+                                    match item {
+                                        crate::tray_menu::TrayMenuItemId::LikeTrack => {
+                                            ctx.ui.execute_action(UiAction::LikeCurrentTrack);
+                                        }
+                                        crate::tray_menu::TrayMenuItemId::PrevTrack => {
+                                            ctx.ui.execute_action(UiAction::PrevTrack);
+                                        }
+                                        crate::tray_menu::TrayMenuItemId::PlayPause => {
+                                            ctx.ui.execute_action(UiAction::TogglePlayPause);
+                                        }
+                                        crate::tray_menu::TrayMenuItemId::NextTrack => {
+                                            ctx.ui.execute_action(UiAction::NextTrack);
+                                        }
+                                        crate::tray_menu::TrayMenuItemId::ToggleDesktopLyrics => {
+                                            ctx.ui.execute_action(UiAction::ToggleDesktopLyrics);
+                                        }
+                                        crate::tray_menu::TrayMenuItemId::ToggleDesktopLyricsLock => {
+                                            ctx.ui.execute_action(UiAction::ToggleDesktopLyricsLocked);
+                                        }
+                                        _ => {}
+                                    }
+                                    ctx.dirty = true;
+                                    if item.keeps_popup_open() {
+                                        refresh_tray_menu_if_open(ctx);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
                 LRESULT(0)
             }
 
@@ -4012,6 +4248,7 @@ mod win_app {
                             ctx.tray_tooltip_gate.reset();
                             ctx.tray_retry.reset();
                             ctx.tray_icon.destroy_if_owned();
+                            ctx.tray_menu = None;
                             ll_to_stop = Some(std::mem::take(&mut ctx.hotkey_ll_fallback));
                             ctx.ui.abort_background_tasks_on_exit();
                             ctx.ui.flush_pending_disk_writes_sync();
@@ -4494,7 +4731,8 @@ mod win_app {
                     tray_tooltip_gate,
                     tray_tooltip_timer_armed: false,
                     tray_hint_shown: false,
-                    hotkey_statuses: [HotkeySlotStatus::Inactive; 3],
+                    tray_menu: None,
+                    hotkey_statuses: [HotkeySlotStatus::Inactive; win_compat::GLOBAL_HOTKEY_SLOT_COUNT],
                     hotkey_debouncer: HotkeyRepeatDebouncer::default(),
                     hotkey_ll_fallback: LowLevelHotkeyFallback::new(),
                 });
@@ -4634,6 +4872,7 @@ mod win_app {
                                         settings::refresh();
                                         ctx.dirty = true;
                                     }
+                                    refresh_tray_menu_if_open(ctx);
                                 }
                                 {
                                     let _busy = watchdog::begin_ui_busy(UiStage::Render, 0);
@@ -5042,7 +5281,8 @@ mod tray_tests {
         use crate::app_ui::{
             WM_APP_GLOBAL_HOTKEY_FALLBACK, WM_APP_SYNC_FULLSCREEN_WINDOW,
             WM_APP_SYNC_GLOBAL_HOTKEYS, WM_APP_SYNC_MINIMAL_WINDOW, WM_APP_SYNC_WINDOW_THEME,
-            WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_TRAY_FORCE_EXIT, WM_APP_TRAY_HIDE_WINDOW, WM_APP_TRAY_POPUP_ACTION,
+            WM_APP_TRAY_POPUP_CLOSED, WM_APP_TRAY_RESTORE_WINDOW, WM_APP_TRAY_TOGGLE_WINDOW,
             WM_APP_TRAY_UPDATE_TOOLTIP,
         };
         use crate::audio_viz::WM_APP_AUDIO_WAKE;
@@ -5056,6 +5296,9 @@ mod tray_tests {
             WM_APP_TRAY_FORCE_EXIT,
             WM_APP_TRAY_UPDATE_TOOLTIP,
             WM_APP_TRAY_RESTORE_WINDOW,
+            WM_APP_TRAY_TOGGLE_WINDOW,
+            WM_APP_TRAY_POPUP_ACTION,
+            WM_APP_TRAY_POPUP_CLOSED,
             WM_APP_SYNC_FULLSCREEN_WINDOW,
             WM_APP_SYNC_WINDOW_THEME,
             WM_APP_SYNC_GLOBAL_HOTKEYS,

@@ -1346,6 +1346,86 @@ impl AppUi {
         });
     }
 
+    /// Returns whether the currently playing track supports one-click like/favorite from the
+    /// tray menu or global hotkey.
+    pub fn can_like_current_track(&self) -> bool {
+        let Some(aid) = self.smtc.adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
+            return !self.bili_video_stage.active_bvid.is_empty();
+        }
+        if Self::is_netease_track_id(aid) {
+            return !self.settings.netease_cookie.trim().is_empty();
+        }
+        !Self::is_foreign_am_track_id(aid) && non_empty_opt(&self.settings.user_token).is_some()
+    }
+
+    /// Returns the known liked state of the currently playing track (honest optimistic state).
+    pub fn is_current_track_liked(&self) -> bool {
+        let Some(aid) = self.smtc.adam_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
+            return self.bili_video_stage.liked;
+        }
+        let key = aid.strip_prefix("ne:").unwrap_or(aid);
+        self.liked_track_ids_optimistic.contains(key)
+    }
+
+    /// Toggles like/favorite for the currently playing track across Apple Music, NetEase, and Bilibili.
+    pub fn toggle_like_current_track(&mut self) {
+        let Some(aid) = self.smtc.adam_id.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            self.set_banner("当前没有可收藏的曲目".to_string(), false);
+            return;
+        };
+        if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
+            self.execute_action(UiAction::ToggleBiliVideoLike);
+            return;
+        }
+        if Self::is_netease_track_id(&aid) {
+            let Some(cookie) = non_empty_opt(&self.settings.netease_cookie) else {
+                self.set_banner("请先登录网易云音乐账号".to_string(), true);
+                return;
+            };
+            let clean = aid.strip_prefix("ne:").unwrap_or(&aid).to_string();
+            let next_liked = !self.liked_track_ids_optimistic.contains(&clean);
+            if next_liked {
+                self.liked_track_ids_optimistic.insert(clean.clone());
+            } else {
+                self.liked_track_ids_optimistic.remove(&clean);
+            }
+            if self.wake_hwnd == 0 {
+                return;
+            }
+            let tx = self.tx.clone();
+            let hwnd = self.wake_hwnd;
+            self.rt.spawn(async move {
+                match netease_api::set_song_liked(&clean, next_liked, &cookie).await {
+                    Ok(()) => {
+                        let msg = if next_liked { "已喜欢" } else { "已取消喜欢" };
+                        let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    }
+                }
+                Self::post_ui_wake(hwnd);
+            });
+            return;
+        }
+        if !Self::is_foreign_am_track_id(&aid) {
+            if non_empty_opt(&self.settings.user_token).is_none() {
+                self.set_banner("请先在设置中配置个人资料库授权".to_string(), true);
+                return;
+            }
+            self.liked_track_ids_optimistic.insert(aid.clone());
+            self.add_to_library_async("songs".to_string(), aid);
+            return;
+        }
+        self.set_banner("当前音源暂不支持一键喜欢".to_string(), false);
+    }
+
     pub(in crate::app_ui) fn is_owned_netease_playlist(&self, id: &str) -> bool {
         self.sidebar_playlists
             .iter()

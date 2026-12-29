@@ -14,6 +14,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AudioAmExclusiveResample = 105,
     AudioGlobalHotkeys = 106,
     AudioLocalBitPerfect = 107,
+    AudioGlobalHotkeySlot = 108,
 
     AppearanceReduceMotion = 203,
     AppearanceCustomBgGradient = 204,
@@ -1170,7 +1171,7 @@ impl AppUi {
         self.hit_regions.push(HitRegion { rect: hit, action });
     }
 
-    fn draw_ipad_switch(
+    pub(in crate::app_ui) fn draw_ipad_switch(
         &mut self,
         r: &mut D2DRenderer,
         row: RectF,

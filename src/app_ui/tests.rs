@@ -10287,7 +10287,8 @@ fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
     ui.settings_nav
         .open_subpage_instant(settings_nav::SettingsSectionId::General);
     ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Hotkeys, 0.0);
-    ui.global_hotkey_conflicts = [false, true, false];
+    ui.global_hotkey_conflicts = [false; GlobalHotkeySlot::COUNT];
+    ui.global_hotkey_conflicts[1] = true;
     ui.scroll_y = 0.0;
     ui.scroll_target_y = 0.0;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
@@ -10301,7 +10302,13 @@ fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
         ui.hit_regions
             .iter()
             .any(|hr| matches!(hr.action, UiAction::StartRecordGlobalHotkey(GlobalHotkeySlot::PlayPause))),
-        "Expanded Global Media Hotkeys must render PlayPause keybinding pill"
+        "Expanded Global Media Hotkeys must render PlayPause record button"
+    );
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::ToggleGlobalHotkeySlotEnabled(GlobalHotkeySlot::PlayPause))),
+        "Expanded Global Media Hotkeys must render per-slot enable toggle"
     );
     assert!(
         ui.hit_regions
@@ -10317,10 +10324,106 @@ fn unit3_global_media_hotkeys_defaults_recording_and_settings_ui_proof() {
             .expect("save unit3_global_hotkeys_settings_1280x820.png");
     }
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
-    // Also verify compatibility fallback mode badge ("兼容模式已生效") renders cleanly with zero conflicts & zero D2D errors
-    ui.global_hotkey_conflicts = [false, false, false];
-    ui.global_hotkey_fallback_active = [true, false, false];
+    // Also verify compatibility fallback mode badge renders cleanly with zero conflicts & zero D2D errors
+    ui.global_hotkey_conflicts = [false; GlobalHotkeySlot::COUNT];
+    ui.global_hotkey_fallback_active = [false; GlobalHotkeySlot::COUNT];
+    ui.global_hotkey_fallback_active[0] = true;
     ui.step_and_render_ex(&mut renderer, 0.016, false);
+    assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn global_hotkey_13_slots_per_slot_toggle_legacy_serde_and_editor_proofs() {
+    use windows::core::w;
+
+    // 1. Legacy JSON without new fields deserializes cleanly with defaults for all 13 slots
+    let legacy_json = r#"{"global_hotkeys_enabled":true,"global_hotkey_play_pause":{"modifiers":3,"vk":80}}"#;
+    let legacy: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy hotkeys");
+    assert!(legacy.global_hotkeys_enabled);
+    assert_eq!(legacy.global_hotkey_play_pause.display_label(), "Ctrl + Alt + P");
+    assert_eq!(legacy.global_hotkey_volume_up.display_label(), "Ctrl + Alt + ↑");
+    assert_eq!(legacy.global_hotkey_volume_down.display_label(), "Ctrl + Alt + ↓");
+    assert_eq!(legacy.global_hotkey_toggle_mute.display_label(), "Ctrl + Alt + Shift + M");
+    assert_eq!(legacy.global_hotkey_like_track.display_label(), "Ctrl + Alt + V");
+    assert_eq!(legacy.global_hotkey_toggle_window.display_label(), "Ctrl + Alt + M");
+    assert_eq!(legacy.global_hotkey_toggle_desktop_lyrics.display_label(), "Ctrl + Alt + D");
+    assert_eq!(
+        legacy.global_hotkey_toggle_desktop_lyrics_lock.display_label(),
+        "Ctrl + Alt + Shift + K"
+    );
+    assert!(!legacy.global_hotkey_restart_track.is_bound());
+    assert!(legacy.global_hotkey_disabled.is_empty());
+
+    // 2. Per-slot enable/disable preserves binding while unregistering & blocking dispatch
+    let mut ui = AppUi::new(0);
+    ui.settings.global_hotkeys_enabled = true;
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.execute_action(UiAction::ToggleGlobalHotkeySlotEnabled(GlobalHotkeySlot::NextTrack));
+    assert!(!ui.settings.is_global_hotkey_slot_enabled(GlobalHotkeySlot::NextTrack));
+    assert!(
+        ui.settings.global_hotkey_for(GlobalHotkeySlot::NextTrack).is_bound(),
+        "disabling must preserve saved binding"
+    );
+    let eff = ui.settings.effective_global_hotkeys();
+    assert!(!eff[GlobalHotkeySlot::NextTrack.index()].is_bound());
+    assert!(!ui.handle_global_hotkey(GlobalHotkeySlot::NextTrack));
+    assert!(ui.handle_global_hotkey(GlobalHotkeySlot::PlayPause));
+
+    // 3. Visual keyboard one-click bind deduplicates existing combo, ClearGlobalHotkey unbinds
+    let ca = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT;
+    ui.execute_action(UiAction::BindGlobalHotkeyFromKey {
+        slot: GlobalHotkeySlot::RestartTrack,
+        modifiers: ca,
+        vk: b'P' as u16,
+    });
+    assert_eq!(ui.settings.global_hotkey_restart_track.display_label(), "Ctrl + Alt + P");
+    assert!(!ui.settings.global_hotkey_play_pause.is_bound());
+    ui.execute_action(UiAction::ClearGlobalHotkey(GlobalHotkeySlot::RestartTrack));
+    assert!(!ui.settings.global_hotkey_restart_track.is_bound());
+
+    // 4. Restore defaults & capture Dark + Light visual proofs of Visual Keyboard Editor
+    ui.execute_action(UiAction::ResetGlobalHotkeys);
+    ui.execute_action(UiAction::ToggleGlobalHotkeySlotEnabled(GlobalHotkeySlot::PrevTrack));
+    ui.execute_action(UiAction::ToggleGlobalHotkeySlotEnabled(GlobalHotkeySlot::NextTrack));
+    ui.execute_action(UiAction::BindGlobalHotkeyFromKey {
+        slot: GlobalHotkeySlot::PlayPause,
+        modifiers: ca,
+        vk: 0x20, // Space
+    });
+    ui.execute_action(UiAction::SelectGlobalHotkeySlot(GlobalHotkeySlot::PlayPause));
+    let (hwnd, com_init, mut renderer) =
+        create_offscreen_test_renderer(w!("AMLightHotkeysVisualKeyboardProof"));
+    renderer.resize(1280, 860, 1.0);
+    ui.route = PageRoute::Settings;
+    ui.settings_nav.open_subpage_instant(settings_nav::SettingsSectionId::General);
+    ui.settings_nav.open_detail(settings_nav::SettingsDetailPage::Hotkeys, 0.0);
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    renderer.set_light_mode(false);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        let _ = std::fs::create_dir_all(&p);
+        renderer
+            .save_backbuffer_to_png(&p.join("06_hotkeys_editor_dark.png"))
+            .expect("save 06_hotkeys_editor_dark.png");
+    }
+
+    ui.settings.theme_mode = AppThemeMode::Light;
+    Theme::set_light_mode(true);
+    renderer.set_light_mode(true);
+    ui.step_and_render_ex(&mut renderer, 0.016, false);
+    if let Ok(dir) = std::env::var("AM_LIGHT_PROOF_DIR") {
+        let p = std::path::PathBuf::from(&dir);
+        renderer
+            .save_backbuffer_to_png(&p.join("07_hotkeys_editor_light.png"))
+            .expect("save 07_hotkeys_editor_light.png");
+    }
     assert_eq!(renderer.total_d2d_end_draw_errors(), 0);
     drop(renderer);
     destroy_offscreen_test_window(hwnd, com_init);

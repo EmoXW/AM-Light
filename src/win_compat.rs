@@ -290,6 +290,9 @@ pub const fn sanitize_tray_flags_no_guid(u_flags: u32) -> u32 {
 // Pure Global Hotkey Compatibility State Machines & Matchers
 // ============================================================================
 
+/// Fixed capacity of system-wide global hotkey slots (`RegisterHotKey` + `WH_KEYBOARD_LL`).
+pub const GLOBAL_HOTKEY_SLOT_COUNT: usize = 13;
+
 /// Transport-agnostic global hotkey slot specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct HotkeySlotSpec {
@@ -374,35 +377,48 @@ pub fn register_native_hotkey_with_fallback(
     }
 }
 
-/// Result of synchronizing all 3 global hotkey slots across native `RegisterHotKey` and
+/// Result of synchronizing all global hotkey slots across native `RegisterHotKey` and
 /// opt-in-on-fallback `WH_KEYBOARD_LL`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HotkeySyncOutcome {
-    pub statuses: [HotkeySlotStatus; 3],
+    pub statuses: [HotkeySlotStatus; GLOBAL_HOTKEY_SLOT_COUNT],
     pub ll_hook_active: bool,
+}
+
+impl Default for HotkeySyncOutcome {
+    fn default() -> Self {
+        Self {
+            statuses: [HotkeySlotStatus::Inactive; GLOBAL_HOTKEY_SLOT_COUNT],
+            ll_hook_active: false,
+        }
+    }
 }
 
 impl HotkeySyncOutcome {
     #[inline]
-    pub const fn conflicts(&self) -> [bool; 3] {
-        [
-            self.statuses[0].is_conflict(),
-            self.statuses[1].is_conflict(),
-            self.statuses[2].is_conflict(),
-        ]
+    pub const fn conflicts(&self) -> [bool; GLOBAL_HOTKEY_SLOT_COUNT] {
+        let mut out = [false; GLOBAL_HOTKEY_SLOT_COUNT];
+        let mut i = 0;
+        while i < GLOBAL_HOTKEY_SLOT_COUNT {
+            out[i] = self.statuses[i].is_conflict();
+            i += 1;
+        }
+        out
     }
 
     #[inline]
-    pub const fn fallback_active(&self) -> [bool; 3] {
-        [
-            self.statuses[0].is_ll_fallback(),
-            self.statuses[1].is_ll_fallback(),
-            self.statuses[2].is_ll_fallback(),
-        ]
+    pub const fn fallback_active(&self) -> [bool; GLOBAL_HOTKEY_SLOT_COUNT] {
+        let mut out = [false; GLOBAL_HOTKEY_SLOT_COUNT];
+        let mut i = 0;
+        while i < GLOBAL_HOTKEY_SLOT_COUNT {
+            out[i] = self.statuses[i].is_ll_fallback();
+            i += 1;
+        }
+        out
     }
 }
 
-/// Synchronizes all 3 global hotkey slots using the full compatibility ladder:
+/// Synchronizes all global hotkey slots using the full compatibility ladder:
 /// - Unregisters prior native bindings first.
 /// - When `!enabled || recording_active`: tears down LL fallback and returns all `Inactive`.
 /// - For each bound slot: tries `RegisterHotKey` with `MOD_NOREPEAT`, then without `MOD_NOREPEAT`.
@@ -411,22 +427,23 @@ impl HotkeySyncOutcome {
 pub fn sync_hotkeys_with_fallback(
     enabled: bool,
     recording_active: bool,
-    specs: [HotkeySlotSpec; 3],
+    specs: [HotkeySlotSpec; GLOBAL_HOTKEY_SLOT_COUNT],
     mut unregister_all_native: impl FnMut(),
     mut try_register_native: impl FnMut(HotkeySlotSpec, u32, u16) -> Result<(), u32>,
-    mut sync_ll_fallback: impl FnMut([Option<HotkeySlotSpec>; 3]) -> Result<(), u32>,
+    mut sync_ll_fallback: impl FnMut([Option<HotkeySlotSpec>; GLOBAL_HOTKEY_SLOT_COUNT]) -> Result<(), u32>,
 ) -> HotkeySyncOutcome {
     unregister_all_native();
     if !enabled || recording_active {
-        let _ = sync_ll_fallback([None, None, None]);
+        let _ = sync_ll_fallback([None; GLOBAL_HOTKEY_SLOT_COUNT]);
         return HotkeySyncOutcome {
-            statuses: [HotkeySlotStatus::Inactive; 3],
+            statuses: [HotkeySlotStatus::Inactive; GLOBAL_HOTKEY_SLOT_COUNT],
             ll_hook_active: false,
         };
     }
 
-    let mut statuses = [HotkeySlotStatus::Inactive; 3];
-    let mut ll_targets: [Option<HotkeySlotSpec>; 3] = [None, None, None];
+    let mut statuses = [HotkeySlotStatus::Inactive; GLOBAL_HOTKEY_SLOT_COUNT];
+    let mut ll_targets: [Option<HotkeySlotSpec>; GLOBAL_HOTKEY_SLOT_COUNT] =
+        [None; GLOBAL_HOTKEY_SLOT_COUNT];
     let mut need_ll = false;
 
     for (idx, spec) in specs.iter().copied().enumerate() {
@@ -450,7 +467,7 @@ pub fn sync_hotkeys_with_fallback(
     }
 
     if !need_ll {
-        let _ = sync_ll_fallback([None, None, None]);
+        let _ = sync_ll_fallback([None; GLOBAL_HOTKEY_SLOT_COUNT]);
         return HotkeySyncOutcome {
             statuses,
             ll_hook_active: false,
@@ -505,7 +522,7 @@ pub const fn matches_hotkey_event(vk: u16, live_modifiers: u32, spec: HotkeySlot
 #[derive(Clone, Copy, Debug)]
 pub struct HotkeyRepeatDebouncer {
     min_interval_ms: u64,
-    last_fired_ms: [Option<u64>; 3],
+    last_fired_ms: [Option<u64>; GLOBAL_HOTKEY_SLOT_COUNT],
 }
 
 impl Default for HotkeyRepeatDebouncer {
@@ -518,7 +535,7 @@ impl HotkeyRepeatDebouncer {
     pub const fn new(min_interval_ms: u64) -> Self {
         Self {
             min_interval_ms,
-            last_fired_ms: [None; 3],
+            last_fired_ms: [None; GLOBAL_HOTKEY_SLOT_COUNT],
         }
     }
 
@@ -536,7 +553,7 @@ impl HotkeyRepeatDebouncer {
     }
 
     pub fn reset(&mut self) {
-        self.last_fired_ms = [None; 3];
+        self.last_fired_ms = [None; GLOBAL_HOTKEY_SLOT_COUNT];
     }
 }
 
@@ -1011,6 +1028,49 @@ mod win32_impl {
         }
     }
 
+    /// Best-effort applies Windows 11 native Acrylic transient flyout blur (`DWMSBT_TRANSIENTWINDOW`)
+    /// + rounded corners + dark/light mode to a borderless popup HWND.
+    /// Returns `true` iff `DWMWA_SYSTEMBACKDROP_TYPE` succeeded (Win11 22H2+).
+    #[cfg(feature = "full-app")]
+    pub unsafe fn apply_dwm_acrylic_popup_compat(hwnd: HWND, is_light: bool) -> bool {
+        #[repr(C)]
+        struct Margins {
+            cx_left: i32,
+            cx_right: i32,
+            cy_top: i32,
+            cy_bottom: i32,
+        }
+        type DwmExtendFrameFn = unsafe extern "system" fn(HWND, *const Margins) -> HRESULT;
+        static EXTEND_CACHE: OnceLock<Option<DwmExtendFrameFn>> = OnceLock::new();
+
+        let Some(set_attr) = fn_dwm_set_window_attribute() else {
+            return false;
+        };
+        if let Some(extend) = *EXTEND_CACHE.get_or_init(|| {
+            let m = loaded_or_load_module(w!("dwmapi.dll"))?;
+            load_proc(m, s!("DwmExtendFrameIntoClientArea"))
+        }) {
+            let margins = Margins {
+                cx_left: -1,
+                cx_right: -1,
+                cy_top: -1,
+                cy_bottom: -1,
+            };
+            let _ = extend(hwnd, &margins);
+        }
+        let dark_on: i32 = if is_light { 0 } else { 1 };
+        let hr20 = set_attr(hwnd, 20, &dark_on as *const i32 as *const c_void, 4);
+        if hr20.is_err() {
+            let _ = set_attr(hwnd, 19, &dark_on as *const i32 as *const c_void, 4);
+        }
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+        let corner_round: u32 = 2;
+        let _ = set_attr(hwnd, 33, &corner_round as *const u32 as *const c_void, 4);
+        // DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_TRANSIENTWINDOW = 3 (Acrylic)
+        let backdrop_acrylic: u32 = 3;
+        set_attr(hwnd, 38, &backdrop_acrylic as *const u32 as *const c_void, 4).is_ok()
+    }
+
     // ---- Dynamic DirectComposition & Media Foundation DXGI Device Manager (Win8+ only!) ----
 
     type DCompositionCreateDeviceFn =
@@ -1385,14 +1445,12 @@ mod win32_impl {
 
     static LL_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
     static LL_TARGET_MSG: AtomicU32 = AtomicU32::new(0);
-    static LL_SLOTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-    static LL_HELD: [AtomicBool; 3] = [
-        AtomicBool::new(false),
-        AtomicBool::new(false),
-        AtomicBool::new(false),
-    ];
-    static LL_LAST_FIRE_MS: [AtomicU64; 3] =
-        [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static LL_SLOTS: [AtomicU64; GLOBAL_HOTKEY_SLOT_COUNT] =
+        [const { AtomicU64::new(0) }; GLOBAL_HOTKEY_SLOT_COUNT];
+    static LL_HELD: [AtomicBool; GLOBAL_HOTKEY_SLOT_COUNT] =
+        [const { AtomicBool::new(false) }; GLOBAL_HOTKEY_SLOT_COUNT];
+    static LL_LAST_FIRE_MS: [AtomicU64; GLOBAL_HOTKEY_SLOT_COUNT] =
+        [const { AtomicU64::new(0) }; GLOBAL_HOTKEY_SLOT_COUNT];
 
     #[inline]
     pub(crate) fn pack_ll_slot(spec: Option<HotkeySlotSpec>) -> u64 {
@@ -1451,7 +1509,7 @@ mod win32_impl {
             let vk = kbd.vkCode as u16;
 
             if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                for idx in 0..3 {
+                for idx in 0..GLOBAL_HOTKEY_SLOT_COUNT {
                     if let Some(spec) = unpack_ll_slot(LL_SLOTS[idx].load(Ordering::Relaxed)) {
                         if spec.vk == vk {
                             LL_HELD[idx].store(false, Ordering::Relaxed);
@@ -1460,8 +1518,9 @@ mod win32_impl {
                 }
             } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 let mut any_vk_match = false;
-                let mut unpacked: [Option<HotkeySlotSpec>; 3] = [None; 3];
-                for idx in 0..3 {
+                let mut unpacked: [Option<HotkeySlotSpec>; GLOBAL_HOTKEY_SLOT_COUNT] =
+                    [None; GLOBAL_HOTKEY_SLOT_COUNT];
+                for idx in 0..GLOBAL_HOTKEY_SLOT_COUNT {
                     if let Some(spec) = unpack_ll_slot(LL_SLOTS[idx].load(Ordering::Relaxed)) {
                         if spec.vk == vk {
                             any_vk_match = true;
@@ -1478,7 +1537,7 @@ mod win32_impl {
                     let target_msg = LL_TARGET_MSG.load(Ordering::Acquire);
 
                     if target_hwnd_raw != 0 && target_msg != 0 {
-                        for idx in 0..3 {
+                        for idx in 0..GLOBAL_HOTKEY_SLOT_COUNT {
                             if let Some(spec) = unpacked[idx] {
                                 if matches_hotkey_event(vk, live_mods, spec) {
                                     let was_held = LL_HELD[idx].swap(true, Ordering::AcqRel);
@@ -1542,7 +1601,7 @@ mod win32_impl {
             &mut self,
             target_hwnd: HWND,
             fallback_msg: u32,
-            slots: [Option<HotkeySlotSpec>; 3],
+            slots: [Option<HotkeySlotSpec>; GLOBAL_HOTKEY_SLOT_COUNT],
         ) -> Result<(), u32> {
             let any_active = slots.iter().any(|s| s.is_some_and(|b| b.is_bound()));
             if !any_active || target_hwnd.0.is_null() {
@@ -1632,7 +1691,7 @@ mod win32_impl {
         fn clear_globals(&self) {
             LL_TARGET_HWND.store(0, Ordering::Release);
             LL_TARGET_MSG.store(0, Ordering::Release);
-            for idx in 0..3 {
+            for idx in 0..GLOBAL_HOTKEY_SLOT_COUNT {
                 LL_SLOTS[idx].store(0, Ordering::Release);
                 LL_HELD[idx].store(false, Ordering::Release);
                 LL_LAST_FIRE_MS[idx].store(0, Ordering::Release);
@@ -1964,14 +2023,14 @@ mod tests {
 
     #[test]
     fn hotkey_fallback_ladder_covers_norepeat_legacy_ll_hook_and_zero_false_positives() {
-        let specs = [
-            HotkeySlotSpec::new(1001, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'P' as u16),
-            HotkeySlotSpec::new(1002, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x27),
-            HotkeySlotSpec::new(1003, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x25),
-        ];
+        let mut specs = [HotkeySlotSpec::default(); GLOBAL_HOTKEY_SLOT_COUNT];
+        specs[0] = HotkeySlotSpec::new(1001, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'P' as u16);
+        specs[1] = HotkeySlotSpec::new(1002, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x27);
+        specs[2] = HotkeySlotSpec::new(1003, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x25);
+        specs[4] = HotkeySlotSpec::new(1005, HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x26);
 
         // 1. Slot 0 succeeds with MOD_NOREPEAT; Slot 1 rejects MOD_NOREPEAT (Win7/RDP) and succeeds
-        //    without it; Slot 2 is occupied natively -> LL hook fallback activates ONLY for Slot 2 -> ZERO conflicts!
+        //    without it; Slot 2 & 4 are occupied natively -> LL hook fallback activates ONLY for Slots 2 & 4 -> ZERO conflicts!
         let mut seen_ll_targets = None;
         let out = sync_hotkeys_with_fallback(
             true,
@@ -1987,7 +2046,7 @@ mod tests {
                         Ok(())
                     }
                 }
-                1003 => Err(1409), // ERROR_HOTKEY_ALREADY_REGISTERED
+                1003 | 1005 => Err(1409), // ERROR_HOTKEY_ALREADY_REGISTERED
                 _ => Err(1),
             },
             |targets| {
@@ -1995,18 +2054,22 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(
-            out.statuses,
-            [
-                HotkeySlotStatus::NativeNoRepeat,
-                HotkeySlotStatus::NativeLegacyDebounced,
-                HotkeySlotStatus::LowLevelHookFallback,
-            ]
-        );
+        let mut expected_statuses = [HotkeySlotStatus::Inactive; GLOBAL_HOTKEY_SLOT_COUNT];
+        expected_statuses[0] = HotkeySlotStatus::NativeNoRepeat;
+        expected_statuses[1] = HotkeySlotStatus::NativeLegacyDebounced;
+        expected_statuses[2] = HotkeySlotStatus::LowLevelHookFallback;
+        expected_statuses[4] = HotkeySlotStatus::LowLevelHookFallback;
+        assert_eq!(out.statuses, expected_statuses);
         assert!(out.ll_hook_active);
-        assert_eq!(out.conflicts(), [false, false, false]);
-        assert_eq!(out.fallback_active(), [false, false, true]);
-        assert_eq!(seen_ll_targets, Some([None, None, Some(specs[2])]));
+        assert_eq!(out.conflicts(), [false; GLOBAL_HOTKEY_SLOT_COUNT]);
+        let mut expected_fb = [false; GLOBAL_HOTKEY_SLOT_COUNT];
+        expected_fb[2] = true;
+        expected_fb[4] = true;
+        assert_eq!(out.fallback_active(), expected_fb);
+        let mut expected_ll = [None; GLOBAL_HOTKEY_SLOT_COUNT];
+        expected_ll[2] = Some(specs[2]);
+        expected_ll[4] = Some(specs[4]);
+        assert_eq!(seen_ll_targets, Some(expected_ll));
 
         // 2. When ALL slots succeed natively, LL hook must be explicitly torn down (opt-in-on-fallback only!)
         let mut cleared_ll = false;
@@ -2017,14 +2080,14 @@ mod tests {
             || {},
             |_spec, _mods, _vk| Ok(()),
             |targets| {
-                cleared_ll = targets == [None, None, None];
+                cleared_ll = targets == [None; GLOBAL_HOTKEY_SLOT_COUNT];
                 Ok(())
             },
         );
         assert!(cleared_ll);
         assert!(!out_native.ll_hook_active);
-        assert_eq!(out_native.conflicts(), [false, false, false]);
-        assert_eq!(out_native.fallback_active(), [false, false, false]);
+        assert_eq!(out_native.conflicts(), [false; GLOBAL_HOTKEY_SLOT_COUNT]);
+        assert_eq!(out_native.fallback_active(), [false; GLOBAL_HOTKEY_SLOT_COUNT]);
 
         // 3. Only when BOTH RegisterHotKey AND LL fallback fail is conflict=true reported!
         let out_conflict = sync_hotkeys_with_fallback(
@@ -2036,8 +2099,10 @@ mod tests {
             |_targets| Err(5), // ERROR_ACCESS_DENIED
         );
         assert!(!out_conflict.ll_hook_active);
-        assert_eq!(out_conflict.conflicts(), [false, true, false]);
-        assert_eq!(out_conflict.fallback_active(), [false, false, false]);
+        let mut expected_conflicts = [false; GLOBAL_HOTKEY_SLOT_COUNT];
+        expected_conflicts[1] = true;
+        assert_eq!(out_conflict.conflicts(), expected_conflicts);
+        assert_eq!(out_conflict.fallback_active(), [false; GLOBAL_HOTKEY_SLOT_COUNT]);
 
         // 4. Disabled or recording tears down LL hook and reports all Inactive with zero conflicts
         let mut disabled_cleared_ll = false;
@@ -2048,12 +2113,15 @@ mod tests {
             || {},
             |_, _, _| panic!("must not register when disabled"),
             |targets| {
-                disabled_cleared_ll = targets == [None, None, None];
+                disabled_cleared_ll = targets == [None; GLOBAL_HOTKEY_SLOT_COUNT];
                 Ok(())
             },
         );
         assert!(disabled_cleared_ll);
-        assert_eq!(out_disabled.statuses, [HotkeySlotStatus::Inactive; 3]);
+        assert_eq!(
+            out_disabled.statuses,
+            [HotkeySlotStatus::Inactive; GLOBAL_HOTKEY_SLOT_COUNT]
+        );
     }
 
     #[test]

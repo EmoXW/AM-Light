@@ -3242,13 +3242,26 @@ impl AppUi {
     }
 
     pub fn handle_global_hotkey(&mut self, slot: GlobalHotkeySlot) -> bool {
-        if !self.settings.global_hotkeys_enabled || self.recording_global_hotkey.is_some() {
+        if !self.settings.global_hotkeys_enabled
+            || self.recording_global_hotkey.is_some()
+            || !self.settings.is_global_hotkey_slot_enabled(slot)
+        {
             return false;
         }
         match slot {
             GlobalHotkeySlot::PlayPause => self.execute_action(UiAction::TogglePlayPause),
             GlobalHotkeySlot::NextTrack => self.execute_action(UiAction::NextTrack),
             GlobalHotkeySlot::PrevTrack => self.execute_action(UiAction::PrevTrack),
+            GlobalHotkeySlot::RestartTrack => self.execute_action(UiAction::RestartCurrentTrack),
+            GlobalHotkeySlot::VolumeUp => self.execute_action(UiAction::AdjustVolumeStep(0.05)),
+            GlobalHotkeySlot::VolumeDown => self.execute_action(UiAction::AdjustVolumeStep(-0.05)),
+            GlobalHotkeySlot::ToggleMute => self.execute_action(UiAction::ToggleMute),
+            GlobalHotkeySlot::LikeCurrentTrack => self.execute_action(UiAction::LikeCurrentTrack),
+            GlobalHotkeySlot::ToggleWindow => self.execute_action(UiAction::ToggleMainWindowVisibility),
+            GlobalHotkeySlot::ToggleDesktopLyrics => self.execute_action(UiAction::ToggleDesktopLyrics),
+            GlobalHotkeySlot::ToggleDesktopLyricsLock => self.execute_action(UiAction::ToggleDesktopLyricsLocked),
+            GlobalHotkeySlot::ToggleMinimalMode => self.execute_action(UiAction::ToggleMinimalMode),
+            GlobalHotkeySlot::ToggleLyricsOverlay => self.execute_action(UiAction::ToggleLyricsOverlay),
         }
         true
     }

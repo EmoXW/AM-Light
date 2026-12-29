@@ -2942,8 +2942,8 @@ impl AppUi {
                 self.settings.global_hotkeys_enabled = !self.settings.global_hotkeys_enabled;
                 if !self.settings.global_hotkeys_enabled {
                     self.recording_global_hotkey = None;
-                    self.global_hotkey_conflicts = [false; 3];
-                    self.global_hotkey_fallback_active = [false; 3];
+                    self.global_hotkey_conflicts = [false; GlobalHotkeySlot::COUNT];
+                    self.global_hotkey_fallback_active = [false; GlobalHotkeySlot::COUNT];
                 }
                 if self.wake_hwnd != 0 {
                     self.save_settings();
@@ -2951,6 +2951,7 @@ impl AppUi {
                 }
             }
             UiAction::StartRecordGlobalHotkey(slot) => {
+                self.selected_global_hotkey = slot;
                 if self.recording_global_hotkey == Some(slot) {
                     self.recording_global_hotkey = None;
                 } else {
@@ -2962,16 +2963,140 @@ impl AppUi {
             }
             UiAction::ResetGlobalHotkeys => {
                 self.recording_global_hotkey = None;
-                self.global_hotkey_conflicts = [false; 3];
-                self.global_hotkey_fallback_active = [false; 3];
-                self.settings.global_hotkey_play_pause = GlobalHotkeyBinding::default_play_pause();
-                self.settings.global_hotkey_next = GlobalHotkeyBinding::default_next_track();
-                self.settings.global_hotkey_prev = GlobalHotkeyBinding::default_prev_track();
+                self.global_hotkey_conflicts = [false; GlobalHotkeySlot::COUNT];
+                self.global_hotkey_fallback_active = [false; GlobalHotkeySlot::COUNT];
+                self.selected_global_hotkey = GlobalHotkeySlot::PlayPause;
+                self.global_hotkey_editor_layer = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT;
+                self.settings.reset_global_hotkeys();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                     Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
                 }
                 self.set_banner("已恢复默认快捷键".to_string(), false);
+            }
+            UiAction::RestartCurrentTrack => {
+                self.smtc.position_sec = 0.0;
+                self.playhead_anchor_sec = 0.0;
+                self.playhead_anchor_inst = Instant::now();
+                self.lyrics_view.release_user_scroll_for_seek();
+                self.lyrics_view.animator.reset_word_clamps();
+                if self.bili_video_stage.open && self.is_playing_bilibili_track() {
+                    self.on_bili_video_seek_commit(0.0, None);
+                } else {
+                    self.control_player("seek", Some(0.0));
+                }
+            }
+            UiAction::AdjustVolumeStep(delta) => {
+                let cur = self
+                    .smtc
+                    .volume
+                    .unwrap_or(self.settings.playback_volume)
+                    .clamp(0.0, 1.0);
+                let next = (cur + delta).clamp(0.0, 1.0);
+                if next > 0.005 {
+                    self.last_nonzero_volume = next;
+                }
+                self.execute_action(UiAction::SetVolumeRatio(next));
+            }
+            UiAction::ToggleMute => {
+                let cur = self
+                    .smtc
+                    .volume
+                    .unwrap_or(self.settings.playback_volume)
+                    .clamp(0.0, 1.0);
+                if cur > 0.005 {
+                    self.last_nonzero_volume = cur;
+                    self.bili_video_stage.last_nonzero_volume = cur;
+                    self.execute_action(UiAction::SetVolumeRatio(0.0));
+                } else {
+                    let restore = self
+                        .last_nonzero_volume
+                        .max(self.bili_video_stage.last_nonzero_volume)
+                        .clamp(0.05, 1.0);
+                    self.execute_action(UiAction::SetVolumeRatio(restore));
+                }
+            }
+            UiAction::LikeCurrentTrack => {
+                self.toggle_like_current_track();
+            }
+            UiAction::ToggleMainWindowVisibility => {
+                if self.wake_hwnd != 0 {
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_TOGGLE_WINDOW);
+                }
+            }
+            UiAction::SelectGlobalHotkeySlot(slot) => {
+                self.selected_global_hotkey = slot;
+                if self.recording_global_hotkey.is_some() {
+                    self.recording_global_hotkey = None;
+                    if self.wake_hwnd != 0 {
+                        Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                    }
+                }
+                let mods = self.settings.global_hotkey_for(slot).modifiers;
+                let ca = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT;
+                let cas = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT;
+                if mods == ca || mods == cas {
+                    self.global_hotkey_editor_layer = mods;
+                }
+            }
+            UiAction::SetGlobalHotkeyEditorLayer(layer) => {
+                let ca = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT;
+                let cas = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT;
+                self.global_hotkey_editor_layer = if layer == cas { cas } else { ca };
+            }
+            UiAction::BindGlobalHotkeyFromKey {
+                slot,
+                modifiers,
+                vk,
+            } => {
+                if let Some(binding) = GlobalHotkeyBinding::from_capture(
+                    vk,
+                    (modifiers & HOTKEY_MOD_CONTROL) != 0,
+                    (modifiers & HOTKEY_MOD_ALT) != 0,
+                    (modifiers & HOTKEY_MOD_SHIFT) != 0,
+                    (modifiers & HOTKEY_MOD_WIN) != 0,
+                ) {
+                    for other in GlobalHotkeySlot::ALL {
+                        if other != slot && self.settings.global_hotkey_for(other) == binding {
+                            self.settings
+                                .set_global_hotkey_for(other, GlobalHotkeyBinding::unbound());
+                            self.global_hotkey_conflicts[other.index()] = false;
+                            self.global_hotkey_fallback_active[other.index()] = false;
+                        }
+                    }
+                    self.settings.set_global_hotkey_for(slot, binding);
+                    self.selected_global_hotkey = slot;
+                    self.recording_global_hotkey = None;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                        Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                    }
+                }
+            }
+            UiAction::ClearGlobalHotkey(slot) => {
+                self.settings
+                    .set_global_hotkey_for(slot, GlobalHotkeyBinding::unbound());
+                self.global_hotkey_conflicts[slot.index()] = false;
+                self.global_hotkey_fallback_active[slot.index()] = false;
+                if self.recording_global_hotkey == Some(slot) {
+                    self.recording_global_hotkey = None;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                }
+            }
+            UiAction::ToggleGlobalHotkeySlotEnabled(slot) => {
+                let next_on = !self.settings.is_global_hotkey_slot_enabled(slot);
+                self.settings.set_global_hotkey_slot_enabled(slot, next_on);
+                if !next_on {
+                    self.global_hotkey_conflicts[slot.index()] = false;
+                    self.global_hotkey_fallback_active[slot.index()] = false;
+                }
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_win_msg(self.wake_hwnd, WM_APP_SYNC_GLOBAL_HOTKEYS);
+                }
             }
             UiAction::ToggleAmExclusiveMode => {
                 let next_on = !self.settings.am_exclusive_enabled;
@@ -5592,18 +5717,7 @@ impl AppUi {
                 self.apply_repeat_mode(next);
             }
             UiAction::ToggleBiliMute => {
-                let cur = self
-                    .smtc
-                    .volume
-                    .unwrap_or(self.settings.playback_volume)
-                    .clamp(0.0, 1.0);
-                if cur > 0.005 {
-                    self.bili_video_stage.last_nonzero_volume = cur;
-                    self.execute_action(UiAction::SetVolumeRatio(0.0));
-                } else {
-                    let restore = self.bili_video_stage.last_nonzero_volume.clamp(0.05, 1.0);
-                    self.execute_action(UiAction::SetVolumeRatio(restore));
-                }
+                self.execute_action(UiAction::ToggleMute);
             }
             UiAction::ToggleBiliVideoFavorite => {
                 let bvid = self.bili_video_stage.active_bvid.clone();

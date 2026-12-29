@@ -84,6 +84,9 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Add click-to-enlarge modal for login QR codes with live status updates and `Esc` dismissal.
 - Automatically embed title, artist, album, cover art, and synced lyrics into downloaded audio (FLAC, MP3, M4A, OGG, Opus, WAV), with optional sidecar `.lrc` export.
 - Add "Write Audio Tags" to the local music context menu to fetch and embed missing cover art and lyrics for existing local files.
+- Replace the high-precision lyrics backdrop with a native Direct3D 11 three-pass renderer featuring double-slot crossfades, procedural mesh breathing warp, and 3-band audio reactivity (keeping Legacy mode as fallback).
+- Add a rounded frosted system tray context menu with cover art, track info, favorite toggle, playback controls, and desktop lyrics/lock/mini-window switches.
+- Expand global hotkeys to 13 actions with per-shortcut enable/disable toggles, an interactive visual keyboard editor, modifier layer switching, and one-click key assignment.
 
 ### Bug Fixes
 - Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.

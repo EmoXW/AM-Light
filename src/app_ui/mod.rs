@@ -78,6 +78,12 @@ pub const WM_APP_SYNC_GLOBAL_HOTKEYS: u32 = 0x8022;
 pub const WM_APP_GLOBAL_HOTKEY_FALLBACK: u32 = 0x8030;
 /// Open or focus the native Settings window.
 pub const WM_APP_SETTINGS_WINDOW: u32 = 0x8036;
+/// Toggle main window visibility between visible/focused and tray-hidden (global hotkey).
+pub const WM_APP_TRAY_TOGGLE_WINDOW: u32 = 0x8037;
+/// Dispatch a button click or hover repaint from the custom frosted tray popup window.
+pub const WM_APP_TRAY_POPUP_ACTION: u32 = 0x8038;
+/// Notify main window that the custom frosted tray popup window dismissed itself.
+pub const WM_APP_TRAY_POPUP_CLOSED: u32 = 0x8039;
 
 static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
@@ -1062,8 +1068,13 @@ pub struct AppUi {
     last_devices_refreshed_at: Option<Instant>,
     // Independent Win32 system-wide global media hotkeys (`WM_HOTKEY` / `WH_KEYBOARD_LL`) state
     pub recording_global_hotkey: Option<GlobalHotkeySlot>,
-    pub global_hotkey_conflicts: [bool; 3],
-    pub global_hotkey_fallback_active: [bool; 3],
+    pub global_hotkey_conflicts: [bool; GlobalHotkeySlot::COUNT],
+    pub global_hotkey_fallback_active: [bool; GlobalHotkeySlot::COUNT],
+    pub selected_global_hotkey: GlobalHotkeySlot,
+    pub global_hotkey_editor_layer: u32,
+    pub last_nonzero_volume: f64,
+    pub prev_lyr_open_visible: bool,
+    pub liked_track_ids_optimistic: std::collections::HashSet<String>,
     // NetEase Infinite Personal FM rolling deduplication & auto-refill state
     pub netease_personal_fm_active: bool,
     pub netease_personal_fm_seen_ids: std::collections::VecDeque<String>,

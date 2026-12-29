@@ -1512,6 +1512,8 @@ impl D2DRenderer {
                 audiolink_gpu_failed: false,
                 audiolink_shader_profile: initial_shader_profile,
                 audiolink_curved_stage_unavailable: false,
+                lyrics_backdrop_gpu: None,
+                lyrics_backdrop_gpu_failed: false,
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -1848,7 +1850,16 @@ impl D2DRenderer {
         if !self.hero_cache.contains_key(stem) && !self.thumb_cache.contains_key(stem) {
             return true;
         }
-        if self.lyrics_mesh_bmp.is_none() || self.lyrics_mesh_out_bmp.is_none() {
+        if self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision
+            && !self.lyrics_backdrop_gpu_failed
+        {
+            let Some(ref gpu) = self.lyrics_backdrop_gpu else {
+                return true;
+            };
+            if !gpu.has_transient_surfaces() || gpu.is_crossfading() {
+                return true;
+            }
+        } else if self.lyrics_mesh_bmp.is_none() || self.lyrics_mesh_out_bmp.is_none() {
             return true;
         }
         if self.mesh_last_art_stem != stem

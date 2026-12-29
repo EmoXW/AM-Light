@@ -2903,9 +2903,16 @@ impl D2DRenderer {
             || self.active_glow_slots.iter().any(|s| s.bitmap.is_some())
             || self.lyrics_mesh_bmp.is_some()
             || self.lyrics_mesh_out_bmp.is_some()
+            || self
+                .lyrics_backdrop_gpu
+                .as_ref()
+                .is_some_and(|g| g.has_transient_surfaces())
             || self.soft_content_slot.bitmap.is_some();
         if !had_any {
             return;
+        }
+        if let Some(ref mut gpu) = self.lyrics_backdrop_gpu {
+            gpu.release_transient_surfaces();
         }
         self.lyrics_bmp_track.clear();
         self.clear_lyrics_line_cache();

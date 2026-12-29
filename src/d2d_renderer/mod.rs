@@ -707,6 +707,8 @@ pub struct D2DRenderer {
     audiolink_gpu_failed: bool,
     audiolink_shader_profile: crate::viz_shader_cache::ShaderProfile,
     audiolink_curved_stage_unavailable: bool,
+    lyrics_backdrop_gpu: Option<crate::lyrics_backdrop_gpu::LyricsBackdropGpu>,
+    lyrics_backdrop_gpu_failed: bool,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,

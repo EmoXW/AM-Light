@@ -678,17 +678,22 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
             (dx - 144.0).abs() < 0.1 && (dy - 144.0).abs() < 0.1,
             "artwork aurora must restore 144 DPI, got ({dx}, {dy})"
         );
-        let mesh_bmp = renderer
-            .lyrics_mesh_bmp
-            .as_ref()
-            .expect("lyrics_mesh_bmp allocated");
-        assert_eq!(mesh_bmp.GetPixelSize().width, 384);
-        if renderer.supports_fp16_effects() {
-            assert_eq!(
-                mesh_bmp.GetPixelFormat().format,
-                DXGI_FORMAT_R16G16B16A16_FLOAT
-            );
-            assert!(renderer.mesh_dither_bmp.is_some());
+        if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
+            assert_eq!(gpu.blur_format(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            assert!(gpu.has_transient_surfaces());
+        } else {
+            let mesh_bmp = renderer
+                .lyrics_mesh_bmp
+                .as_ref()
+                .expect("lyrics_mesh_bmp allocated");
+            assert_eq!(mesh_bmp.GetPixelSize().width, 384);
+            if renderer.supports_fp16_effects() {
+                assert_eq!(
+                    mesh_bmp.GetPixelFormat().format,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                );
+                assert!(renderer.mesh_dither_bmp.is_some());
+            }
         }
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }
@@ -757,16 +762,21 @@ fn fp16_aurora_and_dither_pipeline_renders_cleanly_at_hidpi() {
         false,
     ));
     unsafe {
-        let fp16_bmp = renderer
-            .lyrics_mesh_bmp
-            .as_ref()
-            .expect("fp16 lyrics_mesh_bmp reallocated");
-        assert_eq!(fp16_bmp.GetPixelSize().width, 384);
-        if renderer.supports_fp16_effects() {
-            assert_eq!(
-                fp16_bmp.GetPixelFormat().format,
-                DXGI_FORMAT_R16G16B16A16_FLOAT
-            );
+        if let Some(ref gpu) = renderer.lyrics_backdrop_gpu {
+            assert_eq!(gpu.blur_format(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            assert!(gpu.has_transient_surfaces());
+        } else {
+            let fp16_bmp = renderer
+                .lyrics_mesh_bmp
+                .as_ref()
+                .expect("fp16 lyrics_mesh_bmp reallocated");
+            assert_eq!(fp16_bmp.GetPixelSize().width, 384);
+            if renderer.supports_fp16_effects() {
+                assert_eq!(
+                    fp16_bmp.GetPixelFormat().format,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                );
+            }
         }
         assert!(renderer.dc.EndDraw(None, None).is_ok());
     }

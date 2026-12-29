@@ -1635,6 +1635,14 @@ impl AppUi {
                 } else {
                     0.0
                 };
+                if is_playing_now && !self.settings.reduce_motion && lyr_open_t > 0.004 {
+                    let p = (self.smtc.position_sec as f32) * 2.8;
+                    self.latest_viz_snap.mid_energy = 0.20 + 0.16 * (p * 1.37 + 1.1).sin().abs();
+                    self.latest_viz_snap.high_energy = 0.18 + 0.18 * (p * 1.83 + 2.4).sin().abs();
+                } else {
+                    self.latest_viz_snap.mid_energy = 0.0;
+                    self.latest_viz_snap.high_energy = 0.0;
+                }
             }
 
             if is_playing_now && !self.settings.reduce_motion {
@@ -1710,7 +1718,20 @@ impl AppUi {
             }
         }
 
-        if lyr_open_t > 0.004 {
+        let cur_lyr_open = lyr_open_t > 0.004;
+        if cur_lyr_open && !self.prev_lyr_open_visible {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1u64, |d| d.as_nanos() as u64);
+            r.notify_lyrics_page_entered(seed);
+        }
+        self.prev_lyr_open_visible = cur_lyr_open;
+        if cur_lyr_open {
+            self.lyrics_view.audio_bands = [
+                self.latest_viz_snap.bass_energy,
+                self.latest_viz_snap.mid_energy,
+                self.latest_viz_snap.high_energy,
+            ];
             let pal = self
                 .smtc
                 .artwork_url

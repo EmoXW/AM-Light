@@ -1658,6 +1658,7 @@ pub struct LyricsViewState {
     cached_bmp_track_tag: String,
     cached_bmp_track_sig: (usize, u64, bool),
     pub mesh_phase: f32,
+    pub audio_bands: [f32; 3],
     pub smooth_palette: [Color; 4],
     pub cover_scale: f32,
     pub cover_vel: f32,
@@ -1814,6 +1815,7 @@ impl Default for LyricsViewState {
             cached_bmp_track_tag: String::new(),
             cached_bmp_track_sig: (0, 0, false),
             mesh_phase: 0.0,
+            audio_bands: [0.0; 3],
             smooth_palette: [
                 Color::rgb(122, 32, 62),
                 Color::rgb(36, 58, 118),
@@ -3125,7 +3127,16 @@ impl LyricsViewState {
         bass_energy: f32,
     ) -> bool {
         let (phase, palette, free) = (self.mesh_phase, &self.smooth_palette, self.music_free_blur);
-        let drew_mesh = r.draw_lyrics_artwork_mesh_bg(win_rect, artwork_key, phase, bass_energy, palette, free);
+        let bands = [bass_energy, self.audio_bands[1], self.audio_bands[2]];
+        let drew_mesh = r.draw_lyrics_artwork_mesh_bg_with_bands(
+            win_rect,
+            artwork_key,
+            phase,
+            bands,
+            palette,
+            free,
+            self.animator.reduce_motion,
+        );
         if !drew_mesh {
             r.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, free);
         }

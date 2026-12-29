@@ -311,16 +311,11 @@ impl AppUi {
     ) -> f32 {
         let is_light = Theme::is_light();
         let on = self.settings.global_hotkeys_enabled;
-        let h = NOTE_H
-            + if on {
-                44.0 * GlobalHotkeySlot::ALL.len() as f32 + 42.0
-            } else {
-                0.0
-            };
-        let mut ry = Self::draw_settings_card(r, cx, y, cw, "", h);
+        let top_h = NOTE_H;
+        let mut cy = Self::draw_settings_card(r, cx, y, cw, "", top_h);
         self.draw_settings_toggle_row(
             r,
-            RectF::new(cx, ry, cw, NOTE_H),
+            RectF::new(cx, cy, cw, NOTE_H),
             RowKind::First,
             SettingsToggleId::AudioGlobalHotkeys,
             "全局媒体快捷键",
@@ -328,152 +323,548 @@ impl AppUi {
             on,
             UiAction::ToggleGlobalHotkeys,
         );
-        ry += NOTE_H;
-        if on {
-            for slot in GlobalHotkeySlot::ALL {
-                let row_r = RectF::new(cx, ry, cw, 44.0);
-                let is_recording = self.recording_global_hotkey == Some(slot);
-                let has_conflict = self.global_hotkey_conflicts[slot.index()];
-                let is_compat_fallback =
-                    !has_conflict && self.global_hotkey_fallback_active[slot.index()];
-                let binding = self.settings.global_hotkey_for(slot);
+        cy = y + top_h + GROUP_GAP;
+        if !on {
+            return cy;
+        }
 
-                Self::draw_settings_row(r, row_r, RowKind::Dependent, slot.label());
-                let pill_w = 172.0f32.min((cw - 210.0).max(118.0));
-                let pill_r = RectF::new(cx + cw - 18.0 - pill_w, ry + 7.0, pill_w, 30.0);
+        let ca_mask = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT;
+        let cas_mask = HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT;
+        let layer = if self.global_hotkey_editor_layer == cas_mask {
+            cas_mask
+        } else {
+            ca_mask
+        };
+        let selected = self.selected_global_hotkey;
+        let recording = self.recording_global_hotkey;
+        let top_guard = self.settings_top_guard_y();
+        let accent = Theme::accent();
 
-                if has_conflict && !is_recording {
-                    r.draw_text(
-                        "已被占用",
-                        RectF::new(pill_r.x - 80.0, ry, 72.0, 44.0),
-                        11.4,
-                        500,
-                        Theme::signal_amber(),
-                        TextAlign::Right,
-                        true,
-                        false,
-                    );
-                } else if is_compat_fallback && !is_recording {
-                    let badge_w = 112.0f32.min((pill_r.x - (cx + 150.0) - 8.0).max(72.0));
-                    r.draw_text(
-                        "兼容模式",
-                        RectF::new(pill_r.x - 8.0 - badge_w, ry, badge_w, 44.0),
-                        11.4,
-                        500,
-                        Theme::signal_green(),
-                        TextAlign::Right,
-                        true,
-                        false,
-                    );
-                }
-                let pill_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
-                    && pill_r.contains(self.mouse_pos.0, self.mouse_pos.1);
-                let (pill_bg, pill_border, pill_fg) = if is_recording {
+        // 1. Interactive 4-row Visual Keyboard + Modifier Layer Segmented Switcher
+        let kb_pad_x = 12.0f32;
+        let kb_pad_y = 12.0f32;
+        let key_h = 40.0f32;
+        let key_gap = 4.0f32;
+        let seg_gap_top = 12.0f32;
+        let seg_h = 28.0f32;
+        let kb_card_h = kb_pad_y * 2.0 + key_h * 4.0 + key_gap * 3.0 + seg_gap_top + seg_h;
+        let kb_card_r = RectF::new(cx, cy, cw, kb_card_h);
+        r.fill_rounded_rect(kb_card_r, 14.0, Theme::card_surface());
+        r.stroke_rounded_rect_inset(kb_card_r, 14.0, Theme::card_border(), 1.0);
+
+        // Build lookup for keys bound on the currently viewed modifier layer
+        let mut layer_bindings: Vec<(u16, GlobalHotkeySlot, bool)> = Vec::new();
+        for slot in GlobalHotkeySlot::ALL {
+            let b = self.settings.global_hotkey_for(slot);
+            if b.is_bound() && b.modifiers == layer {
+                layer_bindings.push((b.vk, slot, self.settings.is_global_hotkey_slot_enabled(slot)));
+            }
+        }
+
+        // Exact 4-row layout matching reference visual keyboard: (label, weight, vk_or_mod)
+        // `vk == 0` marks non-bindable visual keys (Win/Menu/Fn); modifier bit in negative range handled via `mod_mask`.
+        #[derive(Clone, Copy)]
+        struct VKey {
+            label: &'static str,
+            w: f32,
+            vk: u16,
+            mod_bit: u32,
+        }
+        const fn k(label: &'static str, w: f32, vk: u16) -> VKey {
+            VKey { label, w, vk, mod_bit: 0 }
+        }
+        const fn km(label: &'static str, w: f32, mod_bit: u32) -> VKey {
+            VKey { label, w, vk: 0, mod_bit }
+        }
+        let rows: [&[VKey]; 4] = [
+            &[
+                k("Tab", 1.45, 0x09), k("Q", 1.0, b'Q' as u16), k("W", 1.0, b'W' as u16),
+                k("E", 1.0, b'E' as u16), k("R", 1.0, b'R' as u16), k("T", 1.0, b'T' as u16),
+                k("Y", 1.0, b'Y' as u16), k("U", 1.0, b'U' as u16), k("I", 1.0, b'I' as u16),
+                k("O", 1.0, b'O' as u16), k("P", 1.0, b'P' as u16), k("[", 1.0, 0xDB),
+                k("]", 1.0, 0xDD), k("\\", 1.45, 0xDC),
+            ],
+            &[
+                k("Caps", 1.75, 0), k("A", 1.0, b'A' as u16), k("S", 1.0, b'S' as u16),
+                k("D", 1.0, b'D' as u16), k("F", 1.0, b'F' as u16), k("G", 1.0, b'G' as u16),
+                k("H", 1.0, b'H' as u16), k("J", 1.0, b'J' as u16), k("K", 1.0, b'K' as u16),
+                k("L", 1.0, b'L' as u16), k(";", 1.0, 0xBA), k("'", 1.0, 0xDE),
+                k("Enter", 2.15, 0x0D),
+            ],
+            &[
+                km("Shift", 2.15, HOTKEY_MOD_SHIFT), k("Z", 1.0, b'Z' as u16), k("X", 1.0, b'X' as u16),
+                k("C", 1.0, b'C' as u16), k("V", 1.0, b'V' as u16), k("B", 1.0, b'B' as u16),
+                k("N", 1.0, b'N' as u16), k("M", 1.0, b'M' as u16), k(",", 1.0, 0xBC),
+                k(".", 1.0, 0xBE), k("/", 1.0, 0xBF), k("Fn", 0.92, 0),
+                k("↑", 0.98, 0x26), k("Del", 0.92, 0x2E),
+            ],
+            &[
+                km("Ctrl", 1.32, HOTKEY_MOD_CONTROL), km("Win", 1.15, HOTKEY_MOD_WIN),
+                km("Alt", 1.15, HOTKEY_MOD_ALT), k("Space", 5.55, 0x20),
+                km("Alt", 1.10, HOTKEY_MOD_ALT), k("Menu", 0.98, 0),
+                k("←", 0.95, 0x25), k("↓", 0.95, 0x28), k("→", 0.95, 0x27),
+            ],
+        ];
+
+        let avail_w = (cw - kb_pad_x * 2.0).max(200.0);
+        for (ri, row_keys) in rows.iter().enumerate() {
+            let total_weight: f32 = row_keys.iter().map(|kk| kk.w).sum();
+            let total_gaps = key_gap * (row_keys.len().saturating_sub(1) as f32);
+            let unit_w = ((avail_w - total_gaps) / total_weight).max(12.0);
+            let ky = cy + kb_pad_y + (ri as f32) * (key_h + key_gap);
+            let mut kx = cx + kb_pad_x;
+            for (ki, key) in row_keys.iter().enumerate() {
+                let kw = if ki + 1 == row_keys.len() {
+                    (cx + cw - kb_pad_x - kx).max(16.0)
+                } else {
+                    unit_w * key.w
+                };
+                let kr = RectF::new(kx, ky, kw, key_h);
+                let bound = if key.vk != 0 {
+                    layer_bindings.iter().find(|(bvk, _, _)| *bvk == key.vk).copied()
+                } else {
+                    None
+                };
+                let is_mod_active = key.mod_bit != 0 && (layer & key.mod_bit) != 0;
+                let is_selected_key = bound.is_some_and(|(_, s, _)| s == selected);
+                let is_hov = self.mouse_pos.1 >= top_guard && kr.contains(self.mouse_pos.0, self.mouse_pos.1);
+
+                let (bg, border, fg, sub_fg) = if let Some((_, _slot, slot_on)) = bound {
+                    if is_selected_key {
+                        let fill = if is_light {
+                            accent.with_alpha(0.18)
+                        } else {
+                            Color::rgba(204, 186, 152, 0.34)
+                        };
+                        (
+                            fill,
+                            if is_light { accent } else { Color::rgba(255, 255, 255, 0.90) },
+                            Theme::text_primary(),
+                            Theme::text_primary().with_alpha(0.88),
+                        )
+                    } else if !slot_on {
+                        let fill = if is_light {
+                            Color::rgba(190, 145, 70, 0.14)
+                        } else {
+                            Color::rgba(148, 112, 48, 0.28)
+                        };
+                        (
+                            fill,
+                            Color::rgba(196, 152, 74, if is_light { 0.40 } else { 0.34 }),
+                            if is_light { Color::rgb(138, 96, 28) } else { Color::rgba(235, 200, 128, 0.85) },
+                            if is_light { Color::rgb(138, 96, 28) } else { Color::rgba(235, 200, 128, 0.72) },
+                        )
+                    } else {
+                        let fill = if is_light {
+                            Color::rgba(120, 120, 130, if is_hov { 0.22 } else { 0.16 })
+                        } else {
+                            Color::rgba(214, 198, 166, if is_hov { 0.34 } else { 0.25 })
+                        };
+                        (
+                            fill,
+                            Theme::ink(if is_hov { 0.28 } else { 0.16 }),
+                            Theme::text_primary(),
+                            Theme::text_primary().with_alpha(0.80),
+                        )
+                    }
+                } else if is_mod_active {
                     (
-                        Theme::accent().with_alpha(if is_light { 0.14 } else { 0.22 }),
-                        Theme::accent().with_alpha(0.75),
-                        Theme::accent(),
-                    )
-                } else if has_conflict {
-                    (
-                        Theme::signal_amber().with_alpha(if is_light { 0.12 } else { 0.18 }),
-                        Theme::signal_amber().with_alpha(0.60),
-                        Theme::signal_amber(),
+                        Theme::ink(if is_light { 0.14 } else { 0.20 }),
+                        Theme::ink(0.18),
+                        Theme::text_primary(),
+                        Theme::text_muted(),
                     )
                 } else {
                     (
-                        Theme::ink(if pill_hov { 0.11 } else { 0.065 }),
-                        Theme::ink(if pill_hov { 0.20 } else { 0.12 }),
-                        if binding.is_bound() {
-                            Theme::text_primary()
-                        } else {
-                            Theme::text_muted()
-                        },
+                        Theme::ink(if is_hov && key.vk != 0 { 0.10 } else if is_light { 0.045 } else { 0.055 }),
+                        Theme::ink(if is_hov && key.vk != 0 { 0.20 } else { 0.09 }),
+                        if key.vk != 0 { Theme::text_primary().with_alpha(0.86) } else { Theme::text_muted() },
+                        Theme::text_muted(),
                     )
                 };
-                r.fill_rounded_rect(pill_r, 8.0, pill_bg);
-                if !is_light || is_recording || has_conflict {
-                    r.stroke_rounded_rect(pill_r, 8.0, pill_border, 1.0);
-                }
-                if is_recording {
-                    r.draw_text(
-                        "按下快捷键…",
-                        pill_r,
-                        12.0,
-                        500,
-                        pill_fg,
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                } else if !binding.is_bound() {
-                    r.draw_text(
-                        "未设置",
-                        pill_r,
-                        12.0,
-                        400,
-                        pill_fg,
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                } else {
-                    let label = binding.display_label();
-                    r.draw_mono_text(
-                        &label,
-                        pill_r,
-                        12.0,
-                        500,
-                        pill_fg,
-                        TextAlign::Center,
-                        true,
-                    );
-                }
-                self.hit_regions.push(HitRegion {
-                    rect: pill_r,
-                    action: UiAction::StartRecordGlobalHotkey(slot),
-                });
-                ry += 44.0;
-            }
 
-            Self::draw_ipad_divider(r, cx, cw, ry);
-            let any_conflict = self.global_hotkey_conflicts.iter().any(|&c| c);
-            let any_compat = !any_conflict
-                && self.global_hotkey_fallback_active.iter().any(|&c| c);
-            let hint_txt = if any_conflict {
-                "部分快捷键已被其他程序占用，请更换"
-            } else if any_compat {
-                "部分快捷键以兼容模式生效"
-            } else {
-                "Esc 取消，Backspace 清除"
-            };
-            r.draw_text(
-                hint_txt,
-                RectF::new(cx + 18.0, ry, (cw - 168.0).max(120.0), 42.0),
-                11.6,
-                400,
-                if any_conflict {
-                    Theme::signal_amber()
-                } else if any_compat {
-                    Theme::signal_green()
+                r.fill_rounded_rect(kr, 7.0, bg);
+                if !is_light || is_selected_key || bound.is_some() {
+                    r.stroke_rounded_rect_inset(kr, 7.0, border, if is_selected_key { 1.6 } else { 0.8 });
+                }
+
+                if let Some((_, slot, _)) = bound {
+                    let top_r = RectF::new(kr.x + 1.0, kr.y + 4.0, kr.w - 2.0, 16.0);
+                    let bot_r = RectF::new(kr.x + 1.0, kr.y + 20.0, kr.w - 2.0, 15.0);
+                    r.draw_text(key.label, top_r, 11.2, 600, fg, TextAlign::Center, true, false);
+                    r.draw_text(slot.short_label(), bot_r, 9.2, 500, sub_fg, TextAlign::Center, true, false);
                 } else {
-                    Theme::text_muted()
-                },
+                    r.draw_text(key.label, kr, 11.2, 500, fg, TextAlign::Center, true, false);
+                }
+
+                if key.vk != 0 {
+                    let action = if let Some(rec_slot) = recording {
+                        UiAction::BindGlobalHotkeyFromKey {
+                            slot: rec_slot,
+                            modifiers: layer,
+                            vk: key.vk,
+                        }
+                    } else if let Some((_, bound_slot, _)) = bound {
+                        if bound_slot == selected {
+                            UiAction::StartRecordGlobalHotkey(bound_slot)
+                        } else {
+                            UiAction::SelectGlobalHotkeySlot(bound_slot)
+                        }
+                    } else {
+                        UiAction::BindGlobalHotkeyFromKey {
+                            slot: selected,
+                            modifiers: layer,
+                            vk: key.vk,
+                        }
+                    };
+                    self.hit_regions.push(HitRegion { rect: kr, action });
+                }
+                kx += kw + key_gap;
+            }
+        }
+
+        // Modifier Layer Segmented Control (`Ctrl + Alt` | `Ctrl + Alt + Shift`)
+        let seg_y = cy + kb_pad_y + key_h * 4.0 + key_gap * 3.0 + seg_gap_top;
+        let seg_w = 248.0f32.min((cw - 24.0).max(180.0));
+        let seg_r = RectF::new(cx + (cw - seg_w) * 0.5, seg_y, seg_w, seg_h);
+        r.fill_rounded_rect(seg_r, seg_h * 0.5, Theme::ink(0.08));
+        let half_w = seg_w * 0.5;
+        for (i, (mask, lbl)) in [(ca_mask, "Ctrl + Alt"), (cas_mask, "Ctrl + Alt + Shift")].iter().enumerate() {
+            let item_r = RectF::new(seg_r.x + (i as f32) * half_w + 2.0, seg_r.y + 2.0, half_w - 4.0, seg_h - 4.0);
+            let active = layer == *mask;
+            if active {
+                r.fill_rounded_rect(
+                    item_r,
+                    (seg_h - 4.0) * 0.5,
+                    if is_light { Color::rgb(255, 255, 255) } else { Theme::ink(0.20) },
+                );
+            }
+            r.draw_text(
+                lbl,
+                item_r,
+                11.0,
+                if active { 600 } else { 500 },
+                if active { Theme::text_primary() } else { Theme::text_muted() },
+                TextAlign::Center,
+                true,
+                false,
+            );
+            self.hit_regions.push(HitRegion {
+                rect: item_r,
+                action: UiAction::SetGlobalHotkeyEditorLayer(*mask),
+            });
+        }
+        cy += kb_card_h + GROUP_GAP;
+
+        // 2. Selected Shortcut Inspector Bar
+        let sel_h = 52.0f32;
+        let sel_r = RectF::new(cx, cy, cw, sel_h);
+        r.fill_rounded_rect(sel_r, 12.0, Theme::card_surface());
+        r.stroke_rounded_rect_inset(sel_r, 12.0, Theme::card_border(), 1.0);
+
+        let sel_binding = self.settings.global_hotkey_for(selected);
+        let sel_enabled = self.settings.is_global_hotkey_slot_enabled(selected);
+        let sel_recording = recording == Some(selected);
+        let sel_lbl_txt = i18n::translate_ui_text(selected.label());
+        let sel_lbl_w = r.measure_single_line_text_width(&sel_lbl_txt, 13.0, 600).clamp(64.0, 148.0);
+        r.draw_text(
+            selected.label(),
+            RectF::new(cx + 16.0, cy, sel_lbl_w + 4.0, sel_h),
+            13.0,
+            600,
+            Theme::text_primary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+
+        let chip_start_x = cx + 26.0 + sel_lbl_w;
+        if sel_recording {
+            r.draw_text(
+                "按下组合键…",
+                RectF::new(chip_start_x, cy, 140.0, sel_h),
+                12.0,
+                500,
+                accent,
                 TextAlign::Left,
                 true,
                 false,
             );
-            let rst_w = Self::settings_button_width(r, "恢复默认");
+        } else if !sel_binding.is_bound() {
+            r.draw_text(
+                "未设置",
+                RectF::new(chip_start_x, cy, 120.0, sel_h),
+                12.0,
+                400,
+                Theme::text_muted(),
+                TextAlign::Left,
+                true,
+                false,
+            );
+        } else {
+            let parts = sel_binding.display_parts();
+            let mut px = chip_start_x;
+            for part in &parts {
+                let pw = (r.measure_single_line_text_width(part, 11.2, 500) + 14.0).max(26.0);
+                let pr = RectF::new(px, cy + (sel_h - 24.0) * 0.5, pw, 24.0);
+                r.fill_rounded_rect(pr, 6.0, Theme::ink(if is_light { 0.08 } else { 0.13 }));
+                if !is_light {
+                    r.stroke_rounded_rect_inset(pr, 6.0, Theme::ink(0.14), 0.75);
+                }
+                r.draw_mono_text(
+                    part,
+                    pr,
+                    11.2,
+                    500,
+                    if sel_enabled { Theme::text_primary() } else { Theme::text_muted() },
+                    TextAlign::Center,
+                    true,
+                );
+                px += pw + 5.0;
+            }
+        }
+
+        // Right-side controls: Clear (when bound) + Record/Cancel + Per-slot Enable Toggle
+        let toggle_row = RectF::new(cx + cw - 72.0, cy, 72.0, sel_h);
+        self.draw_ipad_switch(
+            r,
+            toggle_row,
+            SettingsToggleId::AudioGlobalHotkeySlot,
+            sel_enabled,
+            0.0,
+        );
+        self.hit_regions.push(HitRegion {
+            rect: RectF::new(cx + cw - 66.0, cy + 8.0, 56.0, sel_h - 16.0),
+            action: UiAction::ToggleGlobalHotkeySlotEnabled(selected),
+        });
+
+        let rec_lbl = if sel_recording { "取消录制" } else { "重新录制" };
+        let rec_w = Self::settings_button_width(r, rec_lbl);
+        let rec_r = RectF::new(cx + cw - 74.0 - rec_w, cy + (sel_h - 28.0) * 0.5, rec_w, 28.0);
+        self.draw_ipad_pill_btn(
+            r,
+            rec_r,
+            rec_lbl,
+            if sel_recording { Some(accent) } else { None },
+            false,
+            Some(UiAction::StartRecordGlobalHotkey(selected)),
+        );
+
+        if sel_binding.is_bound() && !sel_recording {
+            let clr_w = Self::settings_button_width(r, "清除");
+            let clr_r = RectF::new(rec_r.x - 8.0 - clr_w, cy + (sel_h - 28.0) * 0.5, clr_w, 28.0);
             self.draw_ipad_pill_btn(
                 r,
-                RectF::new(cx + cw - 18.0 - rst_w, ry + 7.0, rst_w, 28.0),
-                "恢复默认",
+                clr_r,
+                "清除",
                 None,
                 false,
-                Some(UiAction::ResetGlobalHotkeys),
+                Some(UiAction::ClearGlobalHotkey(selected)),
             );
         }
-        y + h + GROUP_GAP
+        cy += sel_h + GROUP_GAP;
+
+        // 3. Two-column "全部快捷键" Grid + Footer Reset Row
+        r.draw_text(
+            "全部快捷键",
+            RectF::new(cx + 6.0, cy, cw - 12.0, 22.0),
+            12.2,
+            600,
+            Theme::text_muted(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        cy += 26.0;
+
+        let cols = 2usize;
+        let gutter = 10.0f32;
+        let cell_w = ((cw - gutter) / (cols as f32)).max(160.0);
+        let cell_h = 42.0f32;
+        let row_gap = 6.0f32;
+        let row_count = GlobalHotkeySlot::ALL.len().div_ceil(cols);
+        for (idx, &slot) in GlobalHotkeySlot::ALL.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cell_x = cx + (col as f32) * (cell_w + gutter);
+            let cell_y = cy + (row as f32) * (cell_h + row_gap);
+            let cell_r = RectF::new(cell_x, cell_y, cell_w, cell_h);
+
+            let is_sel = slot == selected;
+            let is_hov = self.mouse_pos.1 >= top_guard && cell_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let slot_on = self.settings.is_global_hotkey_slot_enabled(slot);
+            let has_conflict = self.global_hotkey_conflicts[slot.index()];
+            let is_compat = !has_conflict && self.global_hotkey_fallback_active[slot.index()];
+            let binding = self.settings.global_hotkey_for(slot);
+
+            let cell_bg = if is_sel {
+                if is_light {
+                    Color::rgba(0, 0, 0, 0.09)
+                } else {
+                    Color::rgba(255, 255, 255, 0.14)
+                }
+            } else if is_hov {
+                Theme::ink(0.065)
+            } else {
+                Color::rgba(0, 0, 0, 0.0)
+            };
+            if cell_bg.a > 0.001 {
+                r.fill_rounded_rect(cell_r, 9.0, cell_bg);
+            }
+            if is_sel && !is_light {
+                r.stroke_rounded_rect_inset(cell_r, 9.0, Theme::ink(0.18), 0.9);
+            }
+
+            let label_txt = i18n::translate_ui_text(slot.label());
+            let mut label_w = r.measure_single_line_text_width(&label_txt, 12.2, if is_sel { 600 } else { 500 });
+            let max_lbl_w = (cell_w * 0.52).max(76.0);
+            if label_w > max_lbl_w {
+                label_w = max_lbl_w;
+            }
+            r.draw_text(
+                slot.label(),
+                RectF::new(cell_x + 12.0, cell_y, label_w + 4.0, cell_h),
+                12.2,
+                if is_sel { 600 } else { 500 },
+                if slot_on { Theme::text_primary() } else { Theme::text_muted() },
+                TextAlign::Left,
+                true,
+                false,
+            );
+
+            // Status marker next to label (`⊘` muted, amber dot conflict, green dot compat)
+            let badge_x = cell_x + 18.0 + label_w;
+            let badge_cy = cell_y + cell_h * 0.5;
+            if !slot_on {
+                r.stroke_circle(badge_x + 5.0, badge_cy, 5.2, Theme::text_muted(), 1.15);
+                r.draw_line(
+                    badge_x + 1.5,
+                    badge_cy + 3.5,
+                    badge_x + 8.5,
+                    badge_cy - 3.5,
+                    Theme::text_muted(),
+                    1.15,
+                );
+            } else if has_conflict {
+                r.fill_circle(badge_x + 4.0, badge_cy, 3.6, Theme::signal_amber());
+            } else if is_compat {
+                r.fill_circle(badge_x + 4.0, badge_cy, 3.6, Theme::signal_green());
+            }
+
+            // Right-aligned keycap chips
+            if recording == Some(slot) {
+                r.draw_text(
+                    "录制中…",
+                    RectF::new(cell_r.right() - 82.0, cell_y, 70.0, cell_h),
+                    11.2,
+                    500,
+                    accent,
+                    TextAlign::Right,
+                    true,
+                    false,
+                );
+            } else if !binding.is_bound() {
+                r.draw_text(
+                    "未设置",
+                    RectF::new(cell_r.right() - 74.0, cell_y, 62.0, cell_h),
+                    11.2,
+                    400,
+                    Theme::text_muted(),
+                    TextAlign::Right,
+                    true,
+                    false,
+                );
+            } else {
+                let parts = binding.display_parts();
+                let mut chip_widths: Vec<f32> = Vec::with_capacity(parts.len());
+                let mut total_w = 0.0f32;
+                for p in &parts {
+                    let w = (r.measure_single_line_text_width(p, 10.6, 500) + 10.0).max(20.0);
+                    chip_widths.push(w);
+                    total_w += w;
+                }
+                total_w += 3.0 * (parts.len().saturating_sub(1) as f32);
+                let mut px = cell_r.right() - 10.0 - total_w;
+                for (p, pw) in parts.iter().zip(chip_widths.iter()) {
+                    let pr = RectF::new(px, cell_y + (cell_h - 21.0) * 0.5, *pw, 21.0);
+                    let chip_bg = if is_light && is_sel {
+                        Color::rgba(255, 255, 255, 0.76)
+                    } else {
+                        Theme::ink(if is_light { 0.08 } else { 0.12 })
+                    };
+                    r.fill_rounded_rect(pr, 5.0, chip_bg);
+                    if !is_light {
+                        r.stroke_rounded_rect_inset(pr, 5.0, Theme::ink(0.14), 0.6);
+                    }
+                    r.draw_mono_text(
+                        p,
+                        pr,
+                        10.6,
+                        500,
+                        if slot_on { Theme::text_primary() } else { Theme::text_muted() },
+                        TextAlign::Center,
+                        true,
+                    );
+                    px += *pw + 3.0;
+                }
+            }
+
+            let action = if is_sel {
+                UiAction::StartRecordGlobalHotkey(slot)
+            } else {
+                UiAction::SelectGlobalHotkeySlot(slot)
+            };
+            self.hit_regions.push(HitRegion {
+                rect: cell_r,
+                action,
+            });
+        }
+        cy += (row_count as f32) * (cell_h + row_gap) + 8.0;
+
+        // Status hint + Reset footer row
+        let any_conflict = self.global_hotkey_conflicts.iter().any(|&c| c);
+        let any_compat = !any_conflict && self.global_hotkey_fallback_active.iter().any(|&c| c);
+        if any_conflict || any_compat {
+            let hint_txt = if any_conflict {
+                "部分快捷键已被其他程序占用，请更换"
+            } else {
+                "部分快捷键以兼容模式生效"
+            };
+            r.draw_text(
+                hint_txt,
+                RectF::new(cx + 6.0, cy, cw - 12.0, 22.0),
+                11.4,
+                500,
+                if any_conflict { Theme::signal_amber() } else { Theme::signal_green() },
+                TextAlign::Left,
+                true,
+                false,
+            );
+            cy += 24.0;
+        }
+
+        Self::draw_ipad_divider(r, cx, cw, cy);
+        cy += 6.0;
+        r.draw_text(
+            "恢复默认快捷键",
+            RectF::new(cx + 6.0, cy, (cw - 120.0).max(120.0), 34.0),
+            12.5,
+            500,
+            Theme::text_secondary(),
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let rst_w = Self::settings_button_width(r, "恢复");
+        self.draw_ipad_pill_btn(
+            r,
+            RectF::new(cx + cw - 6.0 - rst_w, cy + 3.0, rst_w, 28.0),
+            "恢复",
+            None,
+            false,
+            Some(UiAction::ResetGlobalHotkeys),
+        );
+        cy + 44.0
     }
 
     /// The row's value; empty while it is being edited, as the field is then drawn over it.

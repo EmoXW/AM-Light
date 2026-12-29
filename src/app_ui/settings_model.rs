@@ -430,16 +430,43 @@ pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
 pub const HOTKEY_MOD_SHIFT: u32 = 0x0004;
 pub const HOTKEY_MOD_WIN: u32 = 0x0008;
 
-/// Target transport action slot for system-wide Win32 global media hotkeys (`WM_HOTKEY`).
+/// Target action slot for system-wide Win32 global hotkeys (`WM_HOTKEY` / `WH_KEYBOARD_LL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GlobalHotkeySlot {
     PlayPause,
     NextTrack,
     PrevTrack,
+    RestartTrack,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    LikeCurrentTrack,
+    ToggleWindow,
+    ToggleDesktopLyrics,
+    ToggleDesktopLyricsLock,
+    ToggleMinimalMode,
+    ToggleLyricsOverlay,
 }
 
+const _: () = assert!(GlobalHotkeySlot::COUNT == crate::win_compat::GLOBAL_HOTKEY_SLOT_COUNT);
+
 impl GlobalHotkeySlot {
-    pub const ALL: [Self; 3] = [Self::PlayPause, Self::NextTrack, Self::PrevTrack];
+    pub const COUNT: usize = 13;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::PlayPause,
+        Self::NextTrack,
+        Self::PrevTrack,
+        Self::RestartTrack,
+        Self::VolumeUp,
+        Self::VolumeDown,
+        Self::ToggleMute,
+        Self::LikeCurrentTrack,
+        Self::ToggleWindow,
+        Self::ToggleDesktopLyrics,
+        Self::ToggleDesktopLyricsLock,
+        Self::ToggleMinimalMode,
+        Self::ToggleLyricsOverlay,
+    ];
 
     #[inline]
     pub const fn win32_id(self) -> i32 {
@@ -447,6 +474,16 @@ impl GlobalHotkeySlot {
             Self::PlayPause => 1001,
             Self::NextTrack => 1002,
             Self::PrevTrack => 1003,
+            Self::RestartTrack => 1004,
+            Self::VolumeUp => 1005,
+            Self::VolumeDown => 1006,
+            Self::ToggleMute => 1007,
+            Self::LikeCurrentTrack => 1008,
+            Self::ToggleWindow => 1009,
+            Self::ToggleDesktopLyrics => 1010,
+            Self::ToggleDesktopLyricsLock => 1011,
+            Self::ToggleMinimalMode => 1012,
+            Self::ToggleLyricsOverlay => 1013,
         }
     }
 
@@ -456,6 +493,16 @@ impl GlobalHotkeySlot {
             1001 => Some(Self::PlayPause),
             1002 => Some(Self::NextTrack),
             1003 => Some(Self::PrevTrack),
+            1004 => Some(Self::RestartTrack),
+            1005 => Some(Self::VolumeUp),
+            1006 => Some(Self::VolumeDown),
+            1007 => Some(Self::ToggleMute),
+            1008 => Some(Self::LikeCurrentTrack),
+            1009 => Some(Self::ToggleWindow),
+            1010 => Some(Self::ToggleDesktopLyrics),
+            1011 => Some(Self::ToggleDesktopLyricsLock),
+            1012 => Some(Self::ToggleMinimalMode),
+            1013 => Some(Self::ToggleLyricsOverlay),
             _ => None,
         }
     }
@@ -466,6 +513,16 @@ impl GlobalHotkeySlot {
             Self::PlayPause => 0,
             Self::NextTrack => 1,
             Self::PrevTrack => 2,
+            Self::RestartTrack => 3,
+            Self::VolumeUp => 4,
+            Self::VolumeDown => 5,
+            Self::ToggleMute => 6,
+            Self::LikeCurrentTrack => 7,
+            Self::ToggleWindow => 8,
+            Self::ToggleDesktopLyrics => 9,
+            Self::ToggleDesktopLyricsLock => 10,
+            Self::ToggleMinimalMode => 11,
+            Self::ToggleLyricsOverlay => 12,
         }
     }
 
@@ -475,6 +532,55 @@ impl GlobalHotkeySlot {
             Self::PlayPause => "播放 / 暂停",
             Self::NextTrack => "下一首",
             Self::PrevTrack => "上一首",
+            Self::RestartTrack => "再听一遍",
+            Self::VolumeUp => "音量 +",
+            Self::VolumeDown => "音量 -",
+            Self::ToggleMute => "静音/取消静音",
+            Self::LikeCurrentTrack => "喜欢当前歌曲",
+            Self::ToggleWindow => "显示/隐藏窗口",
+            Self::ToggleDesktopLyrics => "桌面歌词 开/关",
+            Self::ToggleDesktopLyricsLock => "桌面歌词 锁定/解锁",
+            Self::ToggleMinimalMode => "迷你窗口 开/关",
+            Self::ToggleLyricsOverlay => "歌词页 开/关",
+        }
+    }
+
+    /// Compact keycap annotation displayed inside the Visual Keyboard Editor.
+    #[inline]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::PlayPause => "播放",
+            Self::NextTrack => "下一首",
+            Self::PrevTrack => "上一首",
+            Self::RestartTrack => "重播",
+            Self::VolumeUp => "音量+",
+            Self::VolumeDown => "音量-",
+            Self::ToggleMute => "静音",
+            Self::LikeCurrentTrack => "喜欢",
+            Self::ToggleWindow => "窗口",
+            Self::ToggleDesktopLyrics => "歌词",
+            Self::ToggleDesktopLyricsLock => "锁词",
+            Self::ToggleMinimalMode => "迷你",
+            Self::ToggleLyricsOverlay => "全屏词",
+        }
+    }
+
+    #[inline]
+    pub const fn default_binding(self) -> GlobalHotkeyBinding {
+        match self {
+            Self::PlayPause => GlobalHotkeyBinding::default_play_pause(),
+            Self::NextTrack => GlobalHotkeyBinding::default_next_track(),
+            Self::PrevTrack => GlobalHotkeyBinding::default_prev_track(),
+            Self::RestartTrack => GlobalHotkeyBinding::unbound(),
+            Self::VolumeUp => GlobalHotkeyBinding::default_volume_up(),
+            Self::VolumeDown => GlobalHotkeyBinding::default_volume_down(),
+            Self::ToggleMute => GlobalHotkeyBinding::default_toggle_mute(),
+            Self::LikeCurrentTrack => GlobalHotkeyBinding::default_like_track(),
+            Self::ToggleWindow => GlobalHotkeyBinding::default_toggle_window(),
+            Self::ToggleDesktopLyrics => GlobalHotkeyBinding::default_toggle_desktop_lyrics(),
+            Self::ToggleDesktopLyricsLock => GlobalHotkeyBinding::default_toggle_desktop_lyrics_lock(),
+            Self::ToggleMinimalMode => GlobalHotkeyBinding::unbound(),
+            Self::ToggleLyricsOverlay => GlobalHotkeyBinding::unbound(),
         }
     }
 }
@@ -521,6 +627,43 @@ impl GlobalHotkeyBinding {
     pub const fn default_prev_track() -> Self {
         // VK_LEFT = 0x25
         Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x25)
+    }
+
+    #[inline]
+    pub const fn default_volume_up() -> Self {
+        // VK_UP = 0x26
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x26)
+    }
+
+    #[inline]
+    pub const fn default_volume_down() -> Self {
+        // VK_DOWN = 0x28
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, 0x28)
+    }
+
+    #[inline]
+    pub const fn default_toggle_mute() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT, b'M' as u16)
+    }
+
+    #[inline]
+    pub const fn default_like_track() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'V' as u16)
+    }
+
+    #[inline]
+    pub const fn default_toggle_window() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'M' as u16)
+    }
+
+    #[inline]
+    pub const fn default_toggle_desktop_lyrics() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT, b'D' as u16)
+    }
+
+    #[inline]
+    pub const fn default_toggle_desktop_lyrics_lock() -> Self {
+        Self::new(HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT, b'K' as u16)
     }
 
     #[inline]
@@ -619,9 +762,9 @@ impl GlobalHotkeyBinding {
         }
     }
 
-    pub fn display_label(self) -> String {
+    pub fn display_parts(self) -> Vec<String> {
         if self.vk == 0 {
-            return "未设置".to_string();
+            return Vec::new();
         }
         let mut parts: Vec<String> = Vec::with_capacity(5);
         if (self.modifiers & HOTKEY_MOD_CONTROL) != 0 {
@@ -637,7 +780,16 @@ impl GlobalHotkeyBinding {
             parts.push("Win".to_string());
         }
         parts.push(Self::vk_label(self.vk));
-        parts.join(" + ")
+        parts
+    }
+
+    pub fn display_label(self) -> String {
+        let parts = self.display_parts();
+        if parts.is_empty() {
+            "未设置".to_string()
+        } else {
+            parts.join(" + ")
+        }
     }
 }
 
@@ -651,6 +803,34 @@ pub(in crate::app_ui) fn default_global_hotkey_next() -> GlobalHotkeyBinding {
 
 pub(in crate::app_ui) fn default_global_hotkey_prev() -> GlobalHotkeyBinding {
     GlobalHotkeyBinding::default_prev_track()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_volume_up() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_volume_up()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_volume_down() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_volume_down()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_toggle_mute() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_toggle_mute()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_like_track() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_like_track()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_toggle_window() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_toggle_window()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_toggle_desktop_lyrics() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_toggle_desktop_lyrics()
+}
+
+pub(in crate::app_ui) fn default_global_hotkey_toggle_desktop_lyrics_lock() -> GlobalHotkeyBinding {
+    GlobalHotkeyBinding::default_toggle_desktop_lyrics_lock()
 }
 
 pub(in crate::app_ui) const CUSTOM_BG_SWATCHES: [([u8; 3], &str); 8] = [
@@ -1188,6 +1368,29 @@ pub struct AppSettings {
     /// System-wide global Previous Track hotkey binding (default `Ctrl + Alt + ←`).
     #[serde(default = "default_global_hotkey_prev")]
     pub global_hotkey_prev: GlobalHotkeyBinding,
+    #[serde(default)]
+    pub global_hotkey_restart_track: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_volume_up")]
+    pub global_hotkey_volume_up: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_volume_down")]
+    pub global_hotkey_volume_down: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_toggle_mute")]
+    pub global_hotkey_toggle_mute: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_like_track")]
+    pub global_hotkey_like_track: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_toggle_window")]
+    pub global_hotkey_toggle_window: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_toggle_desktop_lyrics")]
+    pub global_hotkey_toggle_desktop_lyrics: GlobalHotkeyBinding,
+    #[serde(default = "default_global_hotkey_toggle_desktop_lyrics_lock")]
+    pub global_hotkey_toggle_desktop_lyrics_lock: GlobalHotkeyBinding,
+    #[serde(default)]
+    pub global_hotkey_toggle_minimal_mode: GlobalHotkeyBinding,
+    #[serde(default)]
+    pub global_hotkey_toggle_lyrics_overlay: GlobalHotkeyBinding,
+    /// Individually muted global hotkey slots (preserves keybinding without registering it).
+    #[serde(default)]
+    pub global_hotkey_disabled: Vec<GlobalHotkeySlot>,
     /// Enable independent always-on-top floating desktop lyrics overlay window.
     #[serde(default)]
     pub desktop_lyrics_enabled: bool,
@@ -1556,6 +1759,17 @@ impl Default for AppSettings {
             global_hotkey_play_pause: default_global_hotkey_play_pause(),
             global_hotkey_next: default_global_hotkey_next(),
             global_hotkey_prev: default_global_hotkey_prev(),
+            global_hotkey_restart_track: GlobalHotkeyBinding::unbound(),
+            global_hotkey_volume_up: default_global_hotkey_volume_up(),
+            global_hotkey_volume_down: default_global_hotkey_volume_down(),
+            global_hotkey_toggle_mute: default_global_hotkey_toggle_mute(),
+            global_hotkey_like_track: default_global_hotkey_like_track(),
+            global_hotkey_toggle_window: default_global_hotkey_toggle_window(),
+            global_hotkey_toggle_desktop_lyrics: default_global_hotkey_toggle_desktop_lyrics(),
+            global_hotkey_toggle_desktop_lyrics_lock: default_global_hotkey_toggle_desktop_lyrics_lock(),
+            global_hotkey_toggle_minimal_mode: GlobalHotkeyBinding::unbound(),
+            global_hotkey_toggle_lyrics_overlay: GlobalHotkeyBinding::unbound(),
+            global_hotkey_disabled: Vec::new(),
             desktop_lyrics_enabled: false,
             desktop_lyrics_locked: false,
             desktop_lyrics_pos: None,
@@ -1799,6 +2013,16 @@ impl AppSettings {
             GlobalHotkeySlot::PlayPause => self.global_hotkey_play_pause,
             GlobalHotkeySlot::NextTrack => self.global_hotkey_next,
             GlobalHotkeySlot::PrevTrack => self.global_hotkey_prev,
+            GlobalHotkeySlot::RestartTrack => self.global_hotkey_restart_track,
+            GlobalHotkeySlot::VolumeUp => self.global_hotkey_volume_up,
+            GlobalHotkeySlot::VolumeDown => self.global_hotkey_volume_down,
+            GlobalHotkeySlot::ToggleMute => self.global_hotkey_toggle_mute,
+            GlobalHotkeySlot::LikeCurrentTrack => self.global_hotkey_like_track,
+            GlobalHotkeySlot::ToggleWindow => self.global_hotkey_toggle_window,
+            GlobalHotkeySlot::ToggleDesktopLyrics => self.global_hotkey_toggle_desktop_lyrics,
+            GlobalHotkeySlot::ToggleDesktopLyricsLock => self.global_hotkey_toggle_desktop_lyrics_lock,
+            GlobalHotkeySlot::ToggleMinimalMode => self.global_hotkey_toggle_minimal_mode,
+            GlobalHotkeySlot::ToggleLyricsOverlay => self.global_hotkey_toggle_lyrics_overlay,
         }
     }
 
@@ -1812,16 +2036,65 @@ impl AppSettings {
             GlobalHotkeySlot::PlayPause => self.global_hotkey_play_pause = binding,
             GlobalHotkeySlot::NextTrack => self.global_hotkey_next = binding,
             GlobalHotkeySlot::PrevTrack => self.global_hotkey_prev = binding,
+            GlobalHotkeySlot::RestartTrack => self.global_hotkey_restart_track = binding,
+            GlobalHotkeySlot::VolumeUp => self.global_hotkey_volume_up = binding,
+            GlobalHotkeySlot::VolumeDown => self.global_hotkey_volume_down = binding,
+            GlobalHotkeySlot::ToggleMute => self.global_hotkey_toggle_mute = binding,
+            GlobalHotkeySlot::LikeCurrentTrack => self.global_hotkey_like_track = binding,
+            GlobalHotkeySlot::ToggleWindow => self.global_hotkey_toggle_window = binding,
+            GlobalHotkeySlot::ToggleDesktopLyrics => self.global_hotkey_toggle_desktop_lyrics = binding,
+            GlobalHotkeySlot::ToggleDesktopLyricsLock => self.global_hotkey_toggle_desktop_lyrics_lock = binding,
+            GlobalHotkeySlot::ToggleMinimalMode => self.global_hotkey_toggle_minimal_mode = binding,
+            GlobalHotkeySlot::ToggleLyricsOverlay => self.global_hotkey_toggle_lyrics_overlay = binding,
         }
     }
 
     #[inline]
-    pub fn all_global_hotkeys(&self) -> [GlobalHotkeyBinding; 3] {
+    pub fn all_global_hotkeys(&self) -> [GlobalHotkeyBinding; GlobalHotkeySlot::COUNT] {
         [
             self.global_hotkey_play_pause,
             self.global_hotkey_next,
             self.global_hotkey_prev,
+            self.global_hotkey_restart_track,
+            self.global_hotkey_volume_up,
+            self.global_hotkey_volume_down,
+            self.global_hotkey_toggle_mute,
+            self.global_hotkey_like_track,
+            self.global_hotkey_toggle_window,
+            self.global_hotkey_toggle_desktop_lyrics,
+            self.global_hotkey_toggle_desktop_lyrics_lock,
+            self.global_hotkey_toggle_minimal_mode,
+            self.global_hotkey_toggle_lyrics_overlay,
         ]
+    }
+
+    #[inline]
+    pub fn is_global_hotkey_slot_enabled(&self, slot: GlobalHotkeySlot) -> bool {
+        !self.global_hotkey_disabled.contains(&slot)
+    }
+
+    pub fn set_global_hotkey_slot_enabled(&mut self, slot: GlobalHotkeySlot, enabled: bool) {
+        if enabled {
+            self.global_hotkey_disabled.retain(|&s| s != slot);
+        } else if !self.global_hotkey_disabled.contains(&slot) {
+            self.global_hotkey_disabled.push(slot);
+        }
+    }
+
+    /// Returns active bindings for OS registration (unbound for individually muted slots).
+    pub fn effective_global_hotkeys(&self) -> [GlobalHotkeyBinding; GlobalHotkeySlot::COUNT] {
+        let mut out = self.all_global_hotkeys();
+        for &slot in &self.global_hotkey_disabled {
+            out[slot.index()] = GlobalHotkeyBinding::unbound();
+        }
+        out
+    }
+
+    pub fn reset_global_hotkeys(&mut self) {
+        for slot in GlobalHotkeySlot::ALL {
+            self.set_global_hotkey_for(slot, slot.default_binding());
+        }
+        self.global_hotkey_disabled.clear();
     }
 }
 
