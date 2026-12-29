@@ -1346,6 +1346,352 @@ impl AppUi {
         });
     }
 
+    pub(in crate::app_ui) fn is_owned_netease_playlist(&self, id: &str) -> bool {
+        self.sidebar_playlists
+            .iter()
+            .any(|p| p.id == id && !Self::is_netease_subscribed_playlist_card(p))
+    }
+
+    pub(in crate::app_ui) fn is_foreign_am_track_id(id: &str) -> bool {
+        id.starts_with("ne:")
+            || id.starts_with("qq:")
+            || id.starts_with("kg:")
+            || id.starts_with("bili:")
+            || id.starts_with("sp:")
+            || id.starts_with("local:")
+            || id.starts_with("webdav:")
+            || id.starts_with("subsonic:")
+            || id.starts_with(crate::custom_sources::CUSTOM_TRACK_ID_PREFIX)
+            || id.starts_with(am_import::AM_PENDING_ID_PREFIX)
+    }
+
+    fn is_local_like_track_id(id: &str) -> bool {
+        id.starts_with("local:") || id.starts_with("webdav:") || id.starts_with("subsonic:")
+    }
+
+    fn is_netease_track_id(id: &str) -> bool {
+        id.starts_with("ne:")
+            || (!id.is_empty() && !id.contains(':') && id.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    pub(in crate::app_ui) fn can_remove_track_from_playlist(
+        &self,
+        playlist_kind: &str,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> bool {
+        let tid = track_id.trim();
+        if tid.is_empty() || Self::is_local_like_track_id(tid) {
+            return false;
+        }
+        match playlist_kind {
+            "ne-liked" => {
+                !self.settings.netease_cookie.trim().is_empty() && Self::is_netease_track_id(tid)
+            }
+            "ne-playlist" => {
+                if self.settings.netease_cookie.trim().is_empty()
+                    || !Self::is_netease_track_id(tid)
+                {
+                    return false;
+                }
+                playlist_id == "liked" || self.is_owned_netease_playlist(playlist_id)
+            }
+            "qq-liked" => {
+                !self.settings.qq_cookie.trim().is_empty() && !qq_api::is_qq_foreign_track_id(tid)
+            }
+            "qq-playlist" => {
+                if self.settings.qq_cookie.trim().is_empty()
+                    || qq_api::is_qq_foreign_track_id(tid)
+                {
+                    return false;
+                }
+                if playlist_id == "liked" || playlist_id == "201" {
+                    return true;
+                }
+                playlist_id.trim().parse::<u64>().is_ok_and(|n| n > 0)
+                    && self
+                        .sidebar_playlists
+                        .iter()
+                        .any(|p| p.id == playlist_id && p.badge.as_deref() != Some("收藏歌单"))
+            }
+            "bili-fav" => !self.settings.bili_cookie.trim().is_empty() && !playlist_id.trim().is_empty(),
+            "bili-toview" => !self.settings.bili_cookie.trim().is_empty(),
+            "sp-liked" => {
+                (!self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session())
+                    && tid.starts_with("sp:")
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::app_ui) fn can_remove_song_from_library(&self, track_id: &str) -> bool {
+        let tid = track_id.trim();
+        if tid.is_empty() || Self::is_local_like_track_id(tid) {
+            return false;
+        }
+        let in_lib_view_or_cache =
+            self.route == PageRoute::LibSongs || self.lib_songs.iter().any(|t| t.id == tid);
+        match self.settings.playback_backend {
+            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                !self.settings.user_token.trim().is_empty()
+                    && !Self::is_foreign_am_track_id(tid)
+                    && (tid.starts_with("i.") || in_lib_view_or_cache)
+            }
+            PlaybackBackend::NetEase => {
+                !self.settings.netease_cookie.trim().is_empty()
+                    && Self::is_netease_track_id(tid)
+                    && in_lib_view_or_cache
+            }
+            PlaybackBackend::QQMusic => {
+                !self.settings.qq_cookie.trim().is_empty()
+                    && !qq_api::is_qq_foreign_track_id(tid)
+                    && in_lib_view_or_cache
+            }
+            PlaybackBackend::Spotify => {
+                (!self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session())
+                    && tid.starts_with("sp:")
+                    && in_lib_view_or_cache
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::app_ui) fn can_remove_container_from_library(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> bool {
+        let cid = id.trim();
+        if cid.is_empty()
+            || local_media::is_user_playlist_id(cid)
+            || am_import::is_virtual_playlist_id(cid)
+            || matches!(
+                kind,
+                "ne-liked" | "qq-liked" | "sp-liked" | "bili-toview" | "bili-history"
+            )
+            || matches!(cid, "liked" | "201" | "sp-liked")
+        {
+            return false;
+        }
+        let in_saved_lists = || {
+            self.sidebar_playlists.iter().any(|p| p.id == cid)
+                || self
+                    .lib_cards
+                    .values()
+                    .any(|list| list.iter().any(|c| c.kind == kind && c.id == cid))
+                || (self.detail_is_subscribed == Some(true)
+                    && self
+                        .detail_data
+                        .as_ref()
+                        .is_some_and(|d| d.kind == kind && d.id == cid))
+        };
+        match kind {
+            "library-albums" | "library-playlists" => !self.settings.user_token.trim().is_empty(),
+            "albums" | "playlists" => {
+                self.settings.playback_backend.is_apple_music()
+                    && !self.settings.user_token.trim().is_empty()
+                    && (cid.starts_with("l.") || cid.starts_with("p."))
+            }
+            "ne-playlist" | "ne-album" | "ne-artist" => {
+                !self.settings.netease_cookie.trim().is_empty() && in_saved_lists()
+            }
+            "qq-playlist" => {
+                if self.settings.qq_cookie.trim().is_empty()
+                    || cid.parse::<u64>().ok().filter(|&n| n > 0).is_none()
+                {
+                    return false;
+                }
+                self.sidebar_playlists
+                    .iter()
+                    .any(|p| p.id == cid && p.badge.as_deref() == Some("收藏歌单"))
+                    || self.lib_cards.get("playlists").is_some_and(|list| {
+                        list.iter()
+                            .any(|c| c.kind == kind && c.id == cid && c.badge.as_deref() == Some("收藏歌单"))
+                    })
+                    || (self.detail_is_subscribed == Some(true)
+                        && self
+                            .detail_data
+                            .as_ref()
+                            .is_some_and(|d| d.kind == kind && d.id == cid))
+            }
+            "sp-album" | "sp-artist" | "sp-playlist" => {
+                (!self.settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session())
+                    && in_saved_lists()
+            }
+            _ => false,
+        }
+    }
+
+    pub(in crate::app_ui) fn remove_track_from_playlist_async(
+        &self,
+        playlist_id: String,
+        playlist_kind: String,
+        playlist_name: String,
+        track: AgentTrackInput,
+    ) {
+        let ne_cookie = self.settings.netease_cookie.clone();
+        let qq_cookie = self.settings.qq_cookie.clone();
+        let bili_cookie = self.settings.bili_cookie.clone();
+        let sp_tok = self.settings.spotify_token.trim().to_string();
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        let track_id = track.id.clone();
+        self.rt.spawn(async move {
+            let res: Result<(), String> = match playlist_kind.as_str() {
+                "ne-liked" => netease_api::set_song_liked(&track_id, false, &ne_cookie).await,
+                "ne-playlist" => {
+                    if playlist_id == "liked" {
+                        netease_api::set_song_liked(&track_id, false, &ne_cookie).await
+                    } else {
+                        netease_api::remove_tracks_from_playlist(
+                            &playlist_id,
+                            std::slice::from_ref(&track_id),
+                            &ne_cookie,
+                        )
+                        .await
+                    }
+                }
+                "qq-liked" => qq_api::like_or_unlike_song(&track_id, false, &qq_cookie)
+                    .await
+                    .map(|_| ()),
+                "qq-playlist" => {
+                    if playlist_id == "liked" || playlist_id == "201" {
+                        qq_api::like_or_unlike_song(&track_id, false, &qq_cookie)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        let tid = playlist_id.trim().parse::<u64>().unwrap_or(0);
+                        if tid == 0 {
+                            Err("无法从该歌单移除歌曲".to_string())
+                        } else {
+                            qq_api::add_or_remove_playlist_tracks(
+                                0,
+                                tid,
+                                std::slice::from_ref(&track_id),
+                                false,
+                                &qq_cookie,
+                            )
+                            .await
+                            .map(|_| ())
+                        }
+                    }
+                }
+                "bili-fav" => {
+                    bilibili_api::deal_favorite_video(
+                        &track_id,
+                        &[],
+                        std::slice::from_ref(&playlist_id),
+                        &bili_cookie,
+                    )
+                    .await
+                }
+                "bili-toview" => bilibili_api::delete_toview(&track_id, &bili_cookie).await,
+                "sp-liked" => spotify_api::set_track_liked(&track_id, false, &sp_tok).await,
+                _ => Err("当前平台暂不支持从播放列表移除此曲目".to_string()),
+            };
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(AsyncMsg::TrackRemovedFromPlaylist {
+                        playlist_id,
+                        track_id,
+                        playlist_name,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::BannerError(e));
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn remove_from_library_async(
+        &self,
+        kind: String,
+        id: String,
+        title: String,
+    ) {
+        let backend = if kind == "songs" {
+            self.settings.playback_backend
+        } else {
+            Self::infer_backend_for_container_kind(&kind, self.settings.playback_backend)
+        };
+        let utok = non_empty_opt(&self.settings.user_token);
+        let sf = self.settings.storefront.clone();
+        let ne_cookie = self.settings.netease_cookie.clone();
+        let qq_cookie = self.settings.qq_cookie.clone();
+        let sp_tok = self.settings.spotify_token.trim().to_string();
+        let owned_ne = kind == "ne-playlist" && self.is_owned_netease_playlist(&id);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let res: Result<(), String> = match backend {
+                PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
+                    am_api::remove_from_library(&kind, &id, utok, Some(sf)).await
+                }
+                PlaybackBackend::NetEase => match kind.as_str() {
+                    "songs" => netease_api::set_song_liked(&id, false, &ne_cookie).await,
+                    "ne-album" => netease_api::set_album_subscribed(&id, false, &ne_cookie).await,
+                    "ne-artist" => netease_api::set_artist_subscribed(&id, false, &ne_cookie).await,
+                    "ne-playlist" => {
+                        if owned_ne {
+                            netease_api::delete_playlist(&id, &ne_cookie).await
+                        } else {
+                            netease_api::set_playlist_subscribed(&id, false, &ne_cookie).await
+                        }
+                    }
+                    _ => Err("当前平台暂不支持从资料库移除此项目".to_string()),
+                },
+                PlaybackBackend::QQMusic => match kind.as_str() {
+                    "songs" => qq_api::like_or_unlike_song(&id, false, &qq_cookie)
+                        .await
+                        .map(|_| ()),
+                    "qq-playlist" => {
+                        let pid = id.trim().parse::<u64>().unwrap_or(0);
+                        if pid == 0 {
+                            Err("无效的 QQ 音乐歌单 ID".to_string())
+                        } else {
+                            qq_api::fav_or_unfav_playlist(pid, false, &qq_cookie)
+                                .await
+                                .map(|_| ())
+                        }
+                    }
+                    _ => Err("当前平台暂不支持从资料库移除此项目".to_string()),
+                },
+                PlaybackBackend::Spotify => match kind.as_str() {
+                    "songs" => spotify_api::set_track_liked(&id, false, &sp_tok).await,
+                    "sp-album" | "sp-artist" | "sp-playlist" => {
+                        let prefix = kind.trim_start_matches("sp-");
+                        let raw_id = id
+                            .strip_prefix("sp-album:")
+                            .or_else(|| id.strip_prefix("sp-artist:"))
+                            .or_else(|| id.strip_prefix("sp-playlist:"))
+                            .or_else(|| id.strip_prefix("sp:"))
+                            .unwrap_or(&id);
+                        spotify_api::set_saved(&format!("spotify:{prefix}:{raw_id}"), false, &sp_tok)
+                            .await
+                    }
+                    _ => Err("当前平台暂不支持从资料库移除此项目".to_string()),
+                },
+                _ => Err("当前平台暂不支持从资料库移除此项目".to_string()),
+            };
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(AsyncMsg::LibraryItemRemoved {
+                        backend,
+                        kind,
+                        id,
+                        title,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AsyncMsg::BannerError(e));
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
+    }
+
     pub(in crate::app_ui) fn open_confirm_prompt(&mut self, prompt: ConfirmPrompt) {
         self.forget_prompt_focus();
         self.confirm_prompt = Some(prompt);

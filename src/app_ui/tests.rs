@@ -24567,3 +24567,221 @@ fn am_home_cover_hover_no_flicker() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn remove_from_playlist_and_library_and_bili_qr_proof() {
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    Theme::reset_custom_palettes();
+    Theme::set_light_mode(false);
+    i18n::set_active_language(i18n::AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var("AM_LIGHT_PROOF_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.settings.netease_cookie = "MUSIC_U=test-cookie".to_string();
+    ui.settings.user_token = "test-am-user-token".to_string();
+
+    // 1. NetEase owned playlist track -> exposes RemoveTrackFromPlaylist
+    let ne_track = AgentTrackInput {
+        id: "ne:12345".to_string(),
+        name: "测试歌曲".to_string(),
+        artist_name: "测试艺人".to_string(),
+        album_name: "测试专辑".to_string(),
+        duration_sec: 180.0,
+        ..Default::default()
+    };
+    ui.sidebar_playlists = vec![MediaCardItem {
+        id: "987654".to_string(),
+        kind: "ne-playlist".to_string(),
+        title: "我的歌单".to_string(),
+        subtitle: "1 首".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: None,
+        track_input: None,
+    }];
+    ui.route = PageRoute::ContainerDetail {
+        kind: "ne-playlist".to_string(),
+        id: "987654".to_string(),
+        title_hint: "我的歌单".to_string(),
+    };
+    ui.detail_data = Some(ContainerDetailData {
+        id: "987654".to_string(),
+        kind: "ne-playlist".to_string(),
+        title: "我的歌单".to_string(),
+        subtitle: String::new(),
+        description: String::new(),
+        artwork_url: None,
+        motion_video_url: None,
+        tracks: vec![ne_track.clone()],
+        related_albums: Vec::new(),
+        release_sections: Vec::new(),
+    });
+    assert!(ui.can_remove_track_from_playlist("ne-playlist", "987654", "ne:12345"));
+    assert!(
+        !ui.can_remove_track_from_playlist("playlists", "p.123", "12345"),
+        "AM cloud playlist track delete has no public web DELETE endpoint"
+    );
+
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightRemoveAndBiliQr"));
+    r.resize(1280, 820, 1.0);
+    r.set_light_mode(false);
+    ui.context_menu = Some(ContextMenuState::new(
+        RectF::new(360.0, 260.0, 0.0, 0.0),
+        ContextMenuTarget::Track(ne_track.clone()),
+        false,
+    ));
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(
+            &h.action,
+            UiAction::RemoveTrackFromPlaylist { playlist_id, playlist_kind, track, .. }
+                if playlist_id == "987654" && playlist_kind == "ne-playlist" && track.id == "ne:12345"
+        )),
+        "expected RemoveTrackFromPlaylist action on NetEase owned playlist track context menu"
+    );
+
+    // 2. NetEase subscribed playlist container -> exposes AskBefore(RemoveContainerFromLibrary)
+    ui.sidebar_playlists.push(MediaCardItem {
+        id: "555666".to_string(),
+        kind: "ne-playlist".to_string(),
+        title: "收藏的歌单".to_string(),
+        subtitle: "10 首".to_string(),
+        description: String::new(),
+        artwork_url: None,
+        badge: Some("收藏歌单".to_string()),
+        track_input: None,
+    });
+    assert!(ui.can_remove_container_from_library("ne-playlist", "555666"));
+    let owned_prompt = ui
+        .settings_confirm_prompt(&UiAction::RemoveContainerFromLibrary {
+            kind: "ne-playlist".to_string(),
+            id: "987654".to_string(),
+            title: "我的歌单".to_string(),
+        })
+        .expect("owned ne playlist confirm prompt");
+    assert_eq!(owned_prompt.title, "删除歌单？");
+    let sub_prompt = ui
+        .settings_confirm_prompt(&UiAction::RemoveContainerFromLibrary {
+            kind: "ne-playlist".to_string(),
+            id: "555666".to_string(),
+            title: "收藏的歌单".to_string(),
+        })
+        .expect("subscribed ne playlist confirm prompt");
+    assert_eq!(sub_prompt.title, "从资料库移除？");
+    assert!(menu_nav::is_destructive(&UiAction::AskBefore(Box::new(
+        UiAction::RemoveContainerFromLibrary {
+            kind: "ne-playlist".to_string(),
+            id: "555666".to_string(),
+            title: "收藏的歌单".to_string(),
+        }
+    ))));
+
+    // 3. Apple Music library playlist card + song -> RemoveContainerFromLibrary / RemoveSongFromLibrary
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicWeb;
+    ui.route = PageRoute::LibSongs;
+    assert!(ui.can_remove_song_from_library("i.abc123"));
+    assert!(ui.can_remove_container_from_library("library-playlists", "p.xyz789"));
+    assert!(!ui.can_remove_container_from_library("playlists", "pl.catalog"));
+    ui.context_menu = Some(ContextMenuState::new(
+        RectF::new(360.0, 260.0, 0.0, 0.0),
+        ContextMenuTarget::PlaylistCard {
+            backend: PlaybackBackend::AppleMusicWeb,
+            card: MediaCardItem {
+                id: "p.xyz789".to_string(),
+                kind: "library-playlists".to_string(),
+                title: "云端歌单".to_string(),
+                subtitle: "Apple Music".to_string(),
+                description: String::new(),
+                artwork_url: None,
+                badge: None,
+                track_input: None,
+            },
+        },
+        false,
+    ));
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.hit_regions.iter().any(|h| matches!(
+            &h.action,
+            UiAction::AskBefore(inner) if matches!(
+                inner.as_ref(),
+                UiAction::RemoveContainerFromLibrary { kind, id, .. }
+                    if kind == "library-playlists" && id == "p.xyz789"
+            )
+        )),
+        "expected AskBefore(RemoveContainerFromLibrary) on AM library playlist card"
+    );
+
+    // 4. Stale Bilibili QR poll must not overwrite active QR or accept login
+    let sample_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key=0123456789abcdef0123456789abcdef&from=";
+    let qr_code = qrcode::QrCode::with_error_correction_level(
+        sample_url.as_bytes(),
+        qrcode::EcLevel::L,
+    )
+    .expect("encode bili qr");
+    let qr_w = qr_code.width();
+    let qr_modules: Vec<bool> = qr_code
+        .to_colors()
+        .into_iter()
+        .map(|c| matches!(c, qrcode::Color::Dark))
+        .collect();
+    ui.context_menu = None;
+    ui.settings.playback_backend = PlaybackBackend::Bilibili;
+    ui.settings.reduce_motion = true;
+    ui.bili_qr = Some(NetEaseQrState {
+        unikey: "active-key".to_string(),
+        qr_url: sample_url.to_string(),
+        qr_width: qr_w,
+        qr_modules,
+        status_code: 86101,
+        status_text: "请使用哔哩哔哩 App 扫码登录".to_string(),
+    });
+    let _ = ui.tx.send(AsyncMsg::BiliQrPolled {
+        unikey: "stale-key".to_string(),
+        code: 0,
+        message: "stale".to_string(),
+        cookie: Some("SESSDATA=stale".to_string()),
+    });
+    let _ = ui.drain_messages(&mut r);
+    assert_eq!(
+        ui.bili_qr.as_ref().map(|q| q.unikey.as_str()),
+        Some("active-key"),
+        "stale Bilibili QR poll must not clear active QR"
+    );
+    assert!(
+        ui.settings.bili_cookie.is_empty(),
+        "stale Bilibili QR poll must not persist cookie"
+    );
+
+    ui.route = PageRoute::Settings;
+    ui.execute_action(UiAction::OpenSettingsSubpage(
+        settings_nav::SettingsSectionId::Sources,
+    ));
+    ui.route_trans = 1.0;
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("bili_sources_qr_dark_1280x820.png"))
+            .expect("save bili_sources_qr_dark_1280x820");
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

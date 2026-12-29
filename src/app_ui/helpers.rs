@@ -2026,6 +2026,9 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::QueueNextContainer { .. } => "QueueNextContainer",
         UiAction::QueueNextContainerTracks { .. } => "QueueNextContainerTracks",
         UiAction::AddTrackToPlaylist { .. } => "AddTrackToPlaylist",
+        UiAction::RemoveTrackFromPlaylist { .. } => "RemoveTrackFromPlaylist",
+        UiAction::RemoveSongFromLibrary { .. } => "RemoveSongFromLibrary",
+        UiAction::RemoveContainerFromLibrary { .. } => "RemoveContainerFromLibrary",
         UiAction::OpenAmAutoAddFolder => "OpenAmAutoAddFolder",
         UiAction::UploadLocalFilesToAmLibrary => "UploadLocalFilesToAmLibrary",
         UiAction::SyncStagedFilesToAppleMusic | UiAction::SyncAmLibraryAndVerify { .. } => {

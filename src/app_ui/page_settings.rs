@@ -623,7 +623,7 @@ impl AppUi {
     fn account_card_height(r: &mut D2DRenderer, cw: f32, card: &AccountCard) -> f32 {
         let detail_h = if card.detail.is_some() { 20.0 } else { 0.0 };
         let buttons_h = Self::account_buttons_layout(r, cw, &card.buttons).1 + 22.0;
-        let qr_h = if card.qr.is_some() { 168.0 } else { 0.0 };
+        let qr_h = if card.qr.is_some() { 180.0 } else { 0.0 };
         NOTE_H + detail_h + buttons_h + qr_h
     }
 
@@ -715,19 +715,21 @@ impl AppUi {
         let Some(qr) = card.qr else { return };
         let qy = by + buttons_h + 22.0;
         Self::draw_ipad_divider(r, cx, cw, qy);
-        let qr_box = RectF::new(cx + 22.0, qy + 12.0, 144.0, 144.0);
+        let qr_box = RectF::new(cx + 22.0, qy + 12.0, 156.0, 156.0);
         r.fill_rounded_rect(qr_box, 10.0, Color::rgba(255, 255, 255, 0.98));
         match &qr.code {
             QrImage::Modules(width, modules) if *width > 0 && modules.len() == width * width => {
-                let quiet = 10.0;
-                let cell = (qr_box.w - quiet * 2.0) / *width as f32;
+                // Enforce ISO 18004 4-module quiet zone around the QR matrix and keep dark
+                // module overlap minimal (+0.05 DIP) so dense Bilibili URLs scan cleanly.
+                let cell = qr_box.w / (*width as f32 + 8.0);
+                let quiet = cell * 4.0;
                 for (i, _) in modules.iter().enumerate().filter(|(_, dark)| **dark) {
                     r.fill_rect(
                         RectF::new(
                             qr_box.x + quiet + (i % width) as f32 * cell,
                             qr_box.y + quiet + (i / width) as f32 * cell,
-                            cell + 0.25,
-                            cell + 0.25,
+                            cell + 0.05,
+                            cell + 0.05,
                         ),
                         Color::rgb(14, 16, 20),
                     );
@@ -990,7 +992,7 @@ impl AppUi {
                         status: qr.status_text.clone(),
                         status_color: match qr.status_code {
                             86090 | 0 => Theme::signal_green(),
-                            86038 => Theme::accent(),
+                            86038 | -1 => Theme::accent(),
                             _ => Theme::signal_amber(),
                         },
                         note: "大会员可播放无损和杜比音频。",

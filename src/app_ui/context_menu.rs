@@ -355,12 +355,26 @@ impl AppUi {
         }
         if has_track {
             if let Some(aid) = self.smtc.adam_id.clone().filter(|s| !s.is_empty()) {
-                extra_items.push((
-                    SfIcon::Plus,
-                    "添加到资料库".to_string(),
-                    UiAction::AddSongToLibrary(aid),
-                    false,
-                ));
+                if self.can_remove_song_from_library(&aid) {
+                    extra_items.push((
+                        SfIcon::Trash,
+                        "从资料库移除".to_string(),
+                        UiAction::RemoveSongFromLibrary {
+                            id: aid,
+                            title: self.smtc.title.clone(),
+                        },
+                        false,
+                    ));
+                } else if self.settings.playback_backend.is_apple_music()
+                    && !Self::is_foreign_am_track_id(&aid)
+                {
+                    extra_items.push((
+                        SfIcon::Plus,
+                        "添加到资料库".to_string(),
+                        UiAction::AddSongToLibrary(aid),
+                        false,
+                    ));
+                }
             }
         }
         let extra_rows = extra_items.len();
@@ -2045,17 +2059,7 @@ impl AppUi {
             ]
         }
 
-        let is_non_am_track_id = |id: &str| {
-            id.starts_with("ne:")
-                || id.starts_with("qq:")
-                || id.starts_with("local:")
-                || id.starts_with("webdav:")
-                || id.starts_with("subsonic:")
-                || id.starts_with("bili:")
-                || id.starts_with("kg:")
-                || id.starts_with(crate::custom_sources::CUSTOM_TRACK_ID_PREFIX)
-                || id.starts_with(am_import::AM_PENDING_ID_PREFIX)
-        };
+        let is_non_am_track_id = Self::is_foreign_am_track_id;
 
         let mut items: Vec<CtxMenuItem> = Vec::new();
         let mut playlist_track_opt: Option<AgentTrackInput> = None;
@@ -2236,7 +2240,13 @@ impl AppUi {
                             },
                         });
                     }
-                    if let PageRoute::ContainerDetail { ref id, .. } = self.route {
+                    let mut removed_via_liked_playlist = false;
+                    if let PageRoute::ContainerDetail {
+                        ref kind,
+                        ref id,
+                        ref title_hint,
+                    } = self.route
+                    {
                         if local_media::is_user_playlist_id(id)
                             && self.detail_tracks_contain(&tr.id)
                         {
@@ -2247,6 +2257,31 @@ impl AppUi {
                                     track_id: tr.id.clone(),
                                 }),
                             });
+                        } else if !local_media::is_user_playlist_id(id)
+                            && !am_import::is_virtual_playlist_id(id)
+                            && self.detail_tracks_contain(&tr.id)
+                            && self.can_remove_track_from_playlist(kind, id, &tr.id)
+                        {
+                            if matches!(kind.as_str(), "ne-liked" | "qq-liked" | "sp-liked")
+                                || matches!(id.as_str(), "liked" | "201")
+                            {
+                                removed_via_liked_playlist = true;
+                            }
+                            let pl_name = self
+                                .detail_data
+                                .as_ref()
+                                .filter(|d| d.id == *id)
+                                .map(|d| d.title.clone())
+                                .unwrap_or_else(|| title_hint.clone());
+                            items.push(CtxMenuItem::Action {
+                                label: "从播放列表中移除".to_string(),
+                                action: UiAction::RemoveTrackFromPlaylist {
+                                    playlist_id: id.clone(),
+                                    playlist_kind: kind.clone(),
+                                    playlist_name: pl_name,
+                                    track: tr.clone(),
+                                },
+                            });
                         }
                     }
                     items.push(CtxMenuItem::Action {
@@ -2254,7 +2289,15 @@ impl AppUi {
                         action: UiAction::ToggleContextPlaylistSubmenu,
                     });
                     let eff_id = tr.effective_adam_id();
-                    if !is_ne_in_am
+                    if !removed_via_liked_playlist && self.can_remove_song_from_library(&tr.id) {
+                        items.push(CtxMenuItem::Action {
+                            label: "从资料库移除".to_string(),
+                            action: UiAction::RemoveSongFromLibrary {
+                                id: tr.id.clone(),
+                                title: tr.name.clone(),
+                            },
+                        });
+                    } else if !is_ne_in_am
                         && !eff_id.is_empty()
                         && !is_non_am_track_id(&eff_id)
                         && !is_non_am_track_id(&tr.id)
@@ -2436,6 +2479,15 @@ impl AppUi {
                     });
                 } else if local_media::is_user_playlist_id(id) {
                     items.extend(local_playlist_menu_items(id));
+                } else if self.can_remove_container_from_library(kind, id) {
+                    items.push(CtxMenuItem::Action {
+                        label: "从资料库移除".to_string(),
+                        action: UiAction::AskBefore(Box::new(UiAction::RemoveContainerFromLibrary {
+                            kind: kind.clone(),
+                            id: id.clone(),
+                            title: title.clone(),
+                        })),
+                    });
                 } else if !kind.starts_with("library-")
                     && !kind.starts_with("local-")
                     && !kind.starts_with("webdav-")
@@ -2532,7 +2584,16 @@ impl AppUi {
                         });
                     }
                 }
-                if matches!(card.kind.as_str(), "albums" | "playlists") {
+                if self.can_remove_container_from_library(&card.kind, &card.id) {
+                    items.push(CtxMenuItem::Action {
+                        label: "从资料库移除".to_string(),
+                        action: UiAction::AskBefore(Box::new(UiAction::RemoveContainerFromLibrary {
+                            kind: card.kind.clone(),
+                            id: card.id.clone(),
+                            title: card.title.clone(),
+                        })),
+                    });
+                } else if matches!(card.kind.as_str(), "albums" | "playlists") {
                     items.push(CtxMenuItem::Action {
                         label: "添加到资料库".to_string(),
                         action: UiAction::AddContainerToLibrary {
@@ -2673,7 +2734,22 @@ impl AppUi {
                     had_track_rows = true;
                 }
                 if let Some(aid) = self.smtc.adam_id.clone().filter(|s| !s.is_empty()) {
-                    if self.settings.playback_backend.is_apple_music() && !is_non_am_track_id(&aid) {
+                    if self.can_remove_song_from_library(&aid) {
+                        items.push(CtxMenuItem::IconAction {
+                            icon: SfIcon::Trash,
+                            label: "从资料库移除".to_string(),
+                            action: Some(UiAction::RemoveSongFromLibrary {
+                                id: aid,
+                                title: self.smtc.title.clone(),
+                            }),
+                            accent: true,
+                            toggle_state: None,
+                            disabled: false,
+                        });
+                        had_track_rows = true;
+                    } else if self.settings.playback_backend.is_apple_music()
+                        && !is_non_am_track_id(&aid)
+                    {
                         items.push(CtxMenuItem::IconAction {
                             icon: SfIcon::Plus,
                             label: "添加到资料库".to_string(),

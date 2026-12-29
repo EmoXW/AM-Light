@@ -2250,7 +2250,11 @@ pub async fn generate_qr_login() -> Result<NetEaseQrState, String> {
         .ok_or_else(|| "B 站 qrcode_key 为空".to_string())?
         .to_string();
 
-    let qr = QrCode::new(url.as_bytes()).map_err(|e| format!("生成 B 站二维码矩阵失败: {e}"))?;
+    // Use Error Correction Level L so the 122-byte Bilibili login URL fits in a less dense
+    // QR matrix with larger modules that phone cameras scan reliably even in smaller panels.
+    let qr = QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::L)
+        .or_else(|_| QrCode::new(url.as_bytes()))
+        .map_err(|e| format!("生成 B 站二维码矩阵失败: {e}"))?;
     let w = qr.width();
     let mut modules = Vec::with_capacity(w * w);
     for y in 0..w {
@@ -2269,6 +2273,47 @@ pub async fn generate_qr_login() -> Result<NetEaseQrState, String> {
     })
 }
 
+pub(crate) fn merge_bili_qr_poll_cookies(
+    cookie_lines: &[String],
+    cross_url: Option<&str>,
+) -> String {
+    let mut normalized = normalize_bili_cookie(&cookie_lines.join("\n"));
+    let Some(cross_url) = cross_url else {
+        return normalized;
+    };
+    let mut present: HashSet<&'static str> = HashSet::new();
+    for seg in normalized.split(';') {
+        if let Some((k, v)) = seg.trim().split_once('=') {
+            if !v.trim().is_empty() {
+                if let Some(ck) = canonical_bili_cookie_key(k.trim()) {
+                    present.insert(ck);
+                }
+            }
+        }
+    }
+    let mut extra_lines = Vec::new();
+    if let Some((_, query)) = cross_url.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if let Some(ck) = canonical_bili_cookie_key(k.trim()) {
+                    if !present.contains(ck) && !v.trim().is_empty() {
+                        present.insert(ck);
+                        extra_lines.push(format!("{ck}={}", v.trim()));
+                    }
+                }
+            }
+        }
+    }
+    if !extra_lines.is_empty() {
+        if !normalized.is_empty() {
+            extra_lines.insert(0, normalized);
+        }
+        normalized = normalize_bili_cookie(&extra_lines.join("\n"));
+    }
+    normalized
+}
+
 pub async fn poll_qr_login(qrcode_key: &str) -> Result<BiliQrPollResult, String> {
     let clean_key = qrcode_key.trim();
     if clean_key.is_empty() {
@@ -2283,7 +2328,9 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<BiliQrPollResult, String>
     let mut req = BILI_HTTP
         .get(&url)
         .header("Referer", BILI_REFERER)
-        .header("Origin", BILI_ORIGIN);
+        .header("Origin", BILI_ORIGIN)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
     if !cookie_hdr.is_empty() {
         req = req.header("Cookie", cookie_hdr);
     }
@@ -2312,28 +2359,29 @@ pub async fn poll_qr_login(qrcode_key: &str) -> Result<BiliQrPollResult, String>
         .and_then(Value::as_i64)
         .unwrap_or_else(|| json.get("code").and_then(Value::as_i64).unwrap_or(86101));
 
-    // Fallback: Bilibili also embeds auth tokens in `data.url` query parameters on code == 0
-    if poll_code == 0 {
-        if let Some(cross_url) = json.pointer("/data/url").and_then(Value::as_str) {
-            if let Ok(parsed) = url::Url::parse(cross_url) {
-                for (k, v) in parsed.query_pairs() {
-                    if let Some(ck) = canonical_bili_cookie_key(&k) {
-                        cookie_lines.push(format!("{ck}={v}"));
-                    }
-                }
-            }
-        }
-    }
+    // Prefer exact `Set-Cookie` tokens (preserving `%2C` / `+` verbatim); only fill missing
+    // auth keys from `data.url`'s raw query string when `Set-Cookie` was stripped or incomplete.
+    let cross_url = (poll_code == 0)
+        .then(|| json.pointer("/data/url").and_then(Value::as_str))
+        .flatten();
+    let normalized = merge_bili_qr_poll_cookies(&cookie_lines, cross_url);
 
-    let normalized = normalize_bili_cookie(&cookie_lines.join("\n"));
     let cookie = if poll_code == 0 && has_sessdata_cookie(&normalized) {
         Some(normalized)
     } else {
         None
     };
 
+    if poll_code == 0 && cookie.is_none() {
+        crate::logger::warn(
+            "bili",
+            "Bilibili QR poll returned code=0 without SESSDATA in Set-Cookie or data.url",
+        );
+    }
+
     let message = match poll_code {
-        0 => "登录成功！正在同步 B 站账号与收藏夹...".to_string(),
+        0 if cookie.is_some() => "登录成功！正在同步 B 站账号与收藏夹...".to_string(),
+        0 => "扫码已确认，但未收到登录凭证（SESSDATA），请重试或粘贴 Cookie".to_string(),
         86101 => "请使用哔哩哔哩 App 扫码登录".to_string(),
         86090 => "已扫码，请在手机端确认登录".to_string(),
         86038 => "二维码已过期，请点击刷新".to_string(),
@@ -11315,6 +11363,39 @@ pub async fn fetch_subtitle_lrc(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bili_qr_cookie_merge_preserves_set_cookie_and_raw_query_plus() {
+        let set_cookies = vec![
+            "Set-Cookie: SESSDATA=abc%2Cdef+123; Path=/; Domain=.bilibili.com; HttpOnly"
+                .to_string(),
+        ];
+        let cross_url = "https://passport.biligame.com/x/passport-login/web/crossDomain?SESSDATA=wrong+value&bili_jct=csrf%2Btoken+9&DedeUserID=42#frag";
+        let merged = merge_bili_qr_poll_cookies(&set_cookies, Some(cross_url));
+        assert!(
+            merged.contains("SESSDATA=abc%2Cdef+123"),
+            "Set-Cookie SESSDATA must win verbatim: {merged}"
+        );
+        assert!(
+            merged.contains("bili_jct=csrf%2Btoken+9"),
+            "data.url raw query fallback must preserve + and %2B: {merged}"
+        );
+        assert!(
+            merged.contains("DedeUserID=42"),
+            "missing DedeUserID must be filled from data.url: {merged}"
+        );
+
+        let sample_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key=0123456789abcdef0123456789abcdef&from=";
+        let qr_l = QrCode::with_error_correction_level(sample_url.as_bytes(), qrcode::EcLevel::L)
+            .expect("encode EcLevel::L");
+        let qr_m = QrCode::new(sample_url.as_bytes()).expect("encode default EcLevel::M");
+        assert!(
+            qr_l.width() < qr_m.width(),
+            "EcLevel::L ({}) must be less dense than EcLevel::M ({})",
+            qr_l.width(),
+            qr_m.width()
+        );
+    }
 
     #[test]
     fn wbi_mixin_key_and_signing_are_deterministic_and_spec_compliant() {

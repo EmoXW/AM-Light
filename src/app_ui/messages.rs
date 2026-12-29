@@ -1409,33 +1409,40 @@ impl AppUi {
                     message,
                     cookie,
                 } => {
+                    let matches_active = self
+                        .bili_qr
+                        .as_ref()
+                        .is_some_and(|qr| qr.unikey == unikey);
+                    if !matches_active {
+                        continue;
+                    }
                     if let Some(ref mut qr) = self.bili_qr {
-                        if qr.unikey == unikey {
-                            qr.status_code = code;
-                            qr.status_text = message.clone();
-                        }
+                        qr.status_code = code;
+                        qr.status_text = message.clone();
                     }
                     if code == 0 {
+                        self.bili_qr_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.bili_qr = None;
                         if let Some(ck) = cookie.filter(|s| !s.trim().is_empty()) {
                             self.settings.bili_cookie = ck.clone();
                             self.bump_sidebar_epoch();
                             sync_backend_runtime_globals(&self.settings);
                             self.bili_account.logged_in = true;
-                            self.bili_account.message =
-                                "正在同步账号…".to_string();
+                            self.bili_account.message = "正在同步账号…".to_string();
                             self.save_settings();
                             self.verify_bili_account_async(ck, true);
-                            self.set_banner(
-                                "已登录".to_string(),
-                                false,
-                            );
+                            self.set_banner("已登录".to_string(), false);
                         } else {
-                            self.set_banner(
-                                "登录失败，请重试或粘贴 Cookie".to_string(),
-                                true,
-                            );
+                            let err_msg = if !message.trim().is_empty() {
+                                message
+                            } else {
+                                "登录失败，请重试或粘贴 Cookie".to_string()
+                            };
+                            self.set_banner(err_msg, true);
                         }
+                    } else if code == -1 {
+                        self.set_banner(message, true);
                     }
                 }
                 AsyncMsg::KuGouAccountVerified { cookie, mut info } => {
@@ -2565,6 +2572,104 @@ impl AppUi {
                         }
                     }
                     self.set_banner("已添加到资料库".to_string(), false);
+                }
+                AsyncMsg::TrackRemovedFromPlaylist {
+                    playlist_id,
+                    track_id,
+                    playlist_name,
+                } => {
+                    let mut invalid_kind: Option<String> = None;
+                    if let Some(ref mut det) = self.detail_data {
+                        if det.id == playlist_id {
+                            let before = det.tracks.len();
+                            det.tracks.retain(|t| t.id != track_id);
+                            if det.tracks.len() != before {
+                                self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                            }
+                            invalid_kind = Some(det.kind.clone());
+                        }
+                    }
+                    let be = self.settings.playback_backend;
+                    if let Some(ref k) = invalid_kind {
+                        self.invalidate_container_detail_cache(be, k, &playlist_id);
+                    }
+                    self.set_banner(format!("已从“{playlist_name}”移除"), false);
+                }
+                AsyncMsg::LibraryItemRemoved {
+                    backend,
+                    kind,
+                    id,
+                    title: _,
+                } => {
+                    for key in ["recent", "artists", "albums", "songs", "playlists"] {
+                        self.lib_route_fetched_at
+                            .remove(&Self::lib_route_cache_key(backend, key));
+                    }
+                    if kind == "songs" {
+                        let before = self.lib_songs.len();
+                        self.lib_songs.retain(|t| t.id != id);
+                        if self.lib_songs.len() != before {
+                            self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+                        }
+                        if let Some(ref mut det) = self.detail_data {
+                            if matches!(det.kind.as_str(), "ne-liked" | "qq-liked" | "sp-liked") {
+                                let d_before = det.tracks.len();
+                                det.tracks.retain(|t| t.id != id);
+                                if det.tracks.len() != d_before {
+                                    self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+                                }
+                                let dk = det.kind.clone();
+                                let did = det.id.clone();
+                                self.invalidate_container_detail_cache(backend, &dk, &did);
+                            }
+                        }
+                    } else {
+                        let matches_card = |c: &MediaCardItem| {
+                            c.id == id
+                                && (c.kind == kind
+                                    || matches!(
+                                        kind.as_str(),
+                                        "library-albums" | "library-playlists"
+                                    ))
+                        };
+                        let sb_before = self.sidebar_playlists.len();
+                        if backend == self.settings.playback_backend {
+                            self.sidebar_playlists.retain(|c| !matches_card(c));
+                        }
+                        let mut cards_changed = self.sidebar_playlists.len() != sb_before;
+                        for cards in self.lib_cards.values_mut() {
+                            let before = cards.len();
+                            cards.retain(|c| !matches_card(c));
+                            cards_changed |= cards.len() != before;
+                        }
+                        if cards_changed {
+                            self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+                            if self.sidebar_playlists.len() != sb_before {
+                                self.playlist_cache.clear_sidebar_for(backend);
+                                self.save_playlist_cache_async();
+                            }
+                        }
+                        self.invalidate_container_detail_cache(backend, &kind, &id);
+                        if self
+                            .detail_data
+                            .as_ref()
+                            .is_some_and(|d| d.id == id && d.kind == kind)
+                        {
+                            self.detail_is_subscribed = Some(false);
+                        }
+                        if matches!(
+                            &self.route,
+                            PageRoute::ContainerDetail { id: cur_id, kind: cur_kind, .. }
+                                if cur_id == &id && cur_kind == &kind
+                        ) {
+                            if kind.contains("album") {
+                                self.navigate_to(PageRoute::LibAlbums);
+                            } else if kind.contains("playlist") {
+                                self.navigate_to(PageRoute::LibPlaylists);
+                            }
+                        }
+                    }
+                    self.set_banner("已从资料库移除".to_string(), false);
                 }
                 // Says nothing about a song being started: that is `TrackStartFailed`.
                 AsyncMsg::BannerError(s) => self.set_banner(s, true),

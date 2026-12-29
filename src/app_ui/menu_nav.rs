@@ -67,15 +67,19 @@ fn opens_submenu(action: &UiAction) -> Option<u8> {
 }
 
 pub(in crate::app_ui) fn is_destructive(action: &UiAction) -> bool {
-    matches!(
-        action,
+    match action {
+        UiAction::AskBefore(inner) => is_destructive(inner),
         UiAction::DeleteVirtualPlaylist(_)
-            | UiAction::DeletePendingSyncEntry(_)
-            | UiAction::RemovePendingTrackFromPlaylist { .. }
-            | UiAction::LocalPlaylist(
-                LocalPlaylistAction::Delete(_) | LocalPlaylistAction::RemoveTrack { .. }
-            )
-    )
+        | UiAction::DeletePendingSyncEntry(_)
+        | UiAction::RemovePendingTrackFromPlaylist { .. }
+        | UiAction::RemoveTrackFromPlaylist { .. }
+        | UiAction::RemoveSongFromLibrary { .. }
+        | UiAction::RemoveContainerFromLibrary { .. }
+        | UiAction::LocalPlaylist(
+            LocalPlaylistAction::Delete(_) | LocalPlaylistAction::RemoveTrack { .. }
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Which part of a song, album or playlist menu a row belongs to. Parts are drawn in this order

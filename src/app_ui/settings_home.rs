@@ -1960,6 +1960,23 @@ impl AppUi {
                 "播放列表与收藏将停止同步。",
                 "清除",
             ),
+            UiAction::RemoveContainerFromLibrary { kind, id, title } => {
+                if kind == "ne-playlist" && self.is_owned_netease_playlist(id) {
+                    prompt(
+                        "删除歌单？",
+                        title.clone(),
+                        "此操作将从网易云音乐删除该自建歌单。",
+                        "删除",
+                    )
+                } else {
+                    prompt(
+                        "从资料库移除？",
+                        title.clone(),
+                        "将从当前平台的资料库或收藏中移除。",
+                        "移除",
+                    )
+                }
+            }
             UiAction::RemoveLocalSource(id) => {
                 let source = self.settings.local_sources.iter().find(|s| s.id == *id)?;
                 let (title, note) = if source.kind == LocalSourceKind::LocalFolder {

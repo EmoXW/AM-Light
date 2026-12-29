@@ -838,6 +838,17 @@ pub enum AsyncMsg {
         tracks: Vec<AgentTrackInput>,
     },
     AmLibraryItemAdded,
+    LibraryItemRemoved {
+        backend: PlaybackBackend,
+        kind: String,
+        id: String,
+        title: String,
+    },
+    TrackRemovedFromPlaylist {
+        playlist_id: String,
+        track_id: String,
+        playlist_name: String,
+    },
     /// A song could not be started. `auto`: it was not the user who asked for it.
     TrackStartFailed {
         request: StartRequest,
@@ -1613,6 +1624,21 @@ pub enum UiAction {
         id: String,
     },
     AddSongToLibrary(String),
+    RemoveSongFromLibrary {
+        id: String,
+        title: String,
+    },
+    RemoveContainerFromLibrary {
+        kind: String,
+        id: String,
+        title: String,
+    },
+    RemoveTrackFromPlaylist {
+        playlist_id: String,
+        playlist_kind: String,
+        playlist_name: String,
+        track: AgentTrackInput,
+    },
     TogglePlayPause,
     PrevTrack,
     NextTrack,

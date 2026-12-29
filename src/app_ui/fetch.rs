@@ -1171,6 +1171,8 @@ impl AppUi {
         self.qq_qr_session = None;
         self.qq_qr_art_key = None;
         self.qq_qr_poll_in_flight = false;
+        self.bili_qr_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bili_qr = None;
         self.kugou_qr = None;
         self.nas_editor.focused_field = None;
@@ -1580,6 +1582,8 @@ impl AppUi {
         self.settings.bili_cookie = trimmed.to_string();
         self.bump_sidebar_epoch();
         sync_backend_runtime_globals(&self.settings);
+        self.bili_qr_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.bili_qr = None;
         self.kugou_qr = None;
         self.bili_account.message = "正在验证账号…".to_string();

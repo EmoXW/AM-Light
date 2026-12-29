@@ -2232,6 +2232,33 @@ pub async fn fetch_library_container_tracks(
     Ok(items)
 }
 
+async fn send_amp_delete(
+    url: &str,
+    dev_token: &str,
+    user_token: &str,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let mut req = HTTP_CLIENT
+        .request(reqwest::Method::DELETE, url)
+        .header("Authorization", format!("Bearer {dev_token}"))
+        .header("Origin", WEB_ORIGIN)
+        .header("Referer", format!("{WEB_ORIGIN}/"));
+    if !user_token.trim().is_empty() {
+        req = req
+            .header("Media-User-Token", user_token.trim())
+            .header("Music-User-Token", user_token.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求 amp-api 删除失败: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    Ok((status, body))
+}
+
 async fn send_amp_post(
     url: &str,
     dev_token: &str,
@@ -3794,6 +3821,59 @@ pub async fn add_to_library(
             replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
         {
             let retry = send_amp_post(&url, &fresh, &normalized_user).await?;
+            status = retry.0;
+            body = retry.1;
+        }
+    }
+
+    if !status.is_success() {
+        return Err(format_apple_api_error(status, &body));
+    }
+
+    Ok(())
+}
+
+/// Removes a song, album, or playlist from the user's Apple Music cloud library via `DELETE v1/me/library/{type}/{id}`.
+pub async fn remove_from_library(
+    kind: &str,
+    id: &str,
+    user_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Result<(), String> {
+    let normalized_user = user_token
+        .as_deref()
+        .map(normalize_user_token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "从 Apple Music 资料库移除需要有效的 Media-User-Token，请先在设置中登录绑定 Cookie"
+                .to_string()
+        })?;
+
+    let resource_type = match kind.trim() {
+        "song" | "songs" | "library-songs" => "songs",
+        "album" | "albums" | "library-albums" => "albums",
+        "playlist" | "playlists" | "library-playlists" => "playlists",
+        other => return Err(format!("不支持从资料库移除的类型: {other}")),
+    };
+
+    let clean_id = id.trim();
+    if clean_id.is_empty()
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err("无效的曲目或合集 ID".to_string());
+    }
+
+    let url = format!("{AMP_API_BASE}v1/me/library/{resource_type}/{clean_id}");
+    let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
+    let (mut status, mut body) = send_amp_delete(&url, &dev.token, &normalized_user).await?;
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) =
+            replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
+        {
+            let retry = send_amp_delete(&url, &fresh, &normalized_user).await?;
             status = retry.0;
             body = retry.1;
         }

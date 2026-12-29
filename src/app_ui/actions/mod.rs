@@ -654,6 +654,28 @@ impl AppUi {
             UiAction::AddSongToLibrary(id) => {
                 self.add_to_library_async("songs".to_string(), id);
             }
+            UiAction::RemoveSongFromLibrary { id, title } => {
+                self.context_menu = None;
+                self.remove_from_library_async("songs".to_string(), id, title);
+            }
+            UiAction::RemoveContainerFromLibrary { kind, id, title } => {
+                self.context_menu = None;
+                self.remove_from_library_async(kind, id, title);
+            }
+            UiAction::RemoveTrackFromPlaylist {
+                playlist_id,
+                playlist_kind,
+                playlist_name,
+                track,
+            } => {
+                self.context_menu = None;
+                self.remove_track_from_playlist_async(
+                    playlist_id,
+                    playlist_kind,
+                    playlist_name,
+                    track,
+                );
+            }
             UiAction::TogglePlayPause => {
                 self.control_player("toggle", None);
             }
@@ -2382,19 +2404,37 @@ impl AppUi {
                 });
             }
             UiAction::StartBiliQrLogin => {
+                let seq = self
+                    .bili_qr_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1);
+                let active_seq = std::sync::Arc::clone(&self.bili_qr_seq);
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.set_banner("正在生成二维码…".to_string(), false);
                 self.rt.spawn(async move {
                     match bilibili_api::generate_qr_login().await {
                         Ok(qr) => {
+                            if active_seq.load(std::sync::atomic::Ordering::Relaxed) != seq {
+                                return;
+                            }
                             let key = qr.unikey.clone();
                             let _ = tx.send(AsyncMsg::BiliQrStarted(qr));
                             Self::post_ui_wake(hwnd);
+                            let mut consecutive_errs = 0u32;
                             for _ in 0..90 {
                                 tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                                if active_seq.load(std::sync::atomic::Ordering::Relaxed) != seq {
+                                    return;
+                                }
                                 match bilibili_api::poll_qr_login(&key).await {
                                     Ok(res) => {
+                                        if active_seq.load(std::sync::atomic::Ordering::Relaxed)
+                                            != seq
+                                        {
+                                            return;
+                                        }
+                                        consecutive_errs = 0;
                                         let done = res.code == 0 || res.code == 86038;
                                         let _ = tx.send(AsyncMsg::BiliQrPolled {
                                             unikey: key.clone(),
@@ -2407,11 +2447,37 @@ impl AppUi {
                                             break;
                                         }
                                     }
-                                    Err(_) => {}
+                                    Err(e) => {
+                                        if active_seq.load(std::sync::atomic::Ordering::Relaxed)
+                                            != seq
+                                        {
+                                            return;
+                                        }
+                                        consecutive_errs += 1;
+                                        crate::logger::warn(
+                                            "bili",
+                                            &format!(
+                                                "Bilibili QR poll error ({consecutive_errs}/6): {e}"
+                                            ),
+                                        );
+                                        if consecutive_errs >= 6 {
+                                            let _ = tx.send(AsyncMsg::BiliQrPolled {
+                                                unikey: key.clone(),
+                                                code: -1,
+                                                message: format!("轮询登录状态失败：{e}"),
+                                                cookie: None,
+                                            });
+                                            Self::post_ui_wake(hwnd);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                         Err(e) => {
+                            if active_seq.load(std::sync::atomic::Ordering::Relaxed) != seq {
+                                return;
+                            }
                             let _ = tx.send(AsyncMsg::BannerError(e));
                             Self::post_ui_wake(hwnd);
                         }
@@ -2419,6 +2485,8 @@ impl AppUi {
                 });
             }
             UiAction::CancelBiliQrLogin => {
+                self.bili_qr_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.bili_qr = None;
             }
             UiAction::PasteBiliCookie => {
@@ -2449,6 +2517,8 @@ impl AppUi {
                 self.bump_sidebar_epoch();
                 sync_backend_runtime_globals(&self.settings);
                 self.save_settings();
+                self.bili_qr_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.bili_qr = None;
                 self.bili_social = BiliSocialUiState {
                     msg_epoch: self.bili_social.msg_epoch.wrapping_add(1),
