@@ -4520,3 +4520,402 @@ fn test_continuous_squircle_corners_offscreen_proof() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn test_dev_lyrics_backdrops_and_about_channel_proof() {
+    use am_light_lib::app_ui::settings_nav::{SettingsDetailPage, SettingsSectionId};
+    use am_light_lib::app_ui::{AppThemeMode, AppUi, PageRoute, UiAction};
+    use am_light_lib::d2d_renderer::{D2DRenderer, LyricsAuroraPipeline, LyricsBackdropStyle};
+    use am_light_lib::i18n::{set_active_language, AppLanguage};
+    use am_light_lib::lyrics::parse_lrc_lyrics;
+    use am_light_lib::smtc::SmtcState;
+    use am_light_lib::theme::Theme;
+    use am_light_lib::updater::UpdateChannel;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, CS_HREDRAW, CS_VREDRAW,
+        WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+
+    unsafe extern "system" fn dev_proof_wnd_proc(
+        h: HWND,
+        m: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    let make_bmp = |w: u32, h: u32, pixel_fn: &dyn Fn(u32, u32) -> (u8, u8, u8)| -> Vec<u8> {
+        let row_stride = (w * 3).div_ceil(4) * 4;
+        let pix_bytes = row_stride * h;
+        let file_size = 54 + pix_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(h as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pix_bytes.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&2835u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let pad = (row_stride - w * 3) as usize;
+        for y_rev in 0..h {
+            let y = h - 1 - y_rev;
+            for x in 0..w {
+                let (r, g, b) = pixel_fn(x, y);
+                out.push(b);
+                out.push(g);
+                out.push(r);
+            }
+            for _ in 0..pad {
+                out.push(0);
+            }
+        }
+        out
+    };
+
+    let region_mean_luma = |buf: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                let idx = ((y * w + x) * 4) as usize;
+                let b = buf[idx] as f64 / 255.0;
+                let g = buf[idx + 1] as f64 / 255.0;
+                let r = buf[idx + 2] as f64 / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                count += 1;
+            }
+        }
+        if count == 0 { 0.0 } else { (sum / count as f64) as f32 }
+    };
+
+    let mean_abs_diff = |a: &[u8], b: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                let idx = ((y * w + x) * 4) as usize;
+                sum += (a[idx] as f64 - b[idx] as f64).abs()
+                    + (a[idx + 1] as f64 - b[idx + 1] as f64).abs()
+                    + (a[idx + 2] as f64 - b[idx + 2] as f64).abs();
+                count += 3;
+            }
+        }
+        if count == 0 { 0.0 } else { (sum / count as f64) as f32 }
+    };
+
+    let (w_px, h_px) = (1280u32, 820u32);
+    let hwnd = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cls = w!("AMLightDevBackdropProofHost");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dev_proof_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            PCWSTR(w!("AM Light Dev Backdrop Proof").as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            w_px as i32,
+            h_px as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let proof_dir = std::env::var_os("AM_LIGHT_DEV_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref dir) = proof_dir {
+        std::fs::create_dir_all(dir).expect("create dev proof dir");
+    }
+
+    let mut renderer = D2DRenderer::new(hwnd, w_px, h_px, 1.0).expect("D2DRenderer::new");
+    let colorful_bmp = make_bmp(256, 256, &|x, y| {
+        let u = x as f32 / 255.0;
+        let v = y as f32 / 255.0;
+        let r = (242.0 * (1.0 - v * 0.45) + 12.0 * u).clamp(0.0, 255.0) as u8;
+        let g = (76.0 + 148.0 * u * (1.0 - v * 0.25)).clamp(0.0, 255.0) as u8;
+        let b = (118.0 + 132.0 * v).clamp(0.0, 255.0) as u8;
+        (r, g, b)
+    });
+    let white_bmp = make_bmp(256, 256, &|_, _| (250, 250, 252));
+    let black_bmp = make_bmp(128, 128, &|_, _| (0, 0, 0));
+
+    assert!(renderer.insert_artwork_bytes("dev://art/colorful".to_string(), &colorful_bmp, true));
+    assert!(renderer.insert_artwork_bytes("dev://art/colorful".to_string(), &colorful_bmp, false));
+    assert!(renderer.insert_artwork_bytes("dev://art/white".to_string(), &white_bmp, true));
+    assert!(renderer.insert_artwork_bytes("dev://art/white".to_string(), &white_bmp, false));
+    assert!(renderer.insert_artwork_bytes("dev://art/black".to_string(), &black_bmp, true));
+    assert!(renderer.insert_artwork_bytes("dev://art/black".to_string(), &black_bmp, false));
+    assert!(renderer.is_artwork_near_black("dev://art/black", false));
+    assert!(!renderer.is_artwork_near_black("dev://art/colorful", false));
+
+    let mut ui = AppUi::new(0);
+    set_active_language(AppLanguage::ZhCn);
+    ui.settings.language = AppLanguage::ZhCn;
+    ui.settings.reduce_motion = true;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    Theme::set_light_mode(false);
+    ui.settings.update_channel = UpdateChannel::Prerelease;
+    ui.route = PageRoute::Home;
+    ui.smtc = SmtcState {
+        active: true,
+        title: "Silk Horizon".to_string(),
+        artist: "Studio Ensemble".to_string(),
+        album: "AudioLink Sessions".to_string(),
+        status: "Paused".to_string(),
+        position_sec: 36.0,
+        duration_sec: 210.0,
+        artwork_url: Some("dev://art/colorful".to_string()),
+        audio_quality: Some("高解析度无损 · 24-bit / 96kHz".to_string()),
+        volume: Some(0.75),
+        ..Default::default()
+    };
+    ui.current_lyrics_key = "dev_proof_track".to_string();
+    ui.current_lyrics = parse_lrc_lyrics(
+        "[00:08.00]Underneath the velvet evening glow\n\
+         [00:32.00]Every curve flows seamlessly into light\n\
+         [00:42.00]Soft reflections drift across the glass\n\
+         [00:52.00]Quiet resonance fills the room tonight\n",
+        None,
+        "LRC",
+    );
+    ui.lyrics_loading = false;
+
+    let save_shot = |ui: &mut AppUi, r: &mut D2DRenderer, name: &str| -> Vec<u8> {
+        if let Some(ref dir) = proof_dir {
+            r.pending_capture_path = Some(dir.join(name));
+        }
+        ui.step_and_render_ex(r, 1.0 / 60.0, true);
+        if let Some(ref dir) = proof_dir {
+            let p = dir.join(name);
+            let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+            assert!(
+                bytes.len() > 12_000 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{name}: invalid PNG (len={})",
+                bytes.len()
+            );
+        }
+        let (rw, rh, bgra) = r.readback_backbuffer_bgra().expect("readback_backbuffer_bgra");
+        assert_eq!((rw, rh), (w_px, h_px));
+        bgra
+    };
+
+    // 1. Settings -> About (Dark mode) with synced Update Channel control
+    ui.execute_action(UiAction::OpenSettingsSubpage(SettingsSectionId::About));
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let _ = save_shot(&mut ui, &mut renderer, "01_about_update_channel_dark.png");
+
+    // 2. Settings -> About (Light mode)
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Light));
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let _ = save_shot(&mut ui, &mut renderer, "02_about_update_channel_light.png");
+
+    // 3. Settings -> Lyrics -> Motion (Dark mode) showing 4 backdrop style options
+    ui.execute_action(UiAction::SetThemeMode(AppThemeMode::Dark));
+    ui.execute_action(UiAction::OpenSettingsSubpage(SettingsSectionId::Lyrics));
+    ui.execute_action(UiAction::OpenSettingsDetail(SettingsDetailPage::Motion));
+    for _ in 0..10 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    ui.mouse_pos = (640.0, 400.0);
+    for _ in 0..10 {
+        ui.on_wheel(-1.0);
+    }
+    for _ in 0..30 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let _ = save_shot(&mut ui, &mut renderer, "03_settings_lyrics_backdrop_styles.png");
+    ui.execute_action(UiAction::CloseSettingsOverlay);
+
+    // Prepare Lyrics page full-screen
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.mouse_pos = (64.0, 30.0);
+    ui.settings.lyrics_free_blur = true;
+    ui.lyrics_view.music_free_blur = true;
+
+    // 4. HighPrecision brightened backdrop on colorful cover
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
+    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision));
+    for _ in 0..12 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let hp_bgra = save_shot(&mut ui, &mut renderer, "04_backdrop_high_precision_brightened.png");
+    let hp_luma = region_mean_luma(&hp_bgra, w_px, 40, 20, 1240, 75);
+
+    // 5. Legacy backdrop on same colorful cover
+    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::Legacy));
+    for _ in 0..12 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let leg_bgra = save_shot(&mut ui, &mut renderer, "05_backdrop_legacy.png");
+    let leg_luma = region_mean_luma(&leg_bgra, w_px, 40, 20, 1240, 75);
+    println!("BACKDROP_LUMA hp_brightened={hp_luma:.4} legacy={leg_luma:.4}");
+    assert!(
+        hp_luma > 0.14 && hp_luma < 0.72,
+        "HighPrecision brightened luma out of healthy range: hp={hp_luma:.4}, legacy={leg_luma:.4}"
+    );
+
+    // Black-cover hold check: switch artwork_url to pitch-black while valid colorful cover is shown
+    ui.execute_action(UiAction::SetLyricsAuroraPipeline(LyricsAuroraPipeline::HighPrecision));
+    ui.smtc.artwork_url = Some("dev://art/colorful".to_string());
+    for _ in 0..10 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let before_black_bgra = save_shot(&mut ui, &mut renderer, "04_backdrop_high_precision_brightened.png");
+    let before_black_bg_luma = region_mean_luma(&before_black_bgra, w_px, 40, 20, 1240, 75);
+    let before_black_cov_luma = region_mean_luma(&before_black_bgra, w_px, 200, 220, 400, 420);
+    ui.smtc.artwork_url = Some("dev://art/black".to_string());
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let during_black_bgra = save_shot(&mut ui, &mut renderer, "05b_during_black.png");
+    let during_black_bg_luma = region_mean_luma(&during_black_bgra, w_px, 40, 20, 1240, 75);
+    let during_black_cov_luma = region_mean_luma(&during_black_bgra, w_px, 200, 220, 400, 420);
+    println!(
+        "BLACK_COVER_HOLD bg_before={before_black_bg_luma:.4} bg_during={during_black_bg_luma:.4} cov_before={before_black_cov_luma:.4} cov_during={during_black_cov_luma:.4}",
+    );
+    assert!(
+        during_black_bg_luma >= before_black_bg_luma * 0.85,
+        "Backdrop dropped dark when black cover arrived: before={before_black_bg_luma:.4} during={during_black_bg_luma:.4}"
+    );
+    assert!(
+        during_black_cov_luma >= before_black_cov_luma * 0.85,
+        "Cover card turned black when black cover arrived: before={before_black_cov_luma:.4} during={during_black_cov_luma:.4}"
+    );
+
+    // 6. Pure-white cover anti-flash guard under HighPrecision (wait past 2.0s crossfade!)
+    ui.smtc.artwork_url = Some("dev://art/white".to_string());
+    let white_start = Instant::now();
+    while white_start.elapsed() < Duration::from_millis(2200) {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    for _ in 0..4 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    let white_bgra = save_shot(&mut ui, &mut renderer, "06_backdrop_white_guard.png");
+    let white_luma = region_mean_luma(&white_bgra, w_px, 40, 20, 1240, 75);
+    println!("WHITE_GUARD_LUMA={white_luma:.4}");
+    assert!(
+        white_luma < 0.56,
+        "Pure-white cover flashed too bright under HighPrecision: luma={white_luma:.4}"
+    );
+
+    // Restore colorful cover for AudioLink shaders
+    ui.smtc.artwork_url = Some("dev://art/colorful".to_string());
+    let wait_cloudy_ready = |ui: &mut AppUi, r: &mut D2DRenderer, style: LyricsBackdropStyle, prev_bgra: &[u8]| {
+        ui.execute_action(UiAction::SetLyricsBackdropStyle(style));
+        let start = Instant::now();
+        let mut saw_change = false;
+        while start.elapsed() < Duration::from_secs(15) {
+            ui.step_and_render_ex(r, 1.0 / 60.0, true);
+            if r.has_viz_shaders_gpu() && !r.lyrics_style_is_crossfading() {
+                if let Ok((_, _, cur)) = r.readback_backbuffer_bgra() {
+                    if mean_abs_diff(&cur, prev_bgra, w_px, 40, 80, 1240, 150) > 2.0 {
+                        saw_change = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_change, "AudioLink shader {style:?} did not become Ready within 15s");
+        for _ in 0..8 {
+            ui.step_and_render_ex(r, 1.0 / 60.0, true);
+        }
+    };
+
+    // 7, 8, 9. AudioLink shaders: Silk, Pool, Latent
+    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Silk, &white_bgra);
+    let silk_bgra = save_shot(&mut ui, &mut renderer, "07_lyrics_silk.png");
+    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Pool, &silk_bgra);
+    let pool_bgra = save_shot(&mut ui, &mut renderer, "08_lyrics_pool.png");
+    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Latent, &pool_bgra);
+    let latent_bgra = save_shot(&mut ui, &mut renderer, "09_lyrics_latent.png");
+
+    // 10. Smooth style crossfade midpoint (ArtworkAurora -> Latent, reduce_motion = false)
+    ui.settings.reduce_motion = false;
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
+    for _ in 0..6 {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    }
+    std::thread::sleep(Duration::from_millis(820));
+    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    let (_, _, aurora_settled) = renderer.readback_backbuffer_bgra().expect("readback aurora settled");
+
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::Latent));
+    ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+    assert!(
+        renderer.lyrics_style_is_crossfading(),
+        "Switching ArtworkAurora -> Latent with !reduce_motion must activate smooth crossfade"
+    );
+    // Wait until Latent finishes reloading after leaving Cloudy mode and begins crossfading in.
+    let cf_wait = Instant::now();
+    let mut started_fade = false;
+    while cf_wait.elapsed() < Duration::from_secs(12) {
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, true);
+        if let Ok((_, _, cur)) = renderer.readback_backbuffer_bgra() {
+            if mean_abs_diff(&cur, &aurora_settled, w_px, 40, 20, 1240, 75) > 1.5 {
+                started_fade = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started_fade, "Latent never started fading over ArtworkAurora within 12s");
+    std::thread::sleep(Duration::from_millis(220));
+    let mid_bgra = save_shot(&mut ui, &mut renderer, "10_lyrics_style_crossfade_mid.png");
+    let diff_aurora = mean_abs_diff(&mid_bgra, &aurora_settled, w_px, 40, 20, 1240, 75);
+    let diff_latent = mean_abs_diff(&mid_bgra, &latent_bgra, w_px, 40, 20, 1240, 75);
+    let mid_luma = region_mean_luma(&mid_bgra, w_px, 40, 20, 1240, 75);
+    println!("CROSSFADE_MID diff_aurora={diff_aurora:.2} diff_latent={diff_latent:.2} mid_luma={mid_luma:.4}");
+    assert!(mid_luma > 0.08, "Mid-crossfade flashed too dark: {mid_luma:.4}");
+    assert!(
+        diff_aurora > 2.0 && diff_latent > 2.0,
+        "Mid-crossfade did not blend both styles: diff_aurora={diff_aurora:.2}, diff_latent={diff_latent:.2}"
+    );
+
+    assert_eq!(
+        renderer.total_d2d_end_draw_errors(),
+        0,
+        "ZERO Direct2D EndDraw errors allowed across all dev backdrop & About channel proofs"
+    );
+
+    // Restore global theme/language defaults cleanly
+    set_active_language(AppLanguage::ZhCn);
+    Theme::set_light_mode(false);
+    drop(renderer);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}

@@ -593,8 +593,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
     // Original parametric filmic soft-clip tone map (luminance-preserving + per-channel shoulder).
     float y_in = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    float lum_scale = 1.0 / (1.0 + 0.42 * max(y_in, 0.0));
-    float3 chan_soft = rgb / (1.0 + 0.35 * rgb);
+    float lum_scale = 1.0 / (1.0 + 0.28 * max(y_in, 0.0));
+    float3 chan_soft = rgb / (1.0 + 0.24 * rgb);
     rgb = lerp(rgb * lum_scale, chan_soft, 0.35);
 
     // Bright-cover dark-mode ceiling guard: prevents pure-white covers from flashing behind white lyrics.
@@ -1025,7 +1025,7 @@ impl LyricsBackdropGpu {
                 vs_t,
             )?;
             let ps_mesh = get_or_compile_hlsl(
-                &p.scoped_cache_key("lyrics_backdrop_mesh_ps_v1"),
+                &p.scoped_cache_key("lyrics_backdrop_mesh_ps_v2"),
                 HLSL_MESH_PS,
                 b"lyrics_backdrop_mesh_ps\0",
                 ps_t,
@@ -1387,8 +1387,11 @@ impl LyricsBackdropGpu {
                 (0.78, -0.25, 0.15, -70.0, 0.74, 1.0),
                 (0.78, 0.58, 0.55, 90.0, 0.70, 1.0),
             ];
-            let base_scrim = if is_light { 0.35 } else { 0.50 }
-                + bright_t * if is_light { 0.14 } else { 0.28 };
+            let base_scrim = if is_light {
+                0.32 + bright_t * 0.14
+            } else {
+                (if params.free_blur { 0.34 } else { 0.40 }) + bright_t * 0.36
+            };
             for (i, &(base_sc, ox, oy, period, alpha_w, feathered)) in
                 instances.iter().enumerate()
             {
@@ -1468,7 +1471,7 @@ impl LyricsBackdropGpu {
             let lift = if is_light {
                 0.10
             } else {
-                0.045 * (1.0 - 0.75 * bright_t)
+                0.050 * (1.0 - 0.78 * bright_t)
             };
             let ceiling_luma = 1.0 - 0.48 * bright_t; // dark mode pure-white art capped ~0.52
             let mesh_cb = MeshCB {
@@ -1585,5 +1588,31 @@ mod tests {
             (var.sqrt() * std::f32::consts::SQRT_2 - BLUR_SIGMA_TOTAL).abs() < 4.5,
             "two-pass sigma_total mismatch"
         );
+    }
+
+    #[test]
+    fn high_precision_backdrop_brightness_sits_between_old_dark_and_legacy() {
+        let eval_hp = |rgb: f32, bright_t: f32, free_blur: bool| -> f32 {
+            let base_scrim = (if free_blur { 0.34 } else { 0.40 }) + bright_t * 0.36;
+            let lift = 0.050 * (1.0 - 0.78 * bright_t);
+            let lifted = (rgb * (1.0 - base_scrim)) * (1.0 - lift) + lift;
+            let lum_scale = 1.0 / (1.0 + 0.28 * lifted.max(0.0));
+            let chan_soft = lifted / (1.0 + 0.24 * lifted);
+            lifted * lum_scale * 0.65 + chan_soft * 0.35
+        };
+        let old_hp = 0.311f32;
+        let legacy_free = 0.65 * (1.0 - 0.24);
+        let new_hp_free = eval_hp(0.65, 0.0, true);
+        let new_hp_soft = eval_hp(0.65, 0.0, false);
+        assert!(
+            new_hp_free > old_hp && new_hp_free < legacy_free,
+            "free_blur={new_hp_free} not between old={old_hp} and legacy={legacy_free}"
+        );
+        assert!(
+            new_hp_soft > old_hp && new_hp_soft < 0.65 * (1.0 - 0.34),
+            "soft={new_hp_soft} not between old={old_hp} and legacy_soft"
+        );
+        let white_dark = eval_hp(1.0, 1.0, true);
+        assert!(white_dark < 0.52, "pure white cover too bright: {white_dark}");
     }
 }

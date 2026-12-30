@@ -77,6 +77,9 @@ const BG_ANY: &[Need] = &[Only("不适用于默认背景", |ui| {
     ui.settings.custom_bg_mode != CustomBgMode::Default
 })];
 const AUTO_EMPHASIS: &[Need] = &[On("自动强调歌词", |ui| ui.settings.lyrics_auto_emphasis)];
+const AURORA_ONLY: &[Need] = &[Only("仅在封面流光背景时可用", |ui| {
+    ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+})];
 const ANTIALIASING: &[Need] = &[On("歌词页抗锯齿", |ui| ui.settings.lyrics_antialiasing_enabled)];
 const BADGE: &[Need] = &[BADGE_ON];
 const BADGE_ON: Need = On("显示音质标识", |ui| ui.settings.lyrics_audio_quality_badge.enabled);
@@ -282,8 +285,9 @@ index! {
         "进度波浪效果", "歌词进度边界弹性波浪" => ToggleLyricsFrontierWave,
         "中日文字形变", "中文/日文等方块字扭曲动效 波浪" => ToggleLyricsCjkWaveShear,
         "行末单词渐亮", "末尾停留整词渐亮 发光" => ToggleLyricsEndHoldGlow,
-        "背景渲染", "歌词背景渲染管线 标准 轻量 经典轻量 高精度 卡顿" => SetLyricsAuroraPipeline(_),
-        "流动封面背景", "歌词页流动封面纹理 FreeBlur 模糊" => ToggleLyricsBlurMode,
+        "背景样式", "封面流光 丝绸流光 夏日波纹 隐现像素 AudioLink 波纹 像素 歌词背景" => SetLyricsBackdropStyle(_),
+        "背景渲染", "歌词背景渲染管线 标准 轻量 经典轻量 高精度 卡顿" [AURORA_ONLY] => SetLyricsAuroraPipeline(_),
+        "流动封面背景", "歌词页流动封面纹理 FreeBlur 模糊" [AURORA_ONLY] => ToggleLyricsBlurMode,
         "降低未唱歌词清晰度", "未唱歌词轻度降采样节能 模糊 省电" => ToggleLyricsBlurDownsample,
         "歌词页抗锯齿", "歌词 锯齿 平滑 清晰 MSAA TAA" => ToggleLyricsAntialiasing,
         "抗锯齿性能档位", "歌词 锯齿 MSAA TAA" [ANTIALIASING] => SetLyricsAntialiasingMode(_),
@@ -348,6 +352,7 @@ index! {
     About () => {
         "关于", "关于与更新",
         "检查更新", "版本 升级 更新 GitHub Releases" => CheckForUpdates,
+        "更新通道", "稳定版 抢鲜体验 预发布 prerelease dev 关于" => SetUpdateChannel(_),
         "更新日志", "版本 更新概要 新功能 changelog whats new" => OpenWhatsNewModal,
         "运行与崩溃日志", "日志目录 log 崩溃" => OpenLogsFolder,
         "GitHub 仓库", "项目主页 源代码 反馈 帮助 问题" => OpenUrl(_),

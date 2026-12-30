@@ -3437,6 +3437,10 @@ fn test_hard_gate_2_zero_d2d_end_draw_errors_and_seek_scroll_unlock() {
         // Phase B (35 frames): Non-aurora cached mesh frames (lyrics_free_blur = false)
         ui.settings.lyrics_free_blur = false;
         ui.lyrics_view.music_free_blur = false;
+        // Let the 0.72s backdrop style crossfade settle before asserting cached non-aurora frames.
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
+        std::thread::sleep(std::time::Duration::from_millis(760));
+        ui.step_and_render_ex(&mut renderer, 1.0 / 60.0, false);
         for f in 0..35 {
             hg2_smtc.position_sec = 4.15 + (f as f64) * 0.05;
             ui.on_playback_state_changed(hg2_smtc.clone());

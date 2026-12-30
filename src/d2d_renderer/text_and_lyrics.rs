@@ -2939,6 +2939,8 @@ impl D2DRenderer {
         self.lyrics_mesh_bmp = None;
         self.lyrics_mesh_out_bmp = None;
         self.mesh_cover_fade = Default::default();
+        self.lyrics_backdrop_trans = Default::default();
+        self.last_lyrics_backdrop_src = None;
         self.aurora_opt.reset();
         for slot in &mut self.row_fx_slots {
             slot.bitmap = None;

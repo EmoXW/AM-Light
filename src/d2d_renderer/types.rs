@@ -1148,6 +1148,46 @@ impl LyricsAuroraPipeline {
     }
 }
 
+/// Selectable Lyrics page backdrop style.
+/// - `ArtworkAurora`: Rotating album-artwork flowing aurora ("封面流光", default).
+/// - `Silk`: AudioLink Cloudy Silk domain-warped folds ("丝绸流光").
+/// - `Pool`: AudioLink Cloudy Summer Pool Voronoi caustics + ripples ("夏日波纹").
+/// - `Latent`: AudioLink Folia x Cloudy 6-color swirled mesh + ordered dither ("隐现像素").
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum LyricsBackdropStyle {
+    #[default]
+    ArtworkAurora,
+    Silk,
+    Pool,
+    Latent,
+}
+
+impl LyricsBackdropStyle {
+    pub const ALL: [Self; 4] = [Self::ArtworkAurora, Self::Silk, Self::Pool, Self::Latent];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ArtworkAurora => "封面流光",
+            Self::Silk => "丝绸流光",
+            Self::Pool => "夏日波纹",
+            Self::Latent => "隐现像素",
+        }
+    }
+
+    #[inline]
+    pub const fn cloudy_preset(self) -> Option<crate::viz_shaders_gpu::CloudyBackdropPreset> {
+        match self {
+            Self::ArtworkAurora => None,
+            Self::Silk => Some(crate::viz_shaders_gpu::CloudyBackdropPreset::Silk),
+            Self::Pool => Some(crate::viz_shaders_gpu::CloudyBackdropPreset::Pool),
+            Self::Latent => Some(crate::viz_shaders_gpu::CloudyBackdropPreset::Latent),
+        }
+    }
+}
+
 /// Three-tier visual rendering optimization profile controlling optical approximations in
 /// Liquid Glass shaders (lyrics aurora and active lyrics glow are decoupled from this tier and
 /// always render at full v0.3.0 optical fidelity).

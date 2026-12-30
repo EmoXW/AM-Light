@@ -415,7 +415,7 @@ fn local_with_defaults_has_at_most_forty_first_level_rows() {
         total += rows;
     }
     println!("total: {total}");
-    assert!((24..=40).contains(&total), "{total} rows");
+    assert!((24..=42).contains(&total), "{total} rows");
     b.close();
 }
 

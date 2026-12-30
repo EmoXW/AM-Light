@@ -5266,35 +5266,58 @@ impl AppUi {
         y += group_height(header, h, 0.0);
 
         let header = "背景与清晰度";
+        let style = self.settings.lyrics_backdrop_style;
+        let is_artwork_aurora = style == LyricsBackdropStyle::ArtworkAurora;
         let smooth = self.settings.lyrics_antialiasing_enabled;
-        let h = 54.0 + ROW_H * 3.0 + if smooth { DEP_H } else { 0.0 };
+        let h = 54.0
+            + if is_artwork_aurora { 54.0 + ROW_H } else { 0.0 }
+            + ROW_H * 2.0
+            + if smooth { DEP_H } else { 0.0 };
         let group_h = group_height(header, h, 20.0);
         if on_screen(y, group_h, view_h) {
             let cy = Self::draw_settings_card(r, cx, y, cw, header, h);
             let mut next = row_cursor(cx, cy, cw);
-            let pipeline = self.settings.lyrics_aurora_pipeline;
             self.draw_settings_segmented_row(
                 r,
                 next(54.0),
                 RowKind::First,
-                "背景渲染",
-                240.0,
-                [
-                    ("标准", LyricsAuroraPipeline::HighPrecision),
-                    ("轻量", LyricsAuroraPipeline::Legacy),
-                ]
-                .map(|(label, v)| (label, pipeline == v, UiAction::SetLyricsAuroraPipeline(v))),
+                "背景样式",
+                380.0,
+                LyricsBackdropStyle::ALL.map(|v| {
+                    (
+                        v.label(),
+                        style == v,
+                        UiAction::SetLyricsBackdropStyle(v),
+                    )
+                }),
             );
-            self.draw_settings_toggle_row(
-                r,
-                next(ROW_H),
-                RowKind::Next,
-                SettingsToggleId::LyricsFreeBlur,
-                "流动封面背景",
-                "",
-                self.settings.lyrics_free_blur,
-                UiAction::ToggleLyricsBlurMode,
-            );
+            if is_artwork_aurora {
+                let pipeline = self.settings.lyrics_aurora_pipeline;
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "背景渲染",
+                    240.0,
+                    [
+                        ("标准", LyricsAuroraPipeline::HighPrecision),
+                        ("轻量", LyricsAuroraPipeline::Legacy),
+                    ]
+                    .map(|(label, v)| {
+                        (label, pipeline == v, UiAction::SetLyricsAuroraPipeline(v))
+                    }),
+                );
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsFreeBlur,
+                    "流动封面背景",
+                    "",
+                    self.settings.lyrics_free_blur,
+                    UiAction::ToggleLyricsBlurMode,
+                );
+            }
             self.draw_settings_toggle_row(
                 r,
                 next(ROW_H),
@@ -5337,7 +5360,11 @@ impl AppUi {
                 cx,
                 cy + h,
                 cw,
-                "卡顿时可将背景渲染改为轻量。",
+                if is_artwork_aurora {
+                    "卡顿时可将背景渲染改为轻量。"
+                } else {
+                    "丝绸流光、夏日波纹与隐现像素由 AudioLink 着色器实时渲染。"
+                },
                 20.0,
             );
         }
@@ -6359,7 +6386,7 @@ impl AppUi {
                 .clone()
                 .map(|url| ("前往下载", String::new(), UiAction::OpenUrl(url)))
         };
-        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 });
+        let h = ROW_H * (7.0 + if update.is_some() { 1.0 } else { 0.0 }) + 54.0;
         if !on_screen(y, h, view_h) {
             return y + group_height("", h, 0.0);
         }
@@ -6378,13 +6405,31 @@ impl AppUi {
             .clone()
             .unwrap_or_else(|| self.settings.update_channel.status_fallback().to_string());
         let has_crash = crate::logger::has_recent_crash_log();
-        let mut links = vec![(
+        let check_row = next(ROW_H);
+        Self::draw_ipad_divider(r, cx, cw, check_row.y);
+        self.draw_ipad_action_link_row(
+            r,
+            check_row,
             if checking { "正在检查…" } else { "检查更新" },
-            status,
+            &status,
             blue,
             false,
             (!checking).then_some(UiAction::CheckForUpdates),
-        )];
+        );
+        let channel = self.settings.update_channel;
+        self.draw_settings_segmented_row(
+            r,
+            next(54.0),
+            RowKind::Next,
+            "更新通道",
+            260.0,
+            [
+                ("稳定版", updater::UpdateChannel::Stable),
+                ("抢鲜体验", updater::UpdateChannel::Prerelease),
+            ]
+            .map(|(label, ch)| (label, channel == ch, UiAction::SetUpdateChannel(ch))),
+        );
+        let mut links = Vec::new();
         if let Some((label, detail, action)) = update {
             links.push((label, detail, Theme::signal_green(), true, Some(action)));
         }

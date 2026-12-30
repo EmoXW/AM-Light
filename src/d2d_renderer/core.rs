@@ -1514,6 +1514,8 @@ impl D2DRenderer {
                 audiolink_curved_stage_unavailable: false,
                 lyrics_backdrop_gpu: None,
                 lyrics_backdrop_gpu_failed: false,
+                lyrics_backdrop_trans: Default::default(),
+                last_lyrics_backdrop_src: None,
                 font_cache: HashMap::new(),
                 ellipsis_cache: HashMap::new(),
                 text_layout_cache: IndexLru::with_capacity(1024),
@@ -1840,6 +1842,9 @@ impl D2DRenderer {
     /// Pre-frame check matching `draw_lyrics_artwork_mesh_bg` so callers deciding `Present1`
     /// partial dirty rects BEFORE `begin_draw_dirty` never clip an upcoming 30 Hz aurora rebake.
     pub fn will_lyrics_aurora_rebake(&self, artwork_key: Option<&str>, free_blur: bool) -> bool {
+        if self.lyrics_style_is_crossfading() {
+            return true;
+        }
         if self.target_bitmap.is_none() || self.mesh_blur_effect.is_none() {
             return true;
         }
@@ -1848,6 +1853,9 @@ impl D2DRenderer {
         };
         let stem = crate::viz_support::artwork_canonical_stem_ref(k);
         if !self.hero_cache.contains_key(stem) && !self.thumb_cache.contains_key(stem) {
+            return true;
+        }
+        if self.is_artwork_near_black(k, false) {
             return true;
         }
         if self.lyrics_aurora_pipeline == LyricsAuroraPipeline::HighPrecision

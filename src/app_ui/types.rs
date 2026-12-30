@@ -2071,6 +2071,7 @@ pub enum UiAction {
     ToggleLiveEqIconSpectrum,
     ToggleAggressiveMemoryRelease,
     ToggleLyricsBlurMode,
+    SetLyricsBackdropStyle(LyricsBackdropStyle),
     SetLyricsAuroraPipeline(LyricsAuroraPipeline),
     SetVisualRenderTier(VisualRenderTier),
     ToggleLyricsAuroraPipeline,

@@ -87,6 +87,8 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Replace the high-precision lyrics backdrop with a native Direct3D 11 three-pass renderer featuring double-slot crossfades, procedural mesh breathing warp, and 3-band audio reactivity (keeping Legacy mode as fallback).
 - Add a rounded frosted system tray context menu with cover art, track info, favorite toggle, playback controls, and desktop lyrics/lock/mini-window switches.
 - Expand global hotkeys to 13 actions with per-shortcut enable/disable toggles, an interactive visual keyboard editor, modifier layer switching, and one-click key assignment.
+- Add an Update Channel switcher (Stable / Early Access) under Settings → About synced with General.
+- Add AudioLink shader backdrops (Silk Sheen, Summer Pool, Latent Pixels) to Lyrics backdrop styles with smooth crossfade transitions.
 
 ### Bug Fixes
 - Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.
@@ -95,9 +97,11 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Fix intermittent hover flicker on Apple Music Home motion covers.
 - Fix Bilibili QR login code size, credential parsing, and silent polling errors.
 - Fix KuGou Concept VIP tracks capping at 1-minute previews and distinguish Concept VIP from Super VIP badges.
+- Fix intermittent black cover and backdrop flashes during lyrics track switches or slow artwork loads.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.
+- Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
 
 ## What's new in v0.5.0
 

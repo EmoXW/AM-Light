@@ -20,7 +20,7 @@ use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
     self, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
-    LyricsAuroraPipeline, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
+    LyricsAuroraPipeline, LyricsBackdropStyle, LyricsLatinLetterSpacing, SfIcon, TextAlign, UiSurfaceStyle,
     BACKDROP_DIRTY_ALL, BACKDROP_DIRTY_BOTTOM, BACKDROP_DIRTY_TOP,
 };
 use crate::liquid_glass_gpu::{GlassUserTint, LiquidGlassStyle, LiquidGlassTuning};

@@ -1750,6 +1750,25 @@ pub struct LyricsViewState {
     pointer_idle_sec: f32,
     /// The renderer is still blending the background over to a new cover.
     aurora_fading: bool,
+    /// Active lyrics backdrop style (`ArtworkAurora` / `Silk` / `Pool` / `Latent`).
+    pub backdrop_style: crate::d2d_renderer::LyricsBackdropStyle,
+    /// True while a backdrop style/pipeline/cover-ready crossfade is active.
+    backdrop_style_fading: bool,
+    /// Whether the most recently drawn track had a non-empty title (guards transient missing art).
+    last_has_active_track: bool,
+    /// Last verified non-black cached artwork key (used to avoid dark mini-cover flashes).
+    last_valid_artwork_key: Option<String>,
+    cloudy_time_sec: f32,
+    cloudy_mesh_time_sec: f32,
+    cloudy_beat_pulse: f32,
+    cloudy_prev_bass: f32,
+    cloudy_drops: [[f32; 4]; 8],
+    cloudy_drop_cursor: usize,
+    cloudy_last_drop_t: f32,
+    cloudy_leaves: [[f32; 4]; 6],
+    cloudy_smooth_palette: [[f32; 4]; 6],
+    cloudy_palette_init: bool,
+    cloudy_last_preset: Option<crate::viz_shaders_gpu::CloudyBackdropPreset>,
     /// Lines of the previous song, fading out where they stood.
     outgoing_lines: Option<OutgoingLines>,
     /// The last frame showed lyric lines, inside this rect.
@@ -1892,6 +1911,21 @@ impl Default for LyricsViewState {
             page_fresh: false,
             pointer_idle_sec: 0.0,
             aurora_fading: false,
+            backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
+            backdrop_style_fading: false,
+            last_has_active_track: false,
+            last_valid_artwork_key: None,
+            cloudy_time_sec: 0.0,
+            cloudy_mesh_time_sec: 0.0,
+            cloudy_beat_pulse: 0.0,
+            cloudy_prev_bass: 0.0,
+            cloudy_drops: [[0.0; 4]; 8],
+            cloudy_drop_cursor: 0,
+            cloudy_last_drop_t: -10.0,
+            cloudy_leaves: crate::viz_shaders_gpu::VizBackdropParams::default().leaves,
+            cloudy_smooth_palette: [[0.0; 4]; 6],
+            cloudy_palette_init: false,
+            cloudy_last_preset: None,
             outgoing_lines: None,
             lines_on_screen: false,
             last_lines_clip: RectF::default(),
@@ -2296,7 +2330,10 @@ impl LyricsViewState {
     /// Pre-frame check for whether the upcoming Lyrics frame will rebake the full-window aurora.
     #[inline]
     pub fn will_aurora_rebake(&self, r: &D2DRenderer, artwork_key: Option<&str>) -> bool {
-        !self.last_draw_drew_mesh || r.will_lyrics_aurora_rebake(artwork_key, self.music_free_blur)
+        self.backdrop_style != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+            || r.lyrics_style_is_crossfading()
+            || !self.last_draw_drew_mesh
+            || r.will_lyrics_aurora_rebake(artwork_key, self.music_free_blur)
     }
 
     /// Computes conservative dynamic dirty rectangles for `Present1` partial presentation on
@@ -2868,6 +2905,67 @@ impl LyricsViewState {
             }
         }
 
+        if let Some(preset) = self.backdrop_style.cloudy_preset() {
+            let bass = bass_energy.clamp(0.0, 1.0);
+            if !reduce_motion {
+                let speed_mul = if is_playing { 1.0 + bass * 0.45 } else { 0.35 };
+                self.cloudy_time_sec += phase_dt * speed_mul;
+                self.cloudy_mesh_time_sec += phase_dt * (if is_playing { 0.85 } else { 0.25 });
+                self.cloudy_beat_pulse =
+                    (self.cloudy_beat_pulse * (-phase_dt * 4.5).exp()).max(0.0);
+                if bass - self.cloudy_prev_bass > 0.14
+                    && self.cloudy_time_sec - self.cloudy_last_drop_t > 0.42
+                {
+                    let slot = self.cloudy_drop_cursor % self.cloudy_drops.len();
+                    let seed = self.cloudy_drop_cursor as f32 * 2.399_963;
+                    let rx = 0.5 + 0.34 * seed.cos();
+                    let ry = 0.5 + 0.32 * seed.sin();
+                    self.cloudy_drops[slot] = [rx, ry, self.cloudy_time_sec, (0.45 + bass * 0.55).min(1.0)];
+                    self.cloudy_drop_cursor = self.cloudy_drop_cursor.wrapping_add(1);
+                    self.cloudy_last_drop_t = self.cloudy_time_sec;
+                    self.cloudy_beat_pulse = 1.0;
+                }
+                for (i, leaf) in self.cloudy_leaves.iter_mut().enumerate() {
+                    if leaf[3] > 0.001 {
+                        let fi = i as f32;
+                        leaf[0] = (leaf[0] + phase_dt * (0.006 + 0.002 * fi)).rem_euclid(1.2) - 0.1;
+                        leaf[1] = (leaf[1] + phase_dt * (0.004 * (self.cloudy_time_sec * 0.3 + fi).sin())).clamp(0.05, 0.95);
+                        leaf[2] += phase_dt * (0.04 + 0.015 * (fi + 1.0));
+                    }
+                }
+            }
+            self.cloudy_prev_bass = bass;
+
+            let accent = self
+                .smooth_palette
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let score = |c: &Color| {
+                        let mx = c.r.max(c.g).max(c.b);
+                        let mn = c.r.min(c.g).min(c.b);
+                        let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+                        if lum > 0.08 { mx - mn } else { -1.0 }
+                    };
+                    score(a).total_cmp(&score(b))
+                })
+                .unwrap_or(self.smooth_palette[0]);
+            let target_cloudy = crate::viz_shaders_gpu::palette_from_accent(accent, preset);
+            if !self.cloudy_palette_init || self.cloudy_last_preset != Some(preset) {
+                self.cloudy_smooth_palette = target_cloudy;
+                self.cloudy_palette_init = true;
+                self.cloudy_last_preset = Some(preset);
+            } else {
+                let rate = (1.0 - (-dt * 4.5).exp()).clamp(0.01, 1.0);
+                for i in 0..6 {
+                    for c in 0..4 {
+                        self.cloudy_smooth_palette[i][c] +=
+                            (target_cloudy[i][c] - self.cloudy_smooth_palette[i][c]) * rate;
+                    }
+                }
+            }
+        }
+
         // Apple Music cover spring: 1.00 when playing, 0.83 when paused (sub-stepped & hitch-safe!)
         let cov_target = if is_playing { 1.0 } else { 0.83 };
         let mut cov_sp = Spring1D {
@@ -3118,7 +3216,8 @@ impl LyricsViewState {
         }
     }
 
-    /// The album's colours that flow behind the page. Returns whether they come from the cover.
+    /// The album's colours (or AudioLink shader) that flow behind the page.
+    /// Returns whether the backdrop is artwork/shader-driven rather than the fallback orbs.
     fn draw_backdrop(
         &self,
         r: &mut D2DRenderer,
@@ -3128,19 +3227,40 @@ impl LyricsViewState {
     ) -> bool {
         let (phase, palette, free) = (self.mesh_phase, &self.smooth_palette, self.music_free_blur);
         let bands = [bass_energy, self.audio_bands[1], self.audio_bands[2]];
-        let drew_mesh = r.draw_lyrics_artwork_mesh_bg_with_bands(
+        let cloudy_params = self.backdrop_style.cloudy_preset().map(|preset| {
+            let pal = if self.cloudy_palette_init && self.cloudy_last_preset == Some(preset) {
+                self.cloudy_smooth_palette
+            } else {
+                crate::viz_shaders_gpu::palette_from_accent(self.smooth_palette[0], preset)
+            };
+            crate::viz_shaders_gpu::VizBackdropParams {
+                preset,
+                time_sec: self.cloudy_time_sec,
+                mesh_time_sec: self.cloudy_mesh_time_sec,
+                bass: bass_energy.clamp(0.0, 1.0),
+                mid: self.audio_bands[1].clamp(0.0, 1.0),
+                high: self.audio_bands[2].clamp(0.0, 1.0),
+                beat_pulse: self.cloudy_beat_pulse.clamp(0.0, 1.0),
+                dpi_scale: r.dpi_scale,
+                pointer: [0.0; 4],
+                pointer_pull: [0.0; 2],
+                palette: pal,
+                drops: self.cloudy_drops,
+                leaves: self.cloudy_leaves,
+            }
+        });
+        r.draw_lyrics_backdrop_unified(
             win_rect,
+            self.backdrop_style,
             artwork_key,
+            self.last_has_active_track,
             phase,
             bands,
             palette,
             free,
             self.animator.reduce_motion,
-        );
-        if !drew_mesh {
-            r.draw_lyrics_fallback_aurora_bg(win_rect, phase, bass_energy, palette, free);
-        }
-        drew_mesh
+            cloudy_params.as_ref(),
+        )
     }
 
     /// Leaves `shown` of the page drawn last, over its background.
@@ -3261,13 +3381,28 @@ impl LyricsViewState {
 
         // 1. True GPU Rotating Album-Artwork Mesh Background (1:1 with LyricsBlossom & MusicFreeBlur!)
         // Always preserved even when「降低透明度」is enabled so UI opacity never disables Lyrics aurora!
+        self.last_has_active_track = !title_trim.is_empty();
+        if let Some(k) = artwork_key {
+            if !k.is_empty() && r.has_artwork(k, false) && !r.is_artwork_near_black(k, false) {
+                if self.last_valid_artwork_key.as_deref() != Some(k) {
+                    self.last_valid_artwork_key = Some(k.to_string());
+                }
+            }
+        } else if title_trim.is_empty() {
+            self.last_valid_artwork_key = None;
+        }
         let prev_aurora_seq = r.lyrics_aurora_bake_seq();
         // Without a cover its colours are painted instead, with the same dark veil.
         let drew_mesh = self.draw_backdrop(r, win_rect, artwork_key, bass_energy);
         let new_aurora_seq = r.lyrics_aurora_bake_seq();
+        self.backdrop_style_fading = r.lyrics_style_is_crossfading();
         self.aurora_fading = drew_mesh && r.lyrics_aurora_is_fading();
-        self.last_frame_aurora_rebaked =
-            !drew_mesh || new_aurora_seq != prev_aurora_seq || new_aurora_seq != self.last_seen_aurora_bake_seq;
+        self.last_frame_aurora_rebaked = self.backdrop_style
+            != crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora
+            || self.backdrop_style_fading
+            || !drew_mesh
+            || new_aurora_seq != prev_aurora_seq
+            || new_aurora_seq != self.last_seen_aurora_bake_seq;
         self.last_seen_aurora_bake_seq = new_aurora_seq;
         self.last_draw_drew_mesh = drew_mesh;
         self.last_draw_win_size = (win_rect.w.round() as i32, win_rect.h.round() as i32);
@@ -4394,12 +4529,15 @@ impl LyricsViewState {
         let art_r = RectF::new(cx, cy - 20.0, 40.0, 40.0);
         let meta_x = art_r.right() + 12.0;
         let meta_w = (tr_r.x - 18.0 - meta_x).max(60.0);
-        let drew_cov = artwork_key
-            .map(|k| {
-                r.draw_rounded_artwork(k, false, art_r, 8.0, sa)
-                    || r.draw_rounded_artwork(k, true, art_r, 8.0, sa)
-            })
-            .unwrap_or(false);
+        let effective_art_key = artwork_key.filter(|k| !r.is_artwork_near_black(k, false));
+        let drew_cov = r.draw_rounded_artwork_with_underlay(
+            effective_art_key,
+            self.last_valid_artwork_key.as_deref(),
+            false,
+            art_r,
+            8.0,
+            sa,
+        );
         if !drew_cov {
             r.fill_rounded_rect(art_r, 8.0, Color::rgba(255, 255, 255, 0.12));
             r.draw_icon(SfIcon::MusicNote, art_r.inset(10.0, 10.0), Color::rgba(255, 255, 255, 0.50));

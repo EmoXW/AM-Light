@@ -320,15 +320,18 @@ pub(crate) struct CoverSwap {
 
 impl CoverSwap {
     const SEC: f32 = 0.45;
-    /// How long the old cover stays up while the new one loads.
-    const MAX_WAIT_SEC: f32 = 2.0;
+    /// How long the old cover stays up while the new one loads or is still black.
+    const MAX_WAIT_SEC: f32 = 8.0;
 
-    /// `is_ready` tells whether a cover can be drawn now, `same_art` whether two addresses are the
-    /// same picture in different sizes.
+    /// `is_ready` tells whether a cover can be drawn now (and is not a near-black placeholder),
+    /// `same_art` whether two addresses are the same picture in different sizes, and
+    /// `has_active_track` prevents transient empty artwork keys during song switches from
+    /// blanking out the currently visible cover.
     pub(super) fn set(
         &mut self,
         want: &str,
         animate: bool,
+        has_active_track: bool,
         is_ready: impl Fn(&str) -> bool,
         same_art: impl Fn(&str, &str) -> bool,
     ) {
@@ -337,7 +340,7 @@ impl CoverSwap {
             return;
         }
         let same = !self.cur.is_empty() && !want.is_empty() && same_art(&self.cur, want);
-        if !self.shown || !animate || same {
+        if !self.shown || same {
             self.cur = want.to_string();
             if !same {
                 self.prev.clear();
@@ -346,16 +349,20 @@ impl CoverSwap {
             self.shown = true;
             return;
         }
-        if !want.is_empty()
-            && !self.cur.is_empty()
-            && !is_ready(want)
+        // Hold the previous visible cover whenever the incoming key is unloaded, near-black, or
+        // transiently empty while a track is active — even when `reduce_motion` disables crossfade.
+        if !self.cur.is_empty()
             && self.waited_sec < Self::MAX_WAIT_SEC
+            && ((!want.is_empty() && !is_ready(want)) || (want.is_empty() && has_active_track))
         {
             self.waiting = true;
             return;
         }
         self.prev = std::mem::replace(&mut self.cur, want.to_string());
-        self.t = 0.0;
+        self.t = if animate { 0.0 } else { 1.0 };
+        if !animate {
+            self.prev.clear();
+        }
         self.waited_sec = 0.0;
     }
 
@@ -397,7 +404,7 @@ fn draw_cover_layer(
     let drew = if crossfading {
         r.draw_rounded_artwork_flat(key, true, rect, radius, alpha)
     } else {
-        r.draw_rounded_artwork(key, true, rect, radius, alpha)
+        r.draw_rounded_artwork_over_glass(key, true, rect, radius, alpha)
     };
     if !drew {
         r.fill_rounded_rect(rect, radius, Color::rgba(255, 255, 255, 0.10 * alpha));
@@ -615,6 +622,7 @@ impl LyricsViewState {
             || self.artist_swap.is_moving()
             || self.rows.is_moving()
             || self.aurora_fading
+            || self.backdrop_style_fading
             || self.outgoing_lines.is_some()
     }
 
@@ -628,10 +636,12 @@ impl LyricsViewState {
         reduce_motion: bool,
         sa: f32,
     ) {
+        let has_active_track = self.last_has_active_track;
         self.cover_swap.set(
             artwork.unwrap_or(""),
             !reduce_motion,
-            |key| r.has_artwork(key, false),
+            has_active_track,
+            |key| r.has_artwork(key, false) && !r.is_artwork_near_black(key, false),
             same_cover_art,
         );
         self.last_draw_cover_rect = cover.rect;
@@ -657,8 +667,9 @@ impl LyricsViewState {
             let swap = &self.cover_swap;
             let t = swap.progress();
             if t < 1.0 {
-                // A drawable cover hides the old one by itself; the placeholder is see-through.
-                let cur_covers = r.has_artwork(&swap.cur, false);
+                // A drawable non-black cover hides the old one by itself; the placeholder is see-through.
+                let cur_covers = r.has_artwork(&swap.cur, false)
+                    && !r.is_artwork_near_black(&swap.cur, false);
                 let prev_alpha = if cur_covers { 1.0 } else { 1.0 - t };
                 draw_cover_layer(r, &swap.prev, rect, radius, note, prev_alpha * sa, true);
                 draw_cover_layer(r, &swap.cur, rect, radius, note, t * sa, true);
@@ -869,30 +880,38 @@ mod tests {
     fn the_old_cover_stays_until_the_new_one_can_be_drawn() {
         let mut swap = CoverSwap::default();
         let never_same = |_: &str, _: &str| false;
-        swap.set("a", true, |_| true, never_same);
+        swap.set("a", true, true, |_| true, never_same);
         assert!(!swap.is_moving(), "the first cover needs no fade");
 
         for _ in 0..30 {
-            swap.set("b", true, |_| false, never_same);
+            swap.set("b", true, true, |_| false, never_same);
             swap.step(DT, false);
         }
         assert_eq!(swap.cur, "a");
         assert!(swap.is_moving());
 
-        swap.set("b", true, |_| true, never_same);
+        swap.set("b", true, true, |_| true, never_same);
         assert_eq!((swap.cur.as_str(), swap.prev.as_str()), ("b", "a"));
         assert_eq!(swap.progress(), 0.0);
         for _ in 0..40 {
-            swap.set("b", true, |_| true, never_same);
+            swap.set("b", true, true, |_| true, never_same);
             swap.step(DT, false);
         }
         assert!(!swap.is_moving());
         assert_eq!(swap.progress(), 1.0);
         assert!(swap.prev.is_empty());
 
-        // A cover that never arrives gives way to the placeholder in the end.
-        for _ in 0..200 {
-            swap.set("c", true, |_| false, never_same);
+        // Transient empty artwork while a track is active keeps the previous cover up.
+        for _ in 0..30 {
+            swap.set("", true, true, |_| false, never_same);
+            swap.step(DT, false);
+        }
+        assert_eq!(swap.cur, "b");
+        assert!(swap.is_moving());
+
+        // A cover that never arrives (or stays black past MAX_WAIT_SEC) gives way eventually.
+        for _ in 0..600 {
+            swap.set("c", true, true, |_| false, never_same);
             swap.step(DT, false);
         }
         assert_eq!(swap.cur, "c");
@@ -902,8 +921,8 @@ mod tests {
     #[test]
     fn a_larger_copy_of_the_same_cover_replaces_it_without_a_fade() {
         let mut swap = CoverSwap::default();
-        swap.set("art@160", true, |_| true, |_, _| true);
-        swap.set("art@1200", true, |_| true, |_, _| true);
+        swap.set("art@160", true, true, |_| true, |_, _| true);
+        swap.set("art@1200", true, true, |_| true, |_, _| true);
         assert_eq!(swap.cur, "art@1200");
         assert!(!swap.is_moving());
     }

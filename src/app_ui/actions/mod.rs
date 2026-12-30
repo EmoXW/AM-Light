@@ -4403,6 +4403,22 @@ impl AppUi {
                 self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
                 self.save_settings();
             }
+            UiAction::SetLyricsBackdropStyle(style) => {
+                if self.settings.lyrics_backdrop_style != style {
+                    self.settings.lyrics_backdrop_style = style;
+                    self.lyrics_view.backdrop_style = style;
+                    if let Some(preset) = style.cloudy_preset() {
+                        crate::viz_shaders_gpu::VizShadersGpu::enqueue_backdrop_ps_nonblocking(
+                            preset,
+                        );
+                    }
+                    self.context_menu = None;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                        Self::post_ui_wake(self.wake_hwnd);
+                    }
+                }
+            }
             UiAction::SetLyricsAuroraPipeline(pipeline) => {
                 if self.settings.lyrics_aurora_pipeline != pipeline {
                     self.settings.lyrics_aurora_pipeline = pipeline;

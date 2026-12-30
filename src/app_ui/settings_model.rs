@@ -1184,6 +1184,8 @@ pub struct AppSettings {
     pub reduce_transparency: bool,
     pub lyrics_free_blur: bool,
     #[serde(default)]
+    pub lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle,
+    #[serde(default)]
     pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
     /// Master switch for antialiasing on the expanded Lyrics page (default `true`).
     #[serde(default = "default_true")]
@@ -1669,6 +1671,7 @@ impl Default for AppSettings {
             animate_despite_windows: false,
             reduce_transparency: false,
             lyrics_free_blur: false,
+            lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
             lyrics_antialiasing_enabled: true,
             lyrics_antialiasing_mode: d2d_renderer::LyricsAntialiasingMode::Balanced,

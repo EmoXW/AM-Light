@@ -2276,6 +2276,12 @@ impl VizShadersGpu {
         self.surface = None;
     }
 
+    /// Returns the most recently rendered backdrop/stage D2D bitmap if a surface is allocated.
+    #[inline]
+    pub fn last_output_bitmap(&self) -> Option<&ID2D1Bitmap1> {
+        self.surface.as_ref().map(|s| &s.d2d_bmp)
+    }
+
     unsafe fn write_cb(&self, data: &VizBackdropCB) -> bool {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if let Err(err) = self

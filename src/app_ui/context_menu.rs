@@ -2871,27 +2871,46 @@ impl AppUi {
                     toggle_state: None,
                     disabled: false,
                 });
-                display_submenu_items.push(CascadingSubmenuItem::IconOption {
-                    icon: SfIcon::SparklesOutline,
-                    label: if self.settings.lyrics_free_blur {
-                        "背景：流光".to_string()
-                    } else {
-                        "背景：柔焦".to_string()
-                    },
-                    action: UiAction::ToggleLyricsBlurMode,
-                    selected: false,
-                    toggle_state: None,
-                });
-                display_submenu_items.push(CascadingSubmenuItem::IconOption {
-                    icon: SfIcon::Layers,
-                    label: match self.settings.lyrics_aurora_pipeline {
-                        LyricsAuroraPipeline::HighPrecision => "背景渲染：标准".to_string(),
-                        LyricsAuroraPipeline::Legacy => "背景渲染：轻量".to_string(),
-                    },
-                    action: UiAction::ToggleLyricsAuroraPipeline,
-                    selected: false,
-                    toggle_state: None,
-                });
+                let cur_style = self.settings.lyrics_backdrop_style;
+                for style in LyricsBackdropStyle::ALL {
+                    let lbl = match style {
+                        LyricsBackdropStyle::ArtworkAurora => "背景：封面流光",
+                        LyricsBackdropStyle::Silk => "背景：丝绸流光",
+                        LyricsBackdropStyle::Pool => "背景：夏日波纹",
+                        LyricsBackdropStyle::Latent => "背景：隐现像素",
+                    };
+                    display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                        icon: SfIcon::SparklesOutline,
+                        label: lbl.to_string(),
+                        action: UiAction::SetLyricsBackdropStyle(style),
+                        selected: cur_style == style,
+                        toggle_state: None,
+                    });
+                }
+                if cur_style == LyricsBackdropStyle::ArtworkAurora {
+                    display_submenu_items.push(CascadingSubmenuItem::Divider);
+                    display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                        icon: SfIcon::SparklesOutline,
+                        label: if self.settings.lyrics_free_blur {
+                            "背景：流光".to_string()
+                        } else {
+                            "背景：柔焦".to_string()
+                        },
+                        action: UiAction::ToggleLyricsBlurMode,
+                        selected: false,
+                        toggle_state: None,
+                    });
+                    display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                        icon: SfIcon::Layers,
+                        label: match self.settings.lyrics_aurora_pipeline {
+                            LyricsAuroraPipeline::HighPrecision => "背景渲染：标准".to_string(),
+                            LyricsAuroraPipeline::Legacy => "背景渲染：轻量".to_string(),
+                        },
+                        action: UiAction::ToggleLyricsAuroraPipeline,
+                        selected: false,
+                        toggle_state: None,
+                    });
+                }
                 display_submenu_items.push(CascadingSubmenuItem::Divider);
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::AlignCenter,

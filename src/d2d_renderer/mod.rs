@@ -709,6 +709,8 @@ pub struct D2DRenderer {
     audiolink_curved_stage_unavailable: bool,
     lyrics_backdrop_gpu: Option<crate::lyrics_backdrop_gpu::LyricsBackdropGpu>,
     lyrics_backdrop_gpu_failed: bool,
+    lyrics_backdrop_trans: aurora_and_media::LyricsBackdropTransition,
+    last_lyrics_backdrop_src: Option<aurora_and_media::LastLyricsBackdropSource>,
 
     font_cache: HashMap<FontKey, IDWriteTextFormat>,
     ellipsis_cache: HashMap<FontKey, IDWriteInlineObject>,
@@ -994,6 +996,8 @@ impl Drop for D2DRenderer {
         self.viz_surfaces.clear();
         self.viz_shaders_gpu = None;
         self.audiolink_gpu = None;
+        self.lyrics_backdrop_trans = Default::default();
+        self.last_lyrics_backdrop_src = None;
         self.mf_dxgi_device_manager = None;
         unsafe {
             for slot in &mut self.glass_effect_pool {

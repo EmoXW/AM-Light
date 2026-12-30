@@ -174,6 +174,7 @@ impl AppUi {
         r.set_glass_button_hover_enabled(self.settings.liquid_glass_button_hover_enabled);
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
         r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
+        self.lyrics_view.backdrop_style = self.settings.lyrics_backdrop_style;
         r.set_visual_render_tier(self.settings.visual_render_tier);
         self.lyrics_view.repeat_mode = self.repeat_mode;
 
@@ -1736,6 +1737,7 @@ impl AppUi {
                 .smtc
                 .artwork_url
                 .as_deref()
+                .filter(|u| !r.is_artwork_near_black(u, false))
                 .and_then(|u| r.get_artwork_palette(u));
             self.lyrics_view
                 .sync_track_meta(&self.smtc.title, &self.smtc.artist);
@@ -3081,7 +3083,19 @@ impl AppUi {
         on_visualizer_page: bool,
     ) {
         if !on_visualizer_page {
-            if self.viz_state.has_allocated_audiolink_state()
+            let lyrics_needs_cloudy = (self.show_lyrics_overlay
+                || self.lyrics_open_spring.value > 0.004)
+                && self.settings.lyrics_backdrop_style.cloudy_preset().is_some();
+            if lyrics_needs_cloudy {
+                if self.viz_state.has_allocated_audiolink_state()
+                    || r.has_audiolink_gpu()
+                    || r.viz_surface_count() > 0
+                    || r.waterfall_bmp.is_some()
+                {
+                    self.viz_state.release_all_resources();
+                    r.release_visualizer_gpu_resources_keeping_cloudy();
+                }
+            } else if self.viz_state.has_allocated_audiolink_state()
                 || r.has_audiolink_gpu()
                 || r.has_viz_shaders_gpu()
                 || r.viz_surface_count() > 0
