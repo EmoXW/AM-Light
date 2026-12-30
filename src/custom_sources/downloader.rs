@@ -514,46 +514,103 @@ where
     let final_path = allocate_unique_download_path(target_dir, artist, title, &ext);
     let part_path = part_path_for(&final_path);
 
-    let is_loopback = parsed_url
-        .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]");
-    let client = if is_loopback {
-        crate::http_client::local_cdp()
-    } else {
-        crate::http_client::long_transfer()
+    let mut candidate_urls: Vec<reqwest::Url> = Vec::with_capacity(1 + stream.fallback_urls.len());
+    candidate_urls.push(parsed_url);
+    for raw_fb in &stream.fallback_urls {
+        if let Ok(u) = super::js_runtime::validate_http_url(raw_fb) {
+            if !candidate_urls.iter().any(|existing| existing == &u) {
+                candidate_urls.push(u);
+            }
+        }
+    }
+
+    let apply_headers = |mut req: reqwest::RequestBuilder| {
+        if !stream.referer.trim().is_empty() {
+            req = req.header(reqwest::header::REFERER, stream.referer.trim());
+        }
+        if let Some(ref cookie) = stream.cookie {
+            if !cookie.trim().is_empty() {
+                req = req.header(reqwest::header::COOKIE, cookie.trim());
+            }
+        }
+        let mut seen_headers: HashMap<String, ()> = HashMap::new();
+        for (k, v) in &stream.extra_headers {
+            let key = k.trim();
+            if key.is_empty() || seen_headers.contains_key(&key.to_ascii_lowercase()) {
+                continue;
+            }
+            seen_headers.insert(key.to_ascii_lowercase(), ());
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+        req
     };
 
-    let mut req = client.get(parsed_url);
-    if !stream.referer.trim().is_empty() {
-        req = req.header(reqwest::header::REFERER, stream.referer.trim());
-    }
-    if let Some(ref cookie) = stream.cookie {
-        if !cookie.trim().is_empty() {
-            req = req.header(reqwest::header::COOKIE, cookie.trim());
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err = String::new();
+    for (idx, cand_url) in candidate_urls.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("CANCELLED".to_string());
+        }
+        let is_loopback = cand_url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]");
+        let primary_client = if is_loopback {
+            crate::http_client::local_cdp()
+        } else {
+            crate::http_client::long_transfer()
+        };
+        let host = cand_url.host_str().unwrap_or("").to_string();
+        let send_res = match apply_headers(primary_client.get(cand_url.clone())).send().await {
+            Ok(resp) => Ok(resp),
+            Err(first_err) if !is_loopback => {
+                crate::logger::warn(
+                    "download",
+                    &format!("primary download connect failed host={host}: {first_err}; retrying compat"),
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return Err("CANCELLED".to_string());
+                }
+                apply_headers(crate::http_client::cdn_media_compat().get(cand_url.clone()))
+                    .send()
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match send_res {
+            Ok(resp) if resp.status().is_success() => {
+                resp_opt = Some(resp);
+                break;
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                last_err = format!("下载失败：HTTP {code}");
+                let retryable = code == 403 || code == 404 || code == 410 || code >= 500;
+                if !retryable || idx + 1 >= candidate_urls.len() {
+                    return Err(last_err);
+                }
+            }
+            Err(e) => {
+                crate::logger::warn(
+                    "download",
+                    &format!("download connect failed host={host}: {e}"),
+                );
+                last_err = if host.is_empty() {
+                    format!("连接音频流失败: {e}")
+                } else {
+                    format!("连接音频流失败: {host}")
+                };
+                if idx + 1 >= candidate_urls.len() {
+                    return Err(last_err);
+                }
+            }
         }
     }
-    let mut seen_headers: HashMap<String, ()> = HashMap::new();
-    for (k, v) in &stream.extra_headers {
-        let key = k.trim();
-        if key.is_empty() || seen_headers.contains_key(&key.to_ascii_lowercase()) {
-            continue;
-        }
-        seen_headers.insert(key.to_ascii_lowercase(), ());
-        if let (Ok(hn), Ok(hv)) = (
-            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            req = req.header(hn, hv);
-        }
-    }
-
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("连接音频流失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", resp.status().as_u16()));
-    }
+    let mut resp = resp_opt.ok_or(last_err)?;
     let total_bytes = resp.content_length();
     on_progress(0, total_bytes);
 

@@ -1207,98 +1207,139 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
         Some(stream) => stream,
         None => resolve_catalog_stream(tag_str, track).await?,
     };
+    let initial_seed = prepared.and_then(|p| p.seed);
 
-    if let Some(eg) = expected_gen {
-        if native_player::current_session_gen() != eg {
-            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
-        }
-    }
+    let try_start = |stream: backends::ResolvedAudioStream,
+                     seed: Option<native_player::ProgressiveSeed>,
+                     queue_replace: Option<(Vec<AgentTrackInput>, usize)>| {
+        let track_id = track.id.clone();
+        let qtag = quality_tag.clone();
+        async move {
+            if let Some(eg) = expected_gen {
+                if native_player::current_session_gen() != eg {
+                    return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+                }
+            }
 
-    // 1. Persistent keyed cache hit -> play the local file immediately (no audio download).
-    let cache_key = native_player::stream_cache_key_for(&stream, tag_str, &track.id, &quality_tag);
-    let cached_hit = tokio::task::spawn_blocking(move || native_player::find_cached_stream_for_key(cache_key))
-        .await
-        .ok()
-        .flatten();
-    if let Some(local_path) = cached_hit {
-        let tag_s = tag_str.to_string();
-        return tokio::task::spawn_blocking(move || {
-            native_player::start_playback_file_for_gen(
-                &tag_s,
-                queue_replace,
-                jump_index,
-                stream,
-                local_path,
-                expected_gen,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-
-    // 2. Direct plaintext HTTP(S) audio -> progressive playback through the keep-alive range proxy
-    //    (first block validated up front; every fetched block is written through to the keyed cache).
-    //    Any setup failure keeps the blocking full-download fallback below.
-    if native_player::is_progressive_stream_eligible(&stream) {
-        let probed = match prepared.and_then(|p| p.seed) {
-            Some(seed) => Ok(seed),
-            None => native_player::probe_progressive_stream(&stream, expected_gen).await,
-        };
-        match probed {
-            Ok(seed) => {
+            // 1. Persistent keyed cache hit -> play the local file immediately (no audio download).
+            let cache_key =
+                native_player::stream_cache_key_for(&stream, tag_str, &track_id, &qtag);
+            let cached_hit =
+                tokio::task::spawn_blocking(move || native_player::find_cached_stream_for_key(cache_key))
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(local_path) = cached_hit {
                 let tag_s = tag_str.to_string();
-                let stream_p = stream.clone();
-                let queue_p = queue_replace.clone();
-                let started = tokio::task::spawn_blocking(move || {
-                    native_player::start_playback_progressive_for_gen(
+                return tokio::task::spawn_blocking(move || {
+                    native_player::start_playback_file_for_gen(
                         &tag_s,
-                        queue_p,
+                        queue_replace,
                         jump_index,
-                        stream_p,
-                        cache_key,
-                        seed,
+                        stream,
+                        local_path,
                         expected_gen,
                     )
                 })
                 .await
-                .map_err(|e| e.to_string());
-                match started {
-                    Ok(Ok(snap)) => return Ok(snap),
-                    Ok(Err(e)) if native_player::is_download_cancelled_err(&e) => return Err(e),
-                    Ok(Err(_)) | Err(_) => {}
+                .map_err(|e| e.to_string())?;
+            }
+
+            // 2. Direct plaintext HTTP(S) audio -> progressive playback through the keep-alive range proxy
+            //    (first block validated up front; every fetched block is written through to the keyed cache).
+            //    Any setup failure keeps the blocking full-download fallback below.
+            if native_player::is_progressive_stream_eligible(&stream) {
+                let probed = match seed {
+                    Some(s) => Ok(s),
+                    None => native_player::probe_progressive_stream(&stream, expected_gen).await,
+                };
+                match probed {
+                    Ok(s) => {
+                        let tag_s = tag_str.to_string();
+                        let stream_p = stream.clone();
+                        let queue_p = queue_replace.clone();
+                        let started = tokio::task::spawn_blocking(move || {
+                            native_player::start_playback_progressive_for_gen(
+                                &tag_s,
+                                queue_p,
+                                jump_index,
+                                stream_p,
+                                cache_key,
+                                s,
+                                expected_gen,
+                            )
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                        match started {
+                            Ok(Ok(snap)) => return Ok(snap),
+                            Ok(Err(e)) if native_player::is_download_cancelled_err(&e) => {
+                                return Err(e)
+                            }
+                            Ok(Err(_)) | Err(_) => {}
+                        }
+                    }
+                    Err(e) if native_player::is_download_cancelled_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
+                if let Some(eg) = expected_gen {
+                    if native_player::current_session_gen() != eg {
+                        return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+                    }
                 }
             }
-            Err(e) if native_player::is_download_cancelled_err(&e) => return Err(e),
-            Err(_) => {}
+
+            let local_path = native_player::download_stream_to_cache_keyed_for_gen(
+                &stream,
+                tag_str,
+                &track_id,
+                &qtag,
+                expected_gen,
+            )
+            .await?;
+            let tag_s = tag_str.to_string();
+            tokio::task::spawn_blocking(move || {
+                native_player::start_playback_file_for_gen(
+                    &tag_s,
+                    queue_replace,
+                    jump_index,
+                    stream,
+                    local_path,
+                    expected_gen,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
         }
-        if let Some(eg) = expected_gen {
-            if native_player::current_session_gen() != eg {
-                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+    };
+
+    match try_start(stream, initial_seed, queue_replace.clone()).await {
+        Ok(snap) => Ok(snap),
+        Err(e) if native_player::is_download_cancelled_err(&e) => Err(e),
+        Err(first_err) => {
+            crate::logger::warn(
+                "playback",
+                &format!(
+                    "catalog stream start failed for {tag_str}/{} ({first_err}); re-resolving once",
+                    track.id
+                ),
+            );
+            if let Some(eg) = expected_gen {
+                if native_player::current_session_gen() != eg {
+                    return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+                }
             }
+            let Ok(fresh_stream) = resolve_catalog_stream(tag_str, track).await else {
+                return Err(first_err);
+            };
+            if let Some(eg) = expected_gen {
+                if native_player::current_session_gen() != eg {
+                    return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+                }
+            }
+            try_start(fresh_stream, None, queue_replace).await
         }
     }
-
-    let local_path = native_player::download_stream_to_cache_keyed_for_gen(
-        &stream,
-        tag_str,
-        &track.id,
-        &quality_tag,
-        expected_gen,
-    )
-    .await?;
-    let tag_s = tag_str.to_string();
-    tokio::task::spawn_blocking(move || {
-        native_player::start_playback_file_for_gen(
-            &tag_s,
-            queue_replace,
-            jump_index,
-            stream,
-            local_path,
-            expected_gen,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 pub(in crate::app_ui) async fn enrich_track_hls_and_meta(aid: &str, sf_primary: &str) {

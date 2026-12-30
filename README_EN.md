@@ -107,6 +107,8 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix Lyrics shader backdrops not receiving live audio spectrum levels.
 - Fix 144 Hz monitors running above refresh rate when composition `Present` returns without blocking.
 - Fix Local / NAS backend merging local and WebDAV folder cards into sidebar, library, and search playlists.
+- Fix intermittent NetEase Cloud audio stream fetch failures (e.g. m801 CDN nodes) by adding TLS 1.2/HTTP 1.1 fresh-socket retry, HTTP fallback, and stream URL re-resolution.
+- Fix duplicate error banner overlapping behind the main toast when embedded Settings is open.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.

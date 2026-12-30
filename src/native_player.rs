@@ -65,6 +65,129 @@ fn stream_http_client() -> std::sync::Arc<reqwest::Client> {
     crate::http_client::cdn_media()
 }
 
+fn stream_http_client_compat() -> std::sync::Arc<reqwest::Client> {
+    crate::http_client::cdn_media_compat()
+}
+
+fn extract_url_host(url: &str) -> String {
+    url::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn log_stream_error_chain(tag: &str, url: &str, err: &reqwest::Error) {
+    let host = extract_url_host(url);
+    let mut chain = err.to_string();
+    let mut cur = std::error::Error::source(err);
+    while let Some(src) = cur {
+        chain.push_str(" | caused by: ");
+        chain.push_str(&src.to_string());
+        cur = src.source();
+    }
+    crate::logger::warn("playback", &format!("{tag} host={host}: {chain}"));
+}
+
+fn format_stream_transport_error(prefix: &str, url: &str, err: &reqwest::Error) -> String {
+    log_stream_error_chain(prefix, url, err);
+    let host = extract_url_host(url);
+    let reason = if err.is_timeout() {
+        "连接超时"
+    } else if err.is_connect() {
+        "无法建立连接"
+    } else {
+        "网络连接中断"
+    };
+    if host.is_empty() {
+        format!("{prefix}: {reason}")
+    } else {
+        format!("{prefix}: {host} {reason}")
+    }
+}
+
+fn format_stream_timeout_error(prefix: &str, url: &str) -> String {
+    let host = extract_url_host(url);
+    if host.is_empty() {
+        format!("{prefix}: 连接超时")
+    } else {
+        format!("{prefix}: {host} 连接超时")
+    }
+}
+
+enum StreamSendError {
+    Reqwest(reqwest::Error),
+    TimedOut,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_stream_request_with_compat_retry(
+    method: reqwest::Method,
+    url: &str,
+    referer: &str,
+    cookie: Option<&str>,
+    extra_headers: &[(String, String)],
+    range_hdr: Option<&str>,
+    prefer_compat: bool,
+    send_timeout: Option<Duration>,
+    check_cancelled: impl Fn() -> bool,
+) -> Result<Option<(reqwest::Response, bool)>, StreamSendError> {
+    let build = |compat: bool| {
+        let client = if compat {
+            stream_http_client_compat()
+        } else {
+            stream_http_client()
+        };
+        let mut req = apply_stream_headers(
+            client.request(method.clone(), url),
+            referer,
+            cookie,
+            extra_headers,
+        );
+        if let Some(r) = range_hdr {
+            req = req.header("Range", r);
+        }
+        req
+    };
+    let send_once = |compat: bool| async move {
+        let fut = build(compat).send();
+        match send_timeout {
+            Some(dur) => match tokio::time::timeout(dur, fut).await {
+                Ok(res) => res.map_err(StreamSendError::Reqwest),
+                Err(_) => Err(StreamSendError::TimedOut),
+            },
+            None => fut.await.map_err(StreamSendError::Reqwest),
+        }
+    };
+
+    if check_cancelled() {
+        return Ok(None);
+    }
+    if prefer_compat {
+        return send_once(true).await.map(|resp| Some((resp, true)));
+    }
+    match send_once(false).await {
+        Ok(resp) => Ok(Some((resp, false))),
+        Err(first_err) => {
+            match &first_err {
+                StreamSendError::Reqwest(e) => {
+                    log_stream_error_chain("stream primary failed, retrying compat", url, e);
+                }
+                StreamSendError::TimedOut => {
+                    let host = extract_url_host(url);
+                    crate::logger::warn(
+                        "playback",
+                        &format!("stream primary timed out, retrying compat host={host}"),
+                    );
+                }
+            }
+            if check_cancelled() {
+                return Ok(None);
+            }
+            send_once(true).await.map(|resp| Some((resp, true)))
+        }
+    }
+}
+
 static WAKE_HWND: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_STATE_SEQ: AtomicU64 = AtomicU64::new(0);
 static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2842,18 +2965,27 @@ async fn download_stream_to_cache_with_key_for_gen(
             if is_download_superseded(my_gen, my_session_gen) {
                 return Err(format!("{STREAM_DOWNLOAD_CANCELLED_PREFIX}superseded"));
             }
-            let req = apply_stream_headers(
-                stream_http_client().get(cand_url),
+            let send_res = send_stream_request_with_compat_retry(
+                reqwest::Method::GET,
+                cand_url,
                 &referer,
                 cookie.as_deref(),
                 &extra_headers,
-            );
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
+                None,
+                false,
+                Some(Duration::from_secs(10)),
+                || is_download_superseded(my_gen, my_session_gen),
+            )
+            .await;
+            match send_res {
+                Ok(None) => {
+                    return Err(format!("{STREAM_DOWNLOAD_CANCELLED_PREFIX}superseded"));
+                }
+                Ok(Some((resp, _used_compat))) if resp.status().is_success() => {
                     resp_opt = Some(resp);
                     break;
                 }
-                Ok(resp) => {
+                Ok(Some((resp, _used_compat))) => {
                     let code = resp.status().as_u16();
                     last_err = format!("音频流返回 HTTP {code}");
                     let retryable = code == 403 || code == 404 || code == 410 || code >= 500;
@@ -2861,8 +2993,14 @@ async fn download_stream_to_cache_with_key_for_gen(
                         return Err(last_err);
                     }
                 }
-                Err(e) => {
-                    last_err = format!("拉取音频流失败: {e}");
+                Err(StreamSendError::Reqwest(e)) => {
+                    last_err = format_stream_transport_error("拉取音频流失败", cand_url, &e);
+                    if idx + 1 >= candidate_urls.len() {
+                        return Err(last_err);
+                    }
+                }
+                Err(StreamSendError::TimedOut) => {
+                    last_err = format_stream_timeout_error("拉取音频流失败", cand_url);
                     if idx + 1 >= candidate_urls.len() {
                         return Err(last_err);
                     }
@@ -3427,6 +3565,7 @@ struct RangeProxyConfig {
 
 struct RangeProxyObserved {
     active_url_idx: usize,
+    use_compat_client: bool,
     content_length: Option<u64>,
     content_type: Option<String>,
     head_buf: Vec<u8>,
@@ -3436,6 +3575,7 @@ impl Default for RangeProxyObserved {
     fn default() -> Self {
         Self {
             active_url_idx: 0,
+            use_compat_client: false,
             content_length: None,
             content_type: None,
             head_buf: Vec::new(),
@@ -3722,10 +3862,10 @@ async fn send_upstream_with_failover(
     if total_cands == 0 {
         return Err((502, "no upstream url".to_string()));
     }
-    let start_idx = obs
+    let (start_idx, prefer_compat) = obs
         .lock()
-        .map(|g| g.active_url_idx % total_cands)
-        .unwrap_or(0);
+        .map(|g| (g.active_url_idx % total_cands, g.use_compat_client))
+        .unwrap_or((0, false));
     let mut last_err = (502u16, "upstream request failed".to_string());
 
     for attempt in 0..total_cands {
@@ -3734,20 +3874,42 @@ async fn send_upstream_with_failover(
         }
         let idx = (start_idx + attempt) % total_cands;
         let url = &cfg.candidate_urls[idx];
-        let mut req = apply_stream_headers(
-            stream_http_client().request(method.clone(), url),
-            &cfg.referer,
-            cfg.cookie.as_deref(),
-            &cfg.extra_headers,
-        );
-        if let Some(r) = range_hdr {
-            req = req.header("Range", r);
-        }
+        let build_req = |compat: bool| {
+            let client = if compat {
+                stream_http_client_compat()
+            } else {
+                stream_http_client()
+            };
+            let mut req = apply_stream_headers(
+                client.request(method.clone(), url),
+                &cfg.referer,
+                cfg.cookie.as_deref(),
+                &cfg.extra_headers,
+            );
+            if let Some(r) = range_hdr {
+                req = req.header("Range", r);
+            }
+            req
+        };
         let send_res = tokio::select! {
             _ = shutdown_rx.wait_for(|&v| v) => {
                 return Err((503, "proxy stopped".to_string()));
             }
-            res = req.send() => res,
+            res = build_req(prefer_compat).send() => res,
+        };
+        let (send_res, used_compat) = match send_res {
+            Ok(resp) => (Ok(resp), prefer_compat),
+            Err(e) if !prefer_compat => {
+                log_stream_error_chain("range proxy primary failed, retrying compat", url, &e);
+                let compat_res = tokio::select! {
+                    _ = shutdown_rx.wait_for(|&v| v) => {
+                        return Err((503, "proxy stopped".to_string()));
+                    }
+                    res = build_req(true).send() => res,
+                };
+                (compat_res, true)
+            }
+            Err(e) => (Err(e), prefer_compat),
         };
         match send_res {
             Ok(resp) => {
@@ -3755,6 +3917,9 @@ async fn send_upstream_with_failover(
                 if resp.status().is_success() || code == 206 {
                     if let Ok(mut g) = obs.lock() {
                         g.active_url_idx = idx;
+                        if used_compat {
+                            g.use_compat_client = true;
+                        }
                     }
                     return Ok(resp);
                 }
@@ -3765,7 +3930,7 @@ async fn send_upstream_with_failover(
                 return Err(last_err);
             }
             Err(e) => {
-                last_err = (502, e.to_string());
+                last_err = (502, format_stream_transport_error("拉取音频流失败", url, &e));
                 if attempt + 1 < total_cands {
                     continue;
                 }
@@ -4133,6 +4298,7 @@ pub struct ProgressiveSeed {
     total: Option<u64>,
     content_type: Option<String>,
     url_idx: usize,
+    use_compat_client: bool,
     upstream_ignores_range: bool,
 }
 
@@ -4144,6 +4310,7 @@ impl ProgressiveSeed {
             total,
             content_type: Some("audio/mp4".to_string()),
             url_idx: 0,
+            use_compat_client: false,
             upstream_ignores_range: false,
         }
     }
@@ -4266,6 +4433,7 @@ impl ProxyCtx {
     fn apply_seed(&self, seed: ProgressiveSeed) {
         if let Ok(mut g) = self.obs.lock() {
             g.active_url_idx = seed.url_idx;
+            g.use_compat_client |= seed.use_compat_client;
             if seed.total.is_some() {
                 g.content_length = seed.total;
             }
@@ -5394,18 +5562,31 @@ pub async fn probe_progressive_stream(
             if is_download_superseded(my_gen, my_session_gen) {
                 return Err(DOWNLOAD_CANCELLED_ERR.to_string());
             }
-            let req = apply_stream_headers(
-                stream_http_client().get(url),
-                &referer,
-                cookie.as_deref(),
-                &extra_headers,
-            )
-            .header("Range", format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1));
+            let range_hdr = format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1);
             let attempt = async {
-                let mut resp = req
-                    .send()
-                    .await
-                    .map_err(|e| (true, format!("拉取音频流失败: {e}")))?;
+                let Some((mut resp, used_compat)) = send_stream_request_with_compat_retry(
+                    reqwest::Method::GET,
+                    url,
+                    &referer,
+                    cookie.as_deref(),
+                    &extra_headers,
+                    Some(&range_hdr),
+                    false,
+                    Some(Duration::from_secs(6)),
+                    || is_download_superseded(my_gen, my_session_gen),
+                )
+                .await
+                .map_err(|e| match e {
+                    StreamSendError::Reqwest(re) => {
+                        (true, format_stream_transport_error("拉取音频流失败", url, &re))
+                    }
+                    StreamSendError::TimedOut => {
+                        (true, format_stream_timeout_error("拉取音频流失败", url))
+                    }
+                })?
+                else {
+                    return Err((false, DOWNLOAD_CANCELLED_ERR.to_string()));
+                };
                 let code = resp.status().as_u16();
                 if code != 200 && code != 206 {
                     return Err((
@@ -5471,10 +5652,11 @@ pub async fn probe_progressive_stream(
                     total,
                     content_type,
                     url_idx: idx,
+                    use_compat_client: used_compat,
                     upstream_ignores_range: ignores_range,
                 })
             };
-            match tokio::time::timeout(Duration::from_secs(10), attempt).await {
+            match tokio::time::timeout(Duration::from_secs(12), attempt).await {
                 Ok(Ok(seed)) => {
                     if is_download_superseded(my_gen, my_session_gen) {
                         return Err(DOWNLOAD_CANCELLED_ERR.to_string());
@@ -5680,19 +5862,31 @@ pub async fn prefetch_bili_audio_block0(
     let mut last_err = "音频流地址为空".to_string();
 
     for (idx, url) in candidate_urls.iter().enumerate() {
-        let req = apply_stream_headers(
-            stream_http_client().get(url),
-            &stream.referer,
-            stream.cookie.as_deref(),
-            &stream.extra_headers,
-        )
-        .header("Range", format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1));
-
+        let range_hdr = format!("bytes=0-{}", RANGE_PROXY_BLOCK_BYTES - 1);
         let attempt = async {
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| (true, format!("预加载音频流失败: {e}")))?;
+            let Some((mut resp, used_compat)) = send_stream_request_with_compat_retry(
+                reqwest::Method::GET,
+                url,
+                &stream.referer,
+                stream.cookie.as_deref(),
+                &stream.extra_headers,
+                Some(&range_hdr),
+                false,
+                Some(Duration::from_secs(5)),
+                || false,
+            )
+            .await
+            .map_err(|e| match e {
+                StreamSendError::Reqwest(re) => {
+                    (true, format_stream_transport_error("预加载音频流失败", url, &re))
+                }
+                StreamSendError::TimedOut => {
+                    (true, format_stream_timeout_error("预加载音频流失败", url))
+                }
+            })?
+            else {
+                return Err((false, "预加载音频流失败".to_string()));
+            };
             let code = resp.status().as_u16();
             if code != 200 && code != 206 {
                 return Err((
@@ -5752,11 +5946,12 @@ pub async fn prefetch_bili_audio_block0(
                 total,
                 content_type,
                 url_idx: idx,
+                use_compat_client: used_compat,
                 upstream_ignores_range: ignores_range,
             })
         };
 
-        match tokio::time::timeout(Duration::from_secs(8), attempt).await {
+        match tokio::time::timeout(Duration::from_secs(10), attempt).await {
             Ok(Ok(seed)) => return Ok(seed),
             Ok(Err((retryable, e))) => {
                 last_err = e;
@@ -10720,6 +10915,58 @@ mod tests {
         assert!(read_all_through_proxy(&proxy) == payload);
         assert!(!other_asked.lock().unwrap().is_empty());
         proxy.shutdown();
+    }
+
+    #[test]
+    fn format_stream_transport_error_hides_signed_url_and_keeps_host() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let signed_url = "https://127.0.0.1:1/20261230020510/1942eb42e320fa840c55bd01a0906ec6/jdymusic/obj/song.flac?vuutv=SECRET_TOKEN_XYZ";
+        let err = rt.block_on(async {
+            stream_http_client()
+                .get(signed_url)
+                .timeout(Duration::from_millis(200))
+                .send()
+                .await
+                .expect_err("closed port must fail")
+        });
+        let msg = format_stream_transport_error("拉取音频流失败", signed_url, &err);
+        assert!(msg.starts_with("拉取音频流失败: 127.0.0.1 "), "got: {msg}");
+        assert!(!msg.contains("SECRET_TOKEN_XYZ"), "query string leaked: {msg}");
+        assert!(!msg.contains("jdymusic"), "signed path leaked: {msg}");
+    }
+
+    #[test]
+    fn probe_progressive_stream_fails_over_from_unreachable_primary_to_fallback() {
+        // Valid minimal MP3 frame header repeated to pass magic + 4096-byte check
+        let mut payload = vec![0xFFu8, 0xFB, 0x90, 0x64];
+        payload.resize(8192, 0x00);
+        let rec_ok = Arc::new(Mutex::new(Vec::new()));
+        let (url_ok, stop_ok, join_ok) =
+            spawn_mock_upstream_http(payload.clone(), false, false, Arc::clone(&rec_ok));
+
+        let stream = ResolvedAudioStream {
+            url: "http://127.0.0.1:1/unreachable.mp3?vuutv=SECRET".to_string(),
+            fallback_urls: vec![url_ok],
+            file_ext: "mp3".to_string(),
+            codec: "mp3".to_string(),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let seed = rt
+            .block_on(probe_progressive_stream(&stream, None))
+            .expect("should fail over to fallback_urls[0]");
+        assert_eq!(seed.url_idx, 1);
+        assert_eq!(seed.total, Some(payload.len() as u64));
+        assert!(!rec_ok.lock().unwrap().is_empty());
+
+        stop_ok.store(true, Ordering::Release);
+        let _ = join_ok.join();
     }
 
     #[test]

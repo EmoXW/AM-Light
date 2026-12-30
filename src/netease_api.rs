@@ -6930,6 +6930,33 @@ pub fn sanitize_ne_stream_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// Derives a validated `http://` fallback URL on an official NetEase CDN host from an `https://`
+/// stream URL (used only when HTTPS/TLS fails on flaky CDN edges; never carries session cookies).
+pub(crate) fn ne_http_fallback_url(https_url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(https_url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host_domain = match parsed.host()? {
+        url::Host::Domain(d) => d.trim_end_matches('.').to_ascii_lowercase(),
+        url::Host::Ipv4(_) | url::Host::Ipv6(_) => return None,
+    };
+    if !is_allowed_ne_stream_host(&host_domain) {
+        return None;
+    }
+    match parsed.port() {
+        None | Some(443) => {
+            let _ = parsed.set_port(None);
+            let _ = parsed.set_scheme("http");
+            Some(parsed.to_string())
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NeStreamDenial {
     None,
@@ -7369,8 +7396,10 @@ pub fn parse_song_stream_candidate(
         }
     };
 
+    let fallback_urls = ne_http_fallback_url(&url).into_iter().collect();
     Some(ResolvedAudioStream {
         url,
+        fallback_urls,
         referer: NE_REFERER.to_string(),
         cookie: None,
         file_ext: ext.clone(),
@@ -9182,6 +9211,10 @@ mod tests {
         )
         .expect("official NetEase CDN must pass and upgrade to HTTPS");
         assert_eq!(s.url, "https://m701.music.126.net/2026/track.flac?auth=1");
+        assert_eq!(
+            s.fallback_urls,
+            vec!["http://m701.music.126.net/2026/track.flac?auth=1".to_string()]
+        );
         assert_eq!(s.cookie, None, "session cookies must never attach to CDN streams");
 
         for bad_url in [

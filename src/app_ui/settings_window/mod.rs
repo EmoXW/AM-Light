@@ -1842,21 +1842,23 @@ impl SettingsSurface {
                 ui.close_prompt_open_spring = main;
             }
         }
-        if let Some((msg, err, time)) = &ui.banner_text {
-            if time.elapsed().as_millis() < ui.banner_duration_ms as u128 {
-                let bar_w = (w - 140. - x).min(width).max(160.);
-                let bar = RectF::new(x, 7., bar_w, 44.);
-                r.fill_rounded_rect(bar, 14., Theme::card_surface().with_alpha(1.));
-                r.draw_text(
-                    msg,
-                    bar.inset(12., 0.),
-                    13.,
-                    500,
-                    if *err { Theme::accent() } else { ink },
-                    TextAlign::Center,
-                    true,
-                    true,
-                );
+        if !embedded_overlay {
+            if let Some((msg, err, time)) = &ui.banner_text {
+                if time.elapsed().as_millis() < ui.banner_duration_ms as u128 {
+                    let bar_w = (w - 140. - x).min(width).max(160.);
+                    let bar = RectF::new(x, 7., bar_w, 44.);
+                    r.fill_rounded_rect(bar, 14., Theme::card_surface().with_alpha(1.));
+                    r.draw_text(
+                        msg,
+                        bar.inset(12., 0.),
+                        13.,
+                        500,
+                        if *err { Theme::accent() } else { ink },
+                        TextAlign::Center,
+                        true,
+                        true,
+                    );
+                }
             }
         }
         // Custom frameless controls: Close and window-mode toggle in the floating overlay;
@@ -2415,6 +2417,88 @@ mod tests {
             "settings opened over the lyrics page must not show the overlay/window toggle"
         );
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        drop(ui);
+        drop(r);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            if com {
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_settings_omits_duplicate_banner_while_standalone_keeps_it() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("settings-banner-dedup");
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("AMLightSettingsBannerDedupTest"),
+                WS_POPUP,
+                0,
+                0,
+                980,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut r = D2DRenderer::new(hwnd, 980, 720, 1.).unwrap();
+        let mut ui = AppUi::new(0);
+        ui.settings.reduce_motion = true;
+        ui.banner_text = None;
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let p_emb_off = tmp.join(format!("am_sb_emb_off_{pid}.png"));
+        let p_emb_on = tmp.join(format!("am_sb_emb_on_{pid}.png"));
+        let p_det_off = tmp.join(format!("am_sb_det_off_{pid}.png"));
+        let p_det_on = tmp.join(format!("am_sb_det_on_{pid}.png"));
+
+        let mut overlay = SettingsSurface::default();
+        overlay.open(&mut ui);
+        r.begin_draw(Color::rgb(0, 0, 0));
+        overlay.draw_embedded(&mut ui, &mut r, 980., 720., 1.0 / 60.0);
+        r.end_draw_and_present(false);
+        r.save_backbuffer_to_png(&p_emb_off).expect("save emb off");
+
+        ui.set_banner("拉取音频流失败: m801.music.126.net 连接超时".to_string(), true);
+        r.begin_draw(Color::rgb(0, 0, 0));
+        overlay.draw_embedded(&mut ui, &mut r, 980., 720., 1.0 / 60.0);
+        r.end_draw_and_present(false);
+        r.save_backbuffer_to_png(&p_emb_on).expect("save emb on");
+
+        let emb_off = std::fs::read(&p_emb_off).expect("read emb off");
+        let emb_on = std::fs::read(&p_emb_on).expect("read emb on");
+        assert_eq!(
+            emb_off, emb_on,
+            "embedded settings overlay must not draw a duplicate banner behind the main toast"
+        );
+
+        ui.banner_text = None;
+        let mut detached = SettingsSurface::detached();
+        detached.open(&mut ui);
+        detached.draw(&mut ui, &mut r);
+        r.save_backbuffer_to_png(&p_det_off).expect("save det off");
+
+        ui.set_banner("拉取音频流失败: m801.music.126.net 连接超时".to_string(), true);
+        detached.draw(&mut ui, &mut r);
+        r.save_backbuffer_to_png(&p_det_on).expect("save det on");
+
+        let det_off = std::fs::read(&p_det_off).expect("read det off");
+        let det_on = std::fs::read(&p_det_on).expect("read det on");
+        assert_ne!(
+            det_off, det_on,
+            "standalone settings window must keep rendering its own top banner"
+        );
+
+        for p in [p_emb_off, p_emb_on, p_det_off, p_det_on] {
+            let _ = std::fs::remove_file(p);
+        }
         drop(ui);
         drop(r);
         unsafe {

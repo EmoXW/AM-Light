@@ -31,6 +31,8 @@ enum Pool {
     SpotifyApi,
     /// Strictly isolated zero-cookie CDN pool for audio streams, motion artwork HLS/MP4, and media downloads.
     CdnMedia,
+    /// Strictly isolated zero-cookie HTTP/1.1 + TLS 1.2 fresh-socket fallback CDN pool.
+    CdnMediaCompat,
     /// Strictly isolated zero-cookie Spotify CDN media pool (Edge UA, no session cookies).
     SpotifyCdnMedia,
     LongTransfer,
@@ -44,11 +46,22 @@ const POOL_COUNT: usize = Pool::Updater as usize + 1;
 
 impl Pool {
     fn builder(self) -> reqwest::ClientBuilder {
+        if self == Self::CdnMediaCompat {
+            return reqwest::Client::builder()
+                .http1_only()
+                .max_tls_version(reqwest::tls::Version::TLS_1_2)
+                .pool_max_idle_per_host(0)
+                .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(20))
+                .tcp_nodelay(true)
+                .user_agent(CHROME_DESKTOP_UA);
+        }
         let b = reqwest::Client::builder()
             .http2_keep_alive_interval(H2_PING_INTERVAL)
             .http2_keep_alive_timeout(H2_PING_TIMEOUT)
             .http2_keep_alive_while_idle(true);
         match self {
+            Self::CdnMediaCompat => unreachable!(),
             Self::BrowserApi => b
                 .connect_timeout(Duration::from_secs(6))
                 .timeout(Duration::from_secs(15))
@@ -70,6 +83,8 @@ impl Pool {
             Self::CdnMedia => b
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(20))
+                .pool_idle_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Duration::from_secs(15))
                 .pool_max_idle_per_host(12)
                 .tcp_nodelay(true)
                 .user_agent(CHROME_DESKTOP_UA),
@@ -120,6 +135,7 @@ impl Pool {
             | Self::BrowserNoRedirect
             | Self::SpotifyApi
             | Self::CdnMedia
+            | Self::CdnMediaCompat
             | Self::SpotifyCdnMedia => settings
                 .playback_enabled
                 .then(|| settings.playback_url.clone()),
@@ -429,6 +445,13 @@ pub fn cdn_media() -> Arc<reqwest::Client> {
     client_or_system_route(Pool::CdnMedia)
 }
 
+/// Zero-cookie fresh-socket HTTP/1.1 + TLS 1.2 fallback CDN pool used automatically when
+/// pooled HTTP/2 or Windows SChannel TLS 1.3 renegotiation fails on media CDNs.
+#[inline]
+pub fn cdn_media_compat() -> Arc<reqwest::Client> {
+    client_or_system_route(Pool::CdnMediaCompat)
+}
+
 /// Zero-cookie isolated Spotify CDN client for encrypted audio segment downloads.
 #[inline]
 pub fn spotify_cdn_media() -> Arc<reqwest::Client> {
@@ -514,7 +537,7 @@ mod tests {
             .expect("update proxy listener");
         let playback_addr = playback_listener.local_addr().expect("playback address");
         let update_addr = update_listener.local_addr().expect("update address");
-        let playback_task = tokio::spawn(serve_proxy_requests(playback_listener, 2));
+        let playback_task = tokio::spawn(serve_proxy_requests(playback_listener, 3));
         let update_task = tokio::spawn(serve_proxy_requests(update_listener, 1));
 
         configure_network_proxies(NetworkProxySettings {
@@ -537,6 +560,12 @@ mod tests {
             .await
             .expect("audio proxy response");
         assert!(audio_response.status().is_success());
+        let compat_response = cdn_media_compat()
+            .get("http://audio.invalid/compat")
+            .send()
+            .await
+            .expect("compat audio proxy response");
+        assert!(compat_response.status().is_success());
         let update_response = updater_client()
             .expect("updater client")
             .get("http://updates.invalid/release")
@@ -563,6 +592,7 @@ mod tests {
         let update_requests = update_task.await.expect("update proxy task");
         assert!(playback_requests[0].starts_with("GET http://media.invalid/song "));
         assert!(playback_requests[1].starts_with("GET http://audio.invalid/stream "));
+        assert!(playback_requests[2].starts_with("GET http://audio.invalid/compat "));
         assert!(update_requests[0].starts_with("GET http://updates.invalid/release "));
 
         let invalid = NetworkProxySettings {
@@ -596,5 +626,13 @@ mod tests {
         let fixed = client_on_route(Pool::SpotifyCdnMedia, configured.clone()).expect("fixed");
         let fixed_again = client_on_route(Pool::SpotifyCdnMedia, configured).expect("fixed");
         assert!(Arc::ptr_eq(&fixed, &fixed_again));
+
+        let compat_direct =
+            client_on_route(Pool::CdnMediaCompat, Route::System(Arc::new(SystemProxy::default())))
+                .expect("compat direct");
+        let compat_proxied =
+            client_on_route(Pool::CdnMediaCompat, Route::Configured("http://127.0.0.1:9".to_string()))
+                .expect("compat proxied");
+        assert!(!Arc::ptr_eq(&compat_direct, &compat_proxied));
     }
 }
