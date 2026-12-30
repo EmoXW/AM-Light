@@ -1211,6 +1211,7 @@ async fn get_json(url: &str, referer: Option<&str>) -> Result<Value, String> {
         return Err(format!("接口 HTTP {}", resp.status().as_u16()));
     }
     let text = resp.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(text.len() as u64);
     serde_json::from_str::<Value>(text.trim()).map_err(|e| format!("响应解析失败: {e}"))
 }
 
@@ -1226,9 +1227,12 @@ async fn qq_musicu(body: Value) -> Result<Value, String> {
     if !resp.status().is_success() {
         return Err(format!("接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("响应解析失败: {e}"))
+        .map_err(|e| format!("响应解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("响应解析失败: {e}"))
 }
 
 const NO_MATCH_ERR: &str = "未在该平台找到匹配的歌曲";

@@ -1000,6 +1000,11 @@ fn test_performance_investigation_optimizations() {
     assert_eq!(viz_sub_mode(), VizSubMode::FullVisualizer);
 
     ui.show_lyrics_overlay = true;
+    ui.settings.lyrics_audiolink_enabled = true;
+    ui.settings.reduce_motion = false;
+    ui.update_viz_subscription();
+    assert_eq!(viz_sub_mode(), VizSubMode::MiniBars5);
+    ui.settings.lyrics_audiolink_enabled = false;
     ui.update_viz_subscription();
     assert_eq!(viz_sub_mode(), VizSubMode::Off);
     set_viz_sub_mode(VizSubMode::Off);
@@ -4337,7 +4342,9 @@ fn test_v040_release_metadata_tray_tooltip_and_app_defaults() {
     use am_light_lib::updater::{embedded_changelog_summary, is_newer_version};
     use am_light_lib::{encode_tray_tip_utf16, format_tray_tooltip};
 
-    assert_eq!(APP_VERSION, "0.5.0");
+    assert_eq!(APP_VERSION, "0.5.1");
+    assert!(is_newer_version("0.5.0", "v0.5.1"));
+    assert!(!is_newer_version("0.5.1", "v0.5.1"));
     assert!(is_newer_version("0.4.1", "v0.5.0"));
     assert!(!is_newer_version("0.5.0", "v0.5.0"));
     assert!(is_newer_version("0.4.0", "v0.4.1"));
@@ -4345,6 +4352,14 @@ fn test_v040_release_metadata_tray_tooltip_and_app_defaults() {
     assert!(is_newer_version("0.3.1", "v0.4.0"));
     assert!(is_newer_version("0.3.0", "v0.3.1"));
     assert!(is_newer_version("0.2.17", "v0.3.0"));
+
+    let notes51 = embedded_changelog_summary("0.5.1");
+    assert!(notes51.contains("新增内容"));
+    assert!(notes51.contains("Bug 修复"));
+    assert!(notes51.contains("其他改动"));
+    assert!(notes51.contains("AudioLink"));
+    assert!(notes51.contains("WAV/RF64"));
+    assert!(notes51.contains("性能监视浮窗"));
 
     let notes50 = embedded_changelog_summary("0.5.0");
     assert!(notes50.contains("新增内容"));

@@ -1174,6 +1174,8 @@ pub struct AppSettings {
     pub live_eq_icon_spectrum: bool,
     #[serde(default)]
     pub aggressive_memory_release: bool,
+    #[serde(default)]
+    pub perf_monitor_overlay_enabled: bool,
     pub reduce_motion: bool,
     /// `reduce_motion` is on only because animation effects are off in Windows. Never saved.
     #[serde(skip)]
@@ -1185,6 +1187,8 @@ pub struct AppSettings {
     pub lyrics_free_blur: bool,
     #[serde(default)]
     pub lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle,
+    #[serde(default = "default_true")]
+    pub lyrics_audiolink_enabled: bool,
     #[serde(default)]
     pub lyrics_aurora_pipeline: LyricsAuroraPipeline,
     /// Master switch for antialiasing on the expanded Lyrics page (default `true`).
@@ -1666,12 +1670,14 @@ impl Default for AppSettings {
             lyrics_cover_clarity: LyricsCoverClarityMode::Auto,
             live_eq_icon_spectrum: true,
             aggressive_memory_release: false,
+            perf_monitor_overlay_enabled: false,
             reduce_motion: false,
             reduce_motion_from_windows: false,
             animate_despite_windows: false,
             reduce_transparency: false,
             lyrics_free_blur: false,
             lyrics_backdrop_style: d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
+            lyrics_audiolink_enabled: true,
             lyrics_aurora_pipeline: LyricsAuroraPipeline::HighPrecision,
             lyrics_antialiasing_enabled: true,
             lyrics_antialiasing_mode: d2d_renderer::LyricsAntialiasingMode::Balanced,

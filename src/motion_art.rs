@@ -2168,9 +2168,12 @@ async fn ensure_cached_mp4_for_m3u8_async(
         if !resp.status().is_success() {
             return Err(format!("动态封面 HTTP {}", resp.status()));
         }
-        resp.text()
+        let txt = resp
+            .text()
             .await
-            .map_err(|e| format!("读取动态封面列表失败: {e}"))?
+            .map_err(|e| format!("读取动态封面列表失败: {e}"))?;
+        crate::perf_monitor::record_net_rx(txt.len() as u64);
+        txt
     };
 
     let (variant_url, variant_text) = if master_text.contains("#EXT-X-STREAM-INF") {
@@ -2189,6 +2192,7 @@ async fn ensure_cached_mp4_for_m3u8_async(
             .text()
             .await
             .map_err(|e| format!("读取子播放列表失败: {e}"))?;
+        crate::perf_monitor::record_net_rx(v_txt.len() as u64);
         (v_url, v_txt)
     } else {
         (m3u8_url.to_string(), master_text)
@@ -2239,6 +2243,7 @@ async fn ensure_cached_mp4_for_m3u8_async(
             .bytes()
             .await
             .map_err(|e| format!("读取动态封面字节失败: {e}"))?;
+        crate::perf_monitor::record_net_rx(chunk.len() as u64);
         combined.extend_from_slice(&chunk);
         if combined.len() > max_download_bytes {
             return Err(format!(

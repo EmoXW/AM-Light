@@ -2493,6 +2493,7 @@ impl VizShadersGpu {
                 self.ctx.RSSetViewports(Some(&[vp]));
                 self.ctx.RSSetScissorRects(Some(&[sc]));
                 self.ctx.Draw(3, 0);
+                self.ctx.OMSetRenderTargets(None, None);
                 true
             }
         };
@@ -2682,6 +2683,7 @@ impl VizShadersGpu {
                 self.ctx.RSSetViewports(Some(&[vp]));
                 self.ctx.RSSetScissorRects(Some(&[sc]));
                 self.ctx.Draw(3, 0);
+                self.ctx.OMSetRenderTargets(None, None);
                 true
             }
         };

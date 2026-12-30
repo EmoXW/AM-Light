@@ -3863,6 +3863,9 @@ impl AppUi {
             UiAction::CycleLyricsSourceFromMenu => {
                 self.handle_lyrics_action(LyricsHitAction::CycleLyricsSource);
             }
+            UiAction::SelectLyricsSourceFromMenu(pref) => {
+                self.apply_lyrics_source_pref(pref);
+            }
             UiAction::ToggleLyricsLatinByWord => {
                 self.settings.lyrics_latin_by_word = !self.settings.lyrics_latin_by_word;
                 self.lyrics_view.animator.latin_by_word = self.settings.lyrics_latin_by_word;
@@ -4398,10 +4401,23 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::TogglePerfMonitorOverlay => {
+                let on = !self.settings.perf_monitor_overlay_enabled;
+                self.settings.perf_monitor_overlay_enabled = on;
+                crate::perf_monitor::set_enabled(on && self.wake_hwnd != 0);
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
+                }
+            }
             UiAction::ToggleLyricsBlurMode => {
                 self.settings.lyrics_free_blur = !self.settings.lyrics_free_blur;
                 self.lyrics_view.music_free_blur = self.settings.lyrics_free_blur;
                 self.save_settings();
+            }
+            UiAction::CycleLyricsBackdropStyle => {
+                let next = self.settings.lyrics_backdrop_style.next();
+                self.execute_action(UiAction::SetLyricsBackdropStyle(next));
             }
             UiAction::SetLyricsBackdropStyle(style) => {
                 if self.settings.lyrics_backdrop_style != style {
@@ -4412,11 +4428,24 @@ impl AppUi {
                             preset,
                         );
                     }
-                    self.context_menu = None;
+                    self.update_viz_subscription();
                     if self.wake_hwnd != 0 {
                         self.save_settings();
                         Self::post_ui_wake(self.wake_hwnd);
                     }
+                }
+            }
+            UiAction::ToggleLyricsAudioLink => {
+                let on = !self.settings.lyrics_audiolink_enabled;
+                self.settings.lyrics_audiolink_enabled = on;
+                self.lyrics_view.audiolink_enabled = on;
+                if !on {
+                    self.lyrics_view.live_beat_pulse = 0.0;
+                }
+                self.update_viz_subscription();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
                 }
             }
             UiAction::SetLyricsAuroraPipeline(pipeline) => {
@@ -4430,9 +4459,9 @@ impl AppUi {
             UiAction::ToggleLyricsAuroraPipeline => {
                 self.settings.lyrics_aurora_pipeline =
                     self.settings.lyrics_aurora_pipeline.toggle();
-                self.context_menu = None;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
+                    Self::post_ui_wake(self.wake_hwnd);
                 }
             }
             UiAction::SetVisualRenderTier(tier) => {
@@ -4450,14 +4479,12 @@ impl AppUi {
                 self.settings.lyrics_immersive_mode = !self.settings.lyrics_immersive_mode;
                 self.lyrics_view.immersive_mode = self.settings.lyrics_immersive_mode;
                 self.last_mouse_move_at = Instant::now();
-                self.context_menu = None;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
             }
             UiAction::ToggleDesktopLyrics => {
                 self.settings.desktop_lyrics_enabled = !self.settings.desktop_lyrics_enabled;
-                self.context_menu = None;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -4480,7 +4507,6 @@ impl AppUi {
                         self.save_settings();
                     }
                 }
-                self.context_menu = None;
                 self.sync_desktop_lyrics();
                 if locked {
                     self.set_banner("已锁定，可在托盘菜单或设置中解锁".to_string(), false);
@@ -4900,6 +4926,12 @@ impl AppUi {
             UiAction::ToggleContextArtistSubmenu => self.toggle_context_submenu(2),
             UiAction::ToggleContextDisplaySubmenu => self.toggle_context_submenu(3),
             UiAction::ToggleContextPlaylistSubmenu => self.toggle_context_submenu(4),
+            UiAction::ToggleContextLyricsSubmenu => self.toggle_context_submenu(5),
+            UiAction::ToggleContextLyricsSourceExpanded => {
+                if let Some(ref mut cm) = self.context_menu {
+                    cm.lyrics_source_expanded = !cm.lyrics_source_expanded;
+                }
+            }
             UiAction::ToggleMorePopoverArtistSubmenu | UiAction::ToggleMorePopoverDevicesSubmenu => {
                 let devices = matches!(act, UiAction::ToggleMorePopoverDevicesSubmenu);
                 if self.more_popover_artist_submenu_open
@@ -7018,6 +7050,7 @@ impl AppUi {
             }
             UiAction::ToggleReduceMotion => {
                 self.settings.toggle_reduce_motion();
+                self.update_viz_subscription();
                 self.save_settings();
                 self.sync_desktop_lyrics();
             }
@@ -7453,7 +7486,6 @@ impl AppUi {
                 self.plugins_ui.bump_rev();
                 self.backdrop_fp.valid = false;
                 self.lyrics_view.invalidate_layout_cache();
-                self.context_menu = None;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }

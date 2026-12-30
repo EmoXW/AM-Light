@@ -24916,3 +24916,416 @@ fn remove_from_playlist_and_library_and_bili_qr_proof() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
+    use windows::core::w;
+    let _sb = crate::paths::ScopedTestDataDir::temp_unique("dev-051-proof");
+    let prev_light = Theme::is_light();
+    let prev_lang = i18n::active_language();
+    Theme::reset_custom_palettes();
+    Theme::set_light_mode(false);
+    i18n::set_active_language(i18n::AppLanguage::ZhCn);
+
+    let proof_dir = std::env::var("AM_LIGHT_PROOF_051_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        let _ = std::fs::create_dir_all(d);
+    }
+
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDev051Proof"));
+    r.resize(1280, 800, 1.0);
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.reduce_motion = true;
+    ui.settings.lyrics_backdrop_style = LyricsBackdropStyle::ArtworkAurora;
+    ui.settings.lyrics_audiolink_enabled = true;
+    ui.settings.lyrics_aurora_pipeline = LyricsAuroraPipeline::HighPrecision;
+    ui.settings.lyrics_free_blur = true;
+    ui.settings.desktop_lyrics_enabled = false;
+    ui.settings.perf_monitor_overlay_enabled = false;
+
+    // Upload a rich colorful synthetic cover so ArtworkAurora is vivid and clearly distinct.
+    let art_url = "https://example.com/dev051-cover.png";
+    let mut pixels = Vec::with_capacity(64 * 64 * 4);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let fx = x as f32 / 63.0;
+            let fy = y as f32 / 63.0;
+            let rr = (28.0 + 210.0 * fx * (1.0 - fy * 0.35)).clamp(0.0, 255.0) as u8;
+            let gg = (40.0 + 185.0 * fy * (1.0 - fx * 0.25)).clamp(0.0, 255.0) as u8;
+            let bb = (110.0 + 135.0 * (1.0 - fx) * (0.4 + 0.6 * fy)).clamp(0.0, 255.0) as u8;
+            pixels.extend_from_slice(&[bb, gg, rr, 255]);
+        }
+    }
+    let pal = [
+        Color::rgb(235, 92, 118),
+        Color::rgb(52, 148, 224),
+        Color::rgb(138, 92, 232),
+        Color::rgb(244, 178, 86),
+    ];
+    assert!(r.upload_decoded_artwork(
+        art_url.to_string(),
+        d2d_renderer::DecodedArtworkCpu {
+            pixels,
+            width: 64,
+            height: 64,
+            palette: pal,
+        },
+        true,
+    ));
+
+    ui.smtc.active = true;
+    ui.smtc.title = "Velvet Horizon".to_string();
+    ui.smtc.artist = "Studio Echo".to_string();
+    ui.smtc.album = "Midnight Signals".to_string();
+    ui.smtc.adam_id = Some("1234567890".to_string());
+    ui.smtc.artwork_url = Some(art_url.to_string());
+    ui.smtc.status = "Playing".to_string();
+    ui.smtc.duration_sec = 212.0;
+    ui.smtc.position_sec = 42.0;
+    let lyrics = crate::lyrics::ParsedLyrics {
+        source_name: "QQ 音乐".to_string(),
+        is_syllable_synced: false,
+        lines: vec![
+            crate::lyrics::LyricLine {
+                start_sec: 10.0,
+                end_sec: 25.0,
+                text: "First verse drifting past the glass".to_string(),
+                ..Default::default()
+            },
+            crate::lyrics::LyricLine {
+                start_sec: 25.0,
+                end_sec: 48.0,
+                text: "Neon silhouettes keep time tonight".to_string(),
+                translation: Some("霓虹轮廓今晚随节奏起伏".to_string()),
+                ..Default::default()
+            },
+            crate::lyrics::LyricLine {
+                start_sec: 48.0,
+                end_sec: 70.0,
+                text: "Hold the signal till the morning breaks".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    ui.current_lyrics_key = "dev051-lyrics".to_string();
+    ui.current_lyrics = Some(lyrics.clone());
+    ui.lyrics_view.animator.bind_lyrics("dev051-lyrics", &lyrics);
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.lyrics_view.show_lyrics = true;
+    ui.lyrics_view.show_queue = false;
+
+    // 1. AudioLink subscription gating on Lyrics (requires !reduce_motion && Playing)
+    ui.settings.reduce_motion = false;
+    ui.update_viz_subscription();
+    assert_eq!(
+        crate::audio_viz::viz_sub_mode(),
+        crate::audio_viz::VizSubMode::MiniBars5,
+        "AudioLink ON + Playing + !reduce_motion on Lyrics must subscribe MiniBars5"
+    );
+    ui.execute_action(UiAction::ToggleLyricsAudioLink);
+    assert!(!ui.settings.lyrics_audiolink_enabled);
+    assert_eq!(
+        crate::audio_viz::viz_sub_mode(),
+        crate::audio_viz::VizSubMode::Off,
+        "AudioLink OFF on Lyrics must drop viz subscription to Off"
+    );
+    ui.execute_action(UiAction::ToggleLyricsAudioLink);
+    assert!(ui.settings.lyrics_audiolink_enabled);
+    assert_eq!(
+        crate::audio_viz::viz_sub_mode(),
+        crate::audio_viz::VizSubMode::MiniBars5
+    );
+    ui.settings.reduce_motion = true;
+    ui.update_viz_subscription();
+    assert_eq!(
+        crate::audio_viz::viz_sub_mode(),
+        crate::audio_viz::VizSubMode::Off,
+        "reduce_motion ON must drop AudioLink viz subscription to Off"
+    );
+
+    // 2. Backdrop round-trip proof: ArtworkAurora -> Silk -> Latent -> ArtworkAurora
+    let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for i in (0..a.len()).step_by(16) {
+            sum += (a[i] as i32 - b[i] as i32).unsigned_abs() as u64;
+            sum += (a[i + 1] as i32 - b[i + 1] as i32).unsigned_abs() as u64;
+            sum += (a[i + 2] as i32 - b[i + 2] as i32).unsigned_abs() as u64;
+            count += 3;
+        }
+        sum as f64 / count.max(1) as f64
+    };
+    let render_settled = |ui: &mut AppUi,
+                          r: &mut D2DRenderer,
+                          style: LyricsBackdropStyle,
+                          prev_bgra: Option<&[u8]>| {
+        ui.execute_action(UiAction::SetLyricsBackdropStyle(style));
+        ui.lyrics_view.audio_bands = [0.72, 0.48, 0.36];
+        ui.lyrics_view.live_beat_pulse = 0.65;
+        if let Some(prev) = prev_bgra {
+            let start = Instant::now();
+            let mut saw_change = false;
+            while start.elapsed() < std::time::Duration::from_secs(12) {
+                ui.step_and_render_ex(r, 1.0 / 60.0, true);
+                let cloudy_ok = style.cloudy_preset().is_none() || r.has_viz_shaders_gpu();
+                if cloudy_ok && !r.lyrics_style_is_crossfading() {
+                    if let Ok((_, _, cur)) = r.readback_backbuffer_bgra() {
+                        if mean_abs_diff(&cur, prev) > 2.0 {
+                            saw_change = true;
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                saw_change,
+                "style {style:?} did not render distinct frame within 12s"
+            );
+        }
+        for _ in 0..8 {
+            ui.step_and_render_ex(r, 1.0 / 60.0, true);
+        }
+        r.finish_lyrics_backdrop_crossfade();
+        ui.step_and_render_ex(r, 0.05, false);
+    };
+
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::ArtworkAurora, None);
+    let (_, _, px_aurora_1) = r.readback_backbuffer_bgra().expect("read aurora 1");
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("05a_backdrop_aurora_initial.png")).expect("save 05a");
+    }
+
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Silk, Some(&px_aurora_1));
+    let (_, _, px_silk) = r.readback_backbuffer_bgra().expect("read silk");
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("05b_backdrop_silk.png")).expect("save 05b");
+    }
+
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::Latent, Some(&px_silk));
+    let (_, _, px_latent) = r.readback_backbuffer_bgra().expect("read latent");
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("05c_backdrop_latent.png")).expect("save 05c");
+    }
+
+    render_settled(&mut ui, &mut r, LyricsBackdropStyle::ArtworkAurora, Some(&px_latent));
+    let (_, _, px_aurora_2) = r.readback_backbuffer_bgra().expect("read aurora 2");
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("05d_backdrop_aurora_returned.png")).expect("save 05d");
+    }
+
+    let d_a1_silk = mean_abs_diff(&px_aurora_1, &px_silk);
+    let d_silk_lat = mean_abs_diff(&px_silk, &px_latent);
+    let d_lat_a2 = mean_abs_diff(&px_latent, &px_aurora_2);
+    let d_a1_a2 = mean_abs_diff(&px_aurora_1, &px_aurora_2);
+    assert!(
+        d_a1_silk > 3.0 && d_silk_lat > 3.0 && d_lat_a2 > 3.0,
+        "styles must render visibly distinct frames: a1-silk={d_a1_silk:.2} silk-lat={d_silk_lat:.2} lat-a2={d_lat_a2:.2}"
+    );
+    assert!(
+        d_a1_a2 < 12.0,
+        "returning to ArtworkAurora must actually restore it (diff={d_a1_a2:.2} vs lat-a2={d_lat_a2:.2})"
+    );
+
+    // 3. Reorganized Lyrics ••• menu checks + submenu PNGs
+    let dots = ui.lyrics_view.last_draw_dots_btn_rect;
+    ui.context_menu = Some(ContextMenuState::new(dots, ContextMenuTarget::NowPlaying, true));
+    ui.context_menu_open_spring.snap(1.0);
+    ui.context_menu_anim_t = 1.0;
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        !ui.menu_nav.rows.iter().any(|row| row.label.contains("前往艺人")),
+        "NowPlaying menu must not contain 前往艺人"
+    );
+    assert!(
+        ui.menu_nav.rows.iter().any(|row| row.label == "添加到…"),
+        "NowPlaying menu must fold Add to Library into 添加到…"
+    );
+    assert!(
+        ui.menu_nav.rows.iter().any(|row| row.label == "歌词"),
+        "NowPlaying menu must contain folded 歌词 submenu row"
+    );
+    assert!(
+        !ui.menu_nav.rows.iter().any(|row| row.label == "添加到资料库" || row.label == "重新匹配歌词"),
+        "folded actions must not stay at top level"
+    );
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("01_lyrics_more_main.png")).expect("save 01");
+    }
+
+    // Add to… submenu
+    ui.execute_action(UiAction::ToggleContextPlaylistSubmenu);
+    ui.context_submenu_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "添加到资料库"),
+        "添加到… submenu must include folded 添加到资料库"
+    );
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("02_lyrics_more_add_to_submenu.png")).expect("save 02");
+    }
+
+    // Lyrics submenu with expanded 歌词来源
+    ui.execute_action(UiAction::ToggleContextLyricsSubmenu);
+    ui.execute_action(UiAction::ToggleContextLyricsSourceExpanded);
+    ui.context_submenu_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "重新匹配歌词")
+            && ui.menu_nav.sub_rows.iter().any(|row| row.label == "导入歌词…")
+            && ui.menu_nav.sub_rows.iter().any(|row| row.label == "桌面悬浮歌词"),
+        "歌词 submenu must hold rematch/import/desktop lyrics"
+    );
+    for pref in crate::lyrics::LyricsSourcePref::ALL {
+        assert!(
+            ui.menu_nav
+                .sub_rows
+                .iter()
+                .any(|row| matches!(&row.action, UiAction::SelectLyricsSourceFromMenu(p) if p == pref)),
+            "expanded 歌词来源 must expose {:?}",
+            pref
+        );
+    }
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("03_lyrics_more_lyrics_submenu_expanded.png")).expect("save 03");
+    }
+
+    // Display submenu: cycling button, AudioLink toggle, NO Summer Pool, NO demo stages, stays open!
+    ui.execute_action(UiAction::ToggleContextDisplaySubmenu);
+    ui.context_submenu_open_spring.snap(1.0);
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "背景样式：封面流光"),
+        "Display submenu must show cycling 背景样式：封面流光"
+    );
+    assert!(
+        ui.menu_nav.sub_rows.iter().any(|row| row.label == "音频律动"),
+        "Display submenu must include 音频律动 toggle"
+    );
+    assert!(
+        !ui.menu_nav
+            .sub_rows
+            .iter()
+            .any(|row| row.label.contains("夏日波纹") || row.label.contains("示例")),
+        "Display submenu must not list 夏日波纹 or showcase stage plugins"
+    );
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("04_lyrics_more_display_submenu.png")).expect("save 04");
+    }
+    ui.execute_action(UiAction::CycleLyricsBackdropStyle);
+    assert_eq!(ui.settings.lyrics_backdrop_style, LyricsBackdropStyle::Silk);
+    assert!(ui.context_menu.is_some(), "cycling backdrop style must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsAudioLink);
+    assert!(ui.context_menu.is_some(), "toggling AudioLink must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsAuroraPipeline);
+    assert!(ui.context_menu.is_some(), "toggling aurora pipeline must keep menu open");
+    ui.execute_action(UiAction::ToggleLyricsImmersiveMode);
+    assert!(ui.context_menu.is_some(), "toggling immersive mode must keep menu open");
+    ui.execute_action(UiAction::ToggleDesktopLyrics);
+    assert!(ui.context_menu.is_some(), "toggling desktop lyrics must keep menu open");
+    ui.execute_action(UiAction::SetDesktopLyricsLocked(true));
+    assert!(ui.context_menu.is_some(), "toggling desktop lyrics lock must keep menu open");
+    ui.execute_action(UiAction::SetDesktopLyricsLocked(false));
+    ui.execute_action(UiAction::ToggleDesktopLyrics);
+    ui.execute_action(UiAction::ToggleLyricsAudioLink);
+    ui.execute_action(UiAction::SetLyricsBackdropStyle(LyricsBackdropStyle::ArtworkAurora));
+    ui.context_menu = None;
+    ui.closing_context_menu = None;
+    ui.banner_text = None;
+    ui.banner_toast_spring.snap(0.0);
+    ui.closing_banner_toast = None;
+
+    // 4. Performance Monitor HUD proofs with synthetic burst spikes (Lyrics Dark, Home Dark, Home Light)
+    crate::perf_monitor::clear_history_for_test();
+    for i in 0..crate::perf_monitor::HISTORY_LEN {
+        let t = i as f32 / crate::perf_monitor::HISTORY_LEN as f32;
+        let spike = if i == 42 || i == 96 { 24.8 } else { 0.0 };
+        let io_burst = if (70..80).contains(&i) { 42.0 * 1024.0 * 1024.0 } else { 1.4 * 1024.0 * 1024.0 };
+        let net_burst = if (25..40).contains(&i) { 18.5 * 1024.0 * 1024.0 } else { 420.0 * 1024.0 };
+        crate::perf_monitor::push_synthetic_sample_for_test(crate::perf_monitor::PerfSample {
+            fps: if spike > 0.0 { 44.0 } else { 60.0 },
+            frame_ms_peak: 4.8 + (t * 14.0).sin().abs() * 3.1 + spike,
+            frame_ms_avg: 4.6 + (t * 9.0).cos().abs() * 1.4,
+            frame_budget_ms: 16.67,
+            cpu_pct: 6.5 + (t * 18.0).sin().abs() * 11.0 + if spike > 0.0 { 16.0 } else { 0.0 },
+            gpu_pct: 12.0 + (t * 10.0).cos().abs() * 14.0 + if spike > 0.0 { 28.0 } else { 0.0 },
+            gpu_from_pdh: true,
+            ram_mb: 248.0,
+            ram_private_mb: 192.0,
+            vram_mb: 312.0,
+            disk_read_bps: io_burst,
+            disk_write_bps: 120.0 * 1024.0,
+            net_rx_bps: net_burst,
+            net_tx_bps: 18.0 * 1024.0,
+        });
+    }
+    ui.settings.perf_monitor_overlay_enabled = true;
+    r.finish_lyrics_backdrop_crossfade();
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("07c_perf_hud_lyrics_dark.png")).expect("save 07c");
+    }
+
+    // 5. Settings -> Lyrics -> Motion and Settings -> Advanced proofs
+    ui.show_lyrics_overlay = false;
+    ui.lyrics_open_spring.snap(0.0);
+    ui.settings.perf_monitor_overlay_enabled = true;
+    ui.route = PageRoute::Home;
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("07a_perf_hud_home_dark.png")).expect("save 07a");
+    }
+    Theme::set_light_mode(true);
+    ui.settings.theme_mode = AppThemeMode::Light;
+    ui.theme_crossfade_t = 0.0;
+    ui.step_and_render_ex(&mut r, 0.016, false);
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("07b_perf_hud_home_light.png")).expect("save 07b");
+    }
+    Theme::set_light_mode(false);
+    ui.settings.theme_mode = AppThemeMode::Dark;
+    ui.settings.perf_monitor_overlay_enabled = false;
+    ui.route = PageRoute::Settings;
+    ui.execute_action(UiAction::OpenSettingsSubpage(
+        settings_nav::SettingsSectionId::Lyrics,
+    ));
+    ui.execute_action(UiAction::OpenSettingsDetail(
+        settings_nav::SettingsDetailPage::Motion,
+    ));
+    ui.route_trans = 1.0;
+    ui.scroll_y = 420.0;
+    ui.scroll_target_y = 420.0;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("06a_settings_lyrics_motion.png")).expect("save 06a");
+    }
+    ui.execute_action(UiAction::OpenSettingsSubpage(
+        settings_nav::SettingsSectionId::Advanced,
+    ));
+    ui.scroll_y = 0.0;
+    ui.scroll_target_y = 0.0;
+    for _ in 0..3 {
+        ui.step_and_render_ex(&mut r, 0.016, false);
+    }
+    if let Some(ref d) = proof_dir {
+        r.save_backbuffer_to_png(&d.join("06b_settings_advanced.png")).expect("save 06b");
+    }
+
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    crate::perf_monitor::clear_history_for_test();
+    Theme::set_light_mode(prev_light);
+    i18n::set_active_language(prev_lang);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}

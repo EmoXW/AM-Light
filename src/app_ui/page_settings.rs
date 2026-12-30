@@ -5270,6 +5270,7 @@ impl AppUi {
         let is_artwork_aurora = style == LyricsBackdropStyle::ArtworkAurora;
         let smooth = self.settings.lyrics_antialiasing_enabled;
         let h = 54.0
+            + ROW_H
             + if is_artwork_aurora { 54.0 + ROW_H } else { 0.0 }
             + ROW_H * 2.0
             + if smooth { DEP_H } else { 0.0 };
@@ -5282,7 +5283,7 @@ impl AppUi {
                 next(54.0),
                 RowKind::First,
                 "背景样式",
-                380.0,
+                300.0,
                 LyricsBackdropStyle::ALL.map(|v| {
                     (
                         v.label(),
@@ -5290,6 +5291,16 @@ impl AppUi {
                         UiAction::SetLyricsBackdropStyle(v),
                     )
                 }),
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(ROW_H),
+                RowKind::Next,
+                SettingsToggleId::LyricsAudioLink,
+                "音频律动 (AudioLink)",
+                "",
+                self.settings.lyrics_audiolink_enabled,
+                UiAction::ToggleLyricsAudioLink,
             );
             if is_artwork_aurora {
                 let pipeline = self.settings.lyrics_aurora_pipeline;
@@ -5363,7 +5374,7 @@ impl AppUi {
                 if is_artwork_aurora {
                     "卡顿时可将背景渲染改为轻量。"
                 } else {
-                    "丝绸流光、夏日波纹与隐现像素由 AudioLink 着色器实时渲染。"
+                    "丝绸流光与隐现像素由 AudioLink 着色器实时渲染。"
                 },
                 20.0,
             );
@@ -5973,7 +5984,7 @@ impl AppUi {
         let custom_params = policy.mode == PerfPolicyMode::AutoBalanced && policy != defaults;
         let show_page_cache = !self.settings.page_cache_enabled;
         let header = "性能";
-        let h = NOTE_H + ROW_H * 2.0
+        let h = NOTE_H + ROW_H * 3.0
             + if custom_params { DEP_H } else { 0.0 }
             + if show_page_cache { ROW_H } else { 0.0 };
         if on_screen(y, group_height(header, h, 0.0), view_h) {
@@ -6033,6 +6044,16 @@ impl AppUi {
                 "",
                 self.settings.reduce_motion,
                 UiAction::ToggleReduceMotion,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(ROW_H),
+                RowKind::Next,
+                SettingsToggleId::PerfMonitorOverlay,
+                "性能监视浮窗",
+                "",
+                self.settings.perf_monitor_overlay_enabled,
+                UiAction::TogglePerfMonitorOverlay,
             );
             if show_page_cache {
                 self.draw_settings_toggle_row(

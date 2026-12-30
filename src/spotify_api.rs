@@ -1794,7 +1794,11 @@ async fn probe_account_settings_meta() -> (Option<String>, Option<String>, Optio
     if resp.status().as_u16() != 200 {
         return (None, None, None);
     }
-    let Ok(v) = resp.json::<Value>().await else {
+    let Ok(bytes) = resp.bytes().await else {
+        return (None, None, None);
+    };
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
         return (None, None, None);
     };
     let email = v

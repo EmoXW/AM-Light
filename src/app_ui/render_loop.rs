@@ -175,6 +175,18 @@ impl AppUi {
         r.set_lyrics_latin_letter_spacing(self.settings.lyrics_latin_letter_spacing);
         r.set_lyrics_aurora_pipeline(self.settings.lyrics_aurora_pipeline);
         self.lyrics_view.backdrop_style = self.settings.lyrics_backdrop_style;
+        self.lyrics_view.audiolink_enabled = self.settings.lyrics_audiolink_enabled;
+        if self.settings.perf_monitor_overlay_enabled {
+            let need_vram = self
+                .perf_vram_sampled_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50));
+            if need_vram {
+                self.perf_vram_sampled_at = Some(Instant::now());
+                if let Some((cur, budget)) = r.query_process_vram_bytes() {
+                    crate::perf_monitor::report_process_vram(cur, budget);
+                }
+            }
+        }
         r.set_visual_render_tier(self.settings.visual_render_tier);
         self.lyrics_view.repeat_mode = self.repeat_mode;
 
@@ -1586,6 +1598,11 @@ impl AppUi {
             && self.settings.live_eq_icon_spectrum
             && !self.settings.reduce_motion
             && !self.show_lyrics_overlay;
+        let use_lyrics_audiolink = !on_visualizer_page
+            && is_playing_now
+            && self.show_lyrics_overlay
+            && self.settings.lyrics_audiolink_enabled
+            && !self.settings.reduce_motion;
         let sidebar_eq_visible = !is_narrow
             && sb_open_t > 0.003
             && self.settings.live_eq_icon_spectrum
@@ -1618,7 +1635,7 @@ impl AppUi {
                 self.latest_viz_snap = audio_viz::sample_live_visualizer(eq_dt);
                 self.viz_state
                     .step_active(&self.latest_viz_snap, eq_dt, self.settings.reduce_motion);
-            } else if use_live_icon_fft {
+            } else if use_live_icon_fft || use_lyrics_audiolink {
                 let (active, bass, mid, high, beat, spec32) =
                     audio_viz::sample_rhythm_levels_fast(eq_dt);
                 self.latest_viz_snap.active_signal = active;
@@ -1630,17 +1647,17 @@ impl AppUi {
             } else {
                 self.latest_viz_snap.active_signal = false;
                 self.latest_viz_snap.beat_pulse = 0.0;
-                self.latest_viz_snap.bass_energy = if is_playing_now && !self.settings.reduce_motion {
-                    let p = (self.smtc.position_sec as f32) * 2.8;
-                    0.22 + 0.14 * p.sin().abs()
+                if self.show_lyrics_overlay {
+                    self.latest_viz_snap.bass_energy = 0.0;
+                    self.latest_viz_snap.mid_energy = 0.0;
+                    self.latest_viz_snap.high_energy = 0.0;
                 } else {
-                    0.0
-                };
-                if is_playing_now && !self.settings.reduce_motion && lyr_open_t > 0.004 {
-                    let p = (self.smtc.position_sec as f32) * 2.8;
-                    self.latest_viz_snap.mid_energy = 0.20 + 0.16 * (p * 1.37 + 1.1).sin().abs();
-                    self.latest_viz_snap.high_energy = 0.18 + 0.18 * (p * 1.83 + 2.4).sin().abs();
-                } else {
+                    self.latest_viz_snap.bass_energy = if is_playing_now && !self.settings.reduce_motion {
+                        let p = (self.smtc.position_sec as f32) * 2.8;
+                        0.22 + 0.14 * p.sin().abs()
+                    } else {
+                        0.0
+                    };
                     self.latest_viz_snap.mid_energy = 0.0;
                     self.latest_viz_snap.high_energy = 0.0;
                 }
@@ -1733,6 +1750,11 @@ impl AppUi {
                 self.latest_viz_snap.mid_energy,
                 self.latest_viz_snap.high_energy,
             ];
+            self.lyrics_view.live_beat_pulse = if self.settings.lyrics_audiolink_enabled {
+                self.latest_viz_snap.beat_pulse
+            } else {
+                0.0
+            };
             let pal = self
                 .smtc
                 .artwork_url
@@ -1866,6 +1888,7 @@ impl AppUi {
             }
             self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
+            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.draw_fading_frame(r, win_rect, None);
@@ -1884,10 +1907,12 @@ impl AppUi {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
             } else {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
                     flush_window_edges,
@@ -1959,6 +1984,7 @@ impl AppUi {
             }
             self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
+            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             if self.theme_crossfade_t > 0.004 {
@@ -1980,10 +2006,12 @@ impl AppUi {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
             } else {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
                     flush_window_edges,
@@ -2080,6 +2108,7 @@ impl AppUi {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             self.draw_key_focus(r);
+            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.draw_fading_frame(r, win_rect, None);
@@ -2098,10 +2127,12 @@ impl AppUi {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
             } else {
                 let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
                 self.last_perf_frame_ms = render_ms;
                 perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+                crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
                 r.end_window_draw_and_present(
                     self.settings.window_corner_radius,
                     flush_window_edges,
@@ -2138,6 +2169,7 @@ impl AppUi {
             && !compact
             && lyr_open_t <= 0.004
             && !has_overlay_popup
+            && !self.settings.perf_monitor_overlay_enabled
             && !r.has_active_artwork_fade()
             && self.fits_live_tick();
         if live_fit && live_hint == Some(true) {
@@ -2154,6 +2186,7 @@ impl AppUi {
             && self.page_fade_t <= 0.0
             && !self.show_settings_overlay
             && self.settings_overlay_open_t <= 0.008
+            && !self.settings.perf_monitor_overlay_enabled
         {
             DirtyFramePlan {
                 dirty_rects_dip: dirty_rects,
@@ -2956,6 +2989,7 @@ impl AppUi {
             r.set_light_mode(prev_light);
         }
         self.draw_key_focus(r);
+        self.draw_perf_monitor_hud(r, win_rect);
         self.draw_tooltip(r, win_rect);
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();
@@ -2982,10 +3016,12 @@ impl AppUi {
             let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
             self.last_perf_frame_ms = render_ms;
             perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+            crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
         } else {
             let render_ms = perf_frame_start.elapsed().as_secs_f32() * 1000.0;
             self.last_perf_frame_ms = render_ms;
             perf_policy::report_frame_render_ratio(render_ms, budget_ms);
+            crate::perf_monitor::record_frame_sample(render_ms, budget_ms);
             r.end_window_draw_and_present(
                 self.settings.window_corner_radius,
                 flush_window_edges,
@@ -3085,7 +3121,7 @@ impl AppUi {
         if !on_visualizer_page {
             let lyrics_needs_cloudy = (self.show_lyrics_overlay
                 || self.lyrics_open_spring.value > 0.004)
-                && self.settings.lyrics_backdrop_style.cloudy_preset().is_some();
+                && r.lyrics_needs_cloudy_alive(self.settings.lyrics_backdrop_style);
             if lyrics_needs_cloudy {
                 if self.viz_state.has_allocated_audiolink_state()
                     || r.has_audiolink_gpu()

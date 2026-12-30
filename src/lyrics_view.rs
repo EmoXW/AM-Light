@@ -1750,8 +1750,12 @@ pub struct LyricsViewState {
     pointer_idle_sec: f32,
     /// The renderer is still blending the background over to a new cover.
     aurora_fading: bool,
-    /// Active lyrics backdrop style (`ArtworkAurora` / `Silk` / `Pool` / `Latent`).
+    /// Active lyrics backdrop style (`ArtworkAurora` / `Silk` / `Latent`).
     pub backdrop_style: crate::d2d_renderer::LyricsBackdropStyle,
+    /// When `true`, live AudioLink bands/beat pulse drive all lyrics backdrops.
+    pub audiolink_enabled: bool,
+    /// Live WASAPI beat pulse forwarded from `AppUi` when `audiolink_enabled` is on.
+    pub live_beat_pulse: f32,
     /// True while a backdrop style/pipeline/cover-ready crossfade is active.
     backdrop_style_fading: bool,
     /// Whether the most recently drawn track had a non-empty title (guards transient missing art).
@@ -1912,6 +1916,8 @@ impl Default for LyricsViewState {
             pointer_idle_sec: 0.0,
             aurora_fading: false,
             backdrop_style: crate::d2d_renderer::LyricsBackdropStyle::ArtworkAurora,
+            audiolink_enabled: true,
+            live_beat_pulse: 0.0,
             backdrop_style_fading: false,
             last_has_active_track: false,
             last_valid_artwork_key: None,
@@ -2906,14 +2912,47 @@ impl LyricsViewState {
         }
 
         if let Some(preset) = self.backdrop_style.cloudy_preset() {
-            let bass = bass_energy.clamp(0.0, 1.0);
+            let audiolink_on = self.audiolink_enabled && !reduce_motion;
+            let bass = if audiolink_on {
+                bass_energy.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mid = if audiolink_on {
+                self.audio_bands[1].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let beat_in = if audiolink_on {
+                self.live_beat_pulse.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             if !reduce_motion {
-                let speed_mul = if is_playing { 1.0 + bass * 0.45 } else { 0.35 };
+                let speed_mul = if is_playing {
+                    if audiolink_on {
+                        1.0 + bass * 0.72 + mid * 0.28 + beat_in * 0.35
+                    } else {
+                        0.65
+                    }
+                } else {
+                    0.35
+                };
                 self.cloudy_time_sec += phase_dt * speed_mul;
-                self.cloudy_mesh_time_sec += phase_dt * (if is_playing { 0.85 } else { 0.25 });
+                self.cloudy_mesh_time_sec += phase_dt
+                    * if is_playing {
+                        if audiolink_on {
+                            0.85 + bass * 0.45 + mid * 0.20
+                        } else {
+                            0.50
+                        }
+                    } else {
+                        0.25
+                    };
                 self.cloudy_beat_pulse =
-                    (self.cloudy_beat_pulse * (-phase_dt * 4.5).exp()).max(0.0);
-                if bass - self.cloudy_prev_bass > 0.14
+                    (self.cloudy_beat_pulse * (-phase_dt * 4.5).exp()).max(beat_in);
+                if audiolink_on
+                    && bass - self.cloudy_prev_bass > 0.14
                     && self.cloudy_time_sec - self.cloudy_last_drop_t > 0.42
                 {
                     let slot = self.cloudy_drop_cursor % self.cloudy_drops.len();
@@ -2925,14 +2964,8 @@ impl LyricsViewState {
                     self.cloudy_last_drop_t = self.cloudy_time_sec;
                     self.cloudy_beat_pulse = 1.0;
                 }
-                for (i, leaf) in self.cloudy_leaves.iter_mut().enumerate() {
-                    if leaf[3] > 0.001 {
-                        let fi = i as f32;
-                        leaf[0] = (leaf[0] + phase_dt * (0.006 + 0.002 * fi)).rem_euclid(1.2) - 0.1;
-                        leaf[1] = (leaf[1] + phase_dt * (0.004 * (self.cloudy_time_sec * 0.3 + fi).sin())).clamp(0.05, 0.95);
-                        leaf[2] += phase_dt * (0.04 + 0.015 * (fi + 1.0));
-                    }
-                }
+            } else {
+                self.cloudy_beat_pulse = 0.0;
             }
             self.cloudy_prev_bass = bass;
 
@@ -3226,7 +3259,20 @@ impl LyricsViewState {
         bass_energy: f32,
     ) -> bool {
         let (phase, palette, free) = (self.mesh_phase, &self.smooth_palette, self.music_free_blur);
-        let bands = [bass_energy, self.audio_bands[1], self.audio_bands[2]];
+        let bands = if self.audiolink_enabled && !self.animator.reduce_motion {
+            [
+                bass_energy.clamp(0.0, 1.0),
+                self.audio_bands[1].clamp(0.0, 1.0),
+                self.audio_bands[2].clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let beat_pulse = if self.audiolink_enabled && !self.animator.reduce_motion {
+            self.cloudy_beat_pulse.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let cloudy_params = self.backdrop_style.cloudy_preset().map(|preset| {
             let pal = if self.cloudy_palette_init && self.cloudy_last_preset == Some(preset) {
                 self.cloudy_smooth_palette
@@ -3237,10 +3283,10 @@ impl LyricsViewState {
                 preset,
                 time_sec: self.cloudy_time_sec,
                 mesh_time_sec: self.cloudy_mesh_time_sec,
-                bass: bass_energy.clamp(0.0, 1.0),
-                mid: self.audio_bands[1].clamp(0.0, 1.0),
-                high: self.audio_bands[2].clamp(0.0, 1.0),
-                beat_pulse: self.cloudy_beat_pulse.clamp(0.0, 1.0),
+                bass: bands[0],
+                mid: bands[1],
+                high: bands[2],
+                beat_pulse,
                 dpi_scale: r.dpi_scale,
                 pointer: [0.0; 4],
                 pointer_pull: [0.0; 2],

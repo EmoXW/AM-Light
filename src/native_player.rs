@@ -2519,6 +2519,13 @@ fn is_flac_source(source_url_or_path: &str, stream: &ResolvedAudioStream) -> boo
         || stream.codec.eq_ignore_ascii_case("flac")
 }
 
+fn is_wav_source(source_url_or_path: &str, stream: &ResolvedAudioStream) -> bool {
+    crate::wav_decoder::is_wav_extension_or_ext(source_url_or_path, &stream.file_ext)
+        || stream.codec.eq_ignore_ascii_case("wav")
+        || stream.codec.eq_ignore_ascii_case("pcm")
+        || stream.codec.eq_ignore_ascii_case("rf64")
+}
+
 fn format_mf_decode_error(
     source_url_or_path: &str,
     stream: &ResolvedAudioStream,
@@ -2894,6 +2901,7 @@ async fn download_stream_to_cache_with_key_for_gen(
                 magic_len += copy_n;
             }
             chunk_buf.extend_from_slice(&chunk);
+            crate::perf_monitor::record_net_rx(chunk.len() as u64);
             total_written = total_written.saturating_add(chunk.len() as u64);
 
             if chunk_buf.len() >= STREAM_DOWNLOAD_CHUNK_BYTES {
@@ -3091,7 +3099,7 @@ pub fn detect_audio_magic_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return Some("m4a");
     }
-    if bytes.len() >= 4 && &bytes[0..4] == b"RIFF" {
+    if bytes.len() >= 4 && (&bytes[0..4] == b"RIFF" || &bytes[0..4] == b"RF64") {
         return Some("wav");
     }
     if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
@@ -3133,7 +3141,10 @@ pub fn parse_flac_streaminfo(bytes: &[u8]) -> Option<(u32, u16, u16)> {
 /// Parses WAV `RIFF`/`WAVE` `fmt ` chunk to extract authentic `(sample_rate, channels, bits_per_sample)`.
 /// In standard 44-byte canonical WAV, `bits_per_sample` sits at byte offset +34 (`12 + 8 + 14`).
 pub fn parse_wav_fmt(bytes: &[u8]) -> Option<(u32, u16, u16)> {
-    if bytes.len() < 36 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    if bytes.len() < 36
+        || (&bytes[0..4] != b"RIFF" && &bytes[0..4] != b"RF64")
+        || &bytes[8..12] != b"WAVE"
+    {
         return None;
     }
     let mut pos = 12usize;
@@ -3147,6 +3158,7 @@ pub fn parse_wav_fmt(bytes: &[u8]) -> Option<(u32, u16, u16)> {
         ]) as usize;
         let data_start = pos + 8;
         if chunk_id == b"fmt " && data_start + 16 <= bytes.len() {
+            let audio_fmt = u16::from_le_bytes([bytes[data_start], bytes[data_start + 1]]);
             let channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]);
             let sr = u32::from_le_bytes([
                 bytes[data_start + 4],
@@ -3154,7 +3166,13 @@ pub fn parse_wav_fmt(bytes: &[u8]) -> Option<(u32, u16, u16)> {
                 bytes[data_start + 6],
                 bytes[data_start + 7],
             ]);
-            let bps = u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+            let mut bps = u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+            if audio_fmt == 0xFFFE && data_start + 20 <= bytes.len() {
+                let valid = u16::from_le_bytes([bytes[data_start + 18], bytes[data_start + 19]]);
+                if valid > 0 && valid <= bps {
+                    bps = valid;
+                }
+            }
             if sr >= 8000 && channels >= 1 && bps >= 8 {
                 return Some((sr, channels, bps));
             }
@@ -4431,6 +4449,7 @@ async fn run_range_proxy_spool(
         };
         match next {
             Ok(Some(chunk)) => {
+                crate::perf_monitor::record_net_rx(chunk.len() as u64);
                 if head.len() < 4096 {
                     let need = 4096 - head.len();
                     head.extend_from_slice(&chunk[..need.min(chunk.len())]);
@@ -4640,6 +4659,7 @@ async fn proxy_get_block(
             };
             match next {
                 Ok(Ok(Some(chunk))) => {
+                    crate::perf_monitor::record_net_rx(chunk.len() as u64);
                     let take = chunk.len().min(expected - buf.len());
                     buf.extend_from_slice(&chunk[..take]);
                 }
@@ -5224,6 +5244,7 @@ async fn serve_range_proxy_passthrough(
                             };
                             match next {
                                 Ok(Some(chunk)) => {
+                                    crate::perf_monitor::record_net_rx(chunk.len() as u64);
                                     if cap_head.len() < 4096 {
                                         let need = 4096 - cap_head.len();
                                         cap_head.extend_from_slice(&chunk[..need.min(chunk.len())]);
@@ -5294,6 +5315,7 @@ async fn serve_range_proxy_passthrough(
         };
         match next {
             Ok(Some(chunk)) => {
+                crate::perf_monitor::record_net_rx(chunk.len() as u64);
                 if starts_at_zero && cap_head.len() < 4096 {
                     let need = 4096 - cap_head.len();
                     cap_head.extend_from_slice(&chunk[..need.min(chunk.len())]);
@@ -7687,9 +7709,35 @@ unsafe fn open_wasapi_render_session(
 enum AudioSourceReader {
     MediaFoundation(IMFSourceReader),
     OggBuiltIn(Box<crate::ogg_decoder::OggAudioReader>),
+    WavBuiltIn(Box<crate::wav_decoder::WavAudioReader>),
 }
 
 impl AudioSourceReader {
+    #[inline]
+    fn is_builtin(&self) -> bool {
+        matches!(self, Self::OggBuiltIn(_) | Self::WavBuiltIn(_))
+    }
+
+    #[inline]
+    fn src_ch_positions(&self) -> &[u32] {
+        match self {
+            Self::OggBuiltIn(ogg) => &ogg.src_ch_positions,
+            Self::WavBuiltIn(wav) => &wav.src_ch_positions,
+            Self::MediaFoundation(_) => &[],
+        }
+    }
+
+    fn read_builtin_f32(
+        &mut self,
+        out: &mut Vec<f32>,
+    ) -> Result<crate::ogg_decoder::OggReadChunk, String> {
+        match self {
+            Self::OggBuiltIn(ogg) => ogg.read_interleaved_f32(out),
+            Self::WavBuiltIn(wav) => wav.read_interleaved_f32(out),
+            Self::MediaFoundation(_) => unreachable!(),
+        }
+    }
+
     unsafe fn seek_to(&mut self, clamped_sec: f64) -> Result<(), String> {
         match self {
             Self::MediaFoundation(reader) => {
@@ -7700,6 +7748,7 @@ impl AudioSourceReader {
                     .map_err(|e| e.to_string())
             }
             Self::OggBuiltIn(ogg) => ogg.seek_to(clamped_sec),
+            Self::WavBuiltIn(wav) => wav.seek_to(clamped_sec),
         }
     }
 }
@@ -7767,6 +7816,35 @@ fn open_builtin_ogg_reader(
     })
 }
 
+fn open_builtin_wav_reader(
+    source_url_or_path: &str,
+    stream: &ResolvedAudioStream,
+) -> Result<OpenedMfReader, crate::wav_decoder::WavOpenError> {
+    let mut wav = crate::wav_decoder::WavAudioReader::open(source_url_or_path, &stream.file_ext)?;
+    if let Some(clip) = stream.clip {
+        wav = wav
+            .with_clip(clip)
+            .map_err(crate::wav_decoder::WavOpenError::Failed)?;
+    }
+    let src_sr = wav.src_sr;
+    let src_ch = wav.src_ch;
+    let ch_positions = wav.src_ch_positions.clone();
+    let native_sr = wav.native_sr;
+    let native_ch = wav.native_ch;
+    let native_bps = wav.native_bps;
+    let file_dur_sec = wav.file_dur_sec;
+    Ok(OpenedMfReader {
+        reader: AudioSourceReader::WavBuiltIn(Box::new(wav)),
+        src_sr,
+        src_ch,
+        ch_positions,
+        native_sr,
+        native_ch,
+        native_bps,
+        file_dur_sec,
+    })
+}
+
 unsafe fn open_mf_source_reader(
     source_url_or_path: &str,
     stream: &ResolvedAudioStream,
@@ -7777,6 +7855,28 @@ unsafe fn open_mf_source_reader(
         .as_bytes()
         .get(..8)
         .is_some_and(|h| h.eq_ignore_ascii_case(b"https://"));
+    // Route WAV/RF64 (including 600+ MB and >4 GB files) through pure-Rust streaming decoder
+    // so Windows Media Foundation RIFF limits and large header/chunk rejections never block playback.
+    let prefer_wav = !is_direct_https
+        && (is_wav_source(source_url_or_path, stream)
+            || (is_local && crate::wav_decoder::is_wav_magic_file(Path::new(source_url_or_path))));
+    if prefer_wav {
+        match open_builtin_wav_reader(source_url_or_path, stream) {
+            Ok(opened) => return Ok(opened),
+            Err(crate::wav_decoder::WavOpenError::UnsupportedFormat(msg)) => {
+                crate::logger::info(
+                    "wav_decoder",
+                    &format!("compressed/unsupported WAV format ({msg}); falling back to Symphonia/MF"),
+                );
+            }
+            Err(crate::wav_decoder::WavOpenError::Failed(msg)) => {
+                crate::logger::warn(
+                    "wav_decoder",
+                    &format!("streaming WAV open failed ({msg}); trying Symphonia/MF fallback"),
+                );
+            }
+        }
+    }
     // Route both OGG/Opus and FLAC (including seektable-less and ID3v2-prefixed FLAC files)
     // through pure-Rust Symphonia so FLAC never suffers Windows Media Foundation seek resets
     // to 0:00 or synchronous COM/MFT decoding stutters.
@@ -7795,6 +7895,11 @@ unsafe fn open_mf_source_reader(
         Ok(r) => r,
         Err(e) => {
             let hr_u32 = e.code().0 as u32;
+            if is_local && crate::wav_decoder::is_wav_magic_file(Path::new(source_url_or_path)) {
+                if let Ok(opened) = open_builtin_wav_reader(source_url_or_path, stream) {
+                    return Ok(opened);
+                }
+            }
             if hr_u32 == MF_E_UNSUPPORTED_BYTESTREAM_TYPE
                 && is_local
                 && crate::ogg_decoder::is_ogg_magic_file(Path::new(source_url_or_path))
@@ -8844,10 +8949,10 @@ fn render_audio_source_pass(
                     aborted_for_transport = true;
                     break;
                 }
-                if let AudioSourceReader::OggBuiltIn(ref mut ogg) = reader {
+                if reader.is_builtin() {
                     let before_len = pcm_stereo.len();
                     let read_started = Instant::now();
-                    let ogg_res = ogg.read_interleaved_f32(&mut ogg_pcm_buf);
+                    let ogg_res = reader.read_builtin_f32(&mut ogg_pcm_buf);
                     if !refill_stall_marked
                         && client_running
                         && !need_initial_paused_preroll
@@ -8968,7 +9073,7 @@ fn render_audio_source_pass(
                                 first_audio_pts_captured = true;
                             }
                             if downmix.channels != src_ch {
-                                downmix = StereoDownmix::new(src_ch, &ogg.src_ch_positions);
+                                downmix = StereoDownmix::new(src_ch, reader.src_ch_positions());
                             }
                             for f in start_frame..frames {
                                 let Some(lr) =
@@ -9020,7 +9125,7 @@ fn render_audio_source_pass(
                 }
                 let mf_reader = match reader {
                     AudioSourceReader::MediaFoundation(ref r) => r,
-                    AudioSourceReader::OggBuiltIn(_) => unreachable!(),
+                    AudioSourceReader::OggBuiltIn(_) | AudioSourceReader::WavBuiltIn(_) => unreachable!(),
                 };
                 let mut flags = 0u32;
                 let mut sample_ts_100ns: i64 = -1;
@@ -9583,7 +9688,7 @@ fn render_audio_source_pass(
                 // Hardware WASAPI ring is full: opportunistically top up `pcm_stereo` toward 0.50s
                 // in small steps (checking pause/seek/stop between packets) before sleeping!
                 if !eof && pcm_stereo.len() < refill_target && pending_seek_align.is_none() {
-                    if let AudioSourceReader::OggBuiltIn(ref mut ogg) = reader {
+                    if reader.is_builtin() {
                         for _ in 0..4 {
                             if pcm_stereo.len() >= refill_target
                                 || stop.load(Ordering::Acquire)
@@ -9593,7 +9698,7 @@ fn render_audio_source_pass(
                             {
                                 break;
                             }
-                            match ogg.read_interleaved_f32(&mut ogg_pcm_buf) {
+                            match reader.read_builtin_f32(&mut ogg_pcm_buf) {
                                 Ok(crate::ogg_decoder::OggReadChunk::EndOfStream) => {
                                     eof = true;
                                     break;
@@ -9613,7 +9718,7 @@ fn render_audio_source_pass(
                                         break;
                                     }
                                     if downmix.channels != src_ch {
-                                        downmix = StereoDownmix::new(src_ch, &ogg.src_ch_positions);
+                                        downmix = StereoDownmix::new(src_ch, reader.src_ch_positions());
                                     }
                                     for f in 0..frames {
                                         let Some(lr) = stereo_frame(

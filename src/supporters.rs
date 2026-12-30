@@ -261,9 +261,12 @@ async fn fetch_contributors_inner(client: &reqwest::Client) -> Result<Vec<Suppor
     if !resp.status().is_success() {
         return Err(format!("获取贡献者失败: HTTP {}", resp.status().as_u16()));
     }
-    let val = resp
-        .json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
+        .map_err(|e| format!("解析贡献者数据失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("解析贡献者数据失败: {e}"))?;
     parse_github_contributors_json(&val)
 }
@@ -280,8 +283,11 @@ async fn fetch_remote_donors_inner(client: &reqwest::Client) -> Vec<SupporterEnt
     if !resp.status().is_success() {
         return Vec::new();
     }
-    resp.json::<Value>()
-        .await
+    let Ok(bytes) = resp.bytes().await else {
+        return Vec::new();
+    };
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes)
         .map(|v| parse_remote_supporters_json(&v))
         .unwrap_or_default()
 }

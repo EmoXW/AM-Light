@@ -2135,9 +2135,12 @@ async fn bili_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String>
     if !resp.status().is_success() {
         return Err(format!("B 站接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("B 站 JSON 解析失败: {e}"))
+        .map_err(|e| format!("B 站 JSON 解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("B 站 JSON 解析失败: {e}"))
 }
 
 async fn bili_post_csrf_json(
@@ -2175,9 +2178,12 @@ async fn bili_post_csrf_json(
     if !resp.status().is_success() {
         return Err(format!("B 站提交接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("B 站响应 JSON 解析失败: {e}"))
+        .map_err(|e| format!("B 站响应 JSON 解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("B 站响应 JSON 解析失败: {e}"))
 }
 
 async fn bili_get_wbi_json(
@@ -7847,6 +7853,7 @@ async fn resolve_short_link_target(short_url: &str) -> Result<BiliInputTarget, S
             while buf.len() < B23_MAX_HTML_BYTES {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
+                        crate::perf_monitor::record_net_rx(chunk.len() as u64);
                         let remaining = B23_MAX_HTML_BYTES - buf.len();
                         let take = chunk.len().min(remaining);
                         buf.extend_from_slice(&chunk[..take]);

@@ -796,6 +796,7 @@ pub async fn fetch_artwork_bytes_if_current(
         match res {
             Ok(resp) if resp.status().is_success() => {
                 let bytes = resp.bytes().await.unwrap_or_default();
+                crate::perf_monitor::record_net_rx(bytes.len() as u64);
                 if is_plausible_image_body(&bytes) {
                     if let Some(p) = disk_path.clone() {
                         if let Ok(write_permit) = Lazy::force(&ART_WRITE_SEM).try_acquire() {
@@ -1308,6 +1309,7 @@ async fn send_amp_get(
         .text()
         .await
         .map_err(|e| format!("读取响应体失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(body.len() as u64);
     Ok((status, body))
 }
 

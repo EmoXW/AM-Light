@@ -173,9 +173,12 @@ pub(super) async fn qq_musicu_with_exact_comm(
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
+        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
 
 pub(super) fn build_qq_musicu_write_url(auth: &QQCookieAuth, g_tk: u64, g_tk_new: u64) -> String {
@@ -292,9 +295,12 @@ pub(super) async fn qq_musicu_with_comm(
     if !resp.status().is_success() {
         return Err(format!("QQ 音乐接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
+        .map_err(|e| format!("QQ 音乐响应解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("QQ 音乐响应解析失败: {e}"))
 }
 
 pub(super) async fn qq_musicu(body: Value, cookie: Option<&str>) -> Result<Value, String> {

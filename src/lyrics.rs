@@ -6387,7 +6387,9 @@ async fn fetch_amll_ttml_text(aid: &str) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    resp.text().await.ok()
+    let text = resp.text().await.ok()?;
+    crate::perf_monitor::record_net_rx(text.len() as u64);
+    Some(text)
 }
 
 async fn resolve_numeric_catalog_adam_id_ex(
@@ -7897,7 +7899,9 @@ async fn fetch_lrclib_search_items(
     if !resp.status().is_success() {
         return None;
     }
-    resp.json().await.ok()
+    let bytes = resp.bytes().await.ok()?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn rank_netease_candidates(

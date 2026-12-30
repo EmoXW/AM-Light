@@ -872,9 +872,12 @@ pub async fn fetch_latest_release_info_for_channel(
     if !resp.status().is_success() {
         return Err(format!("检查更新失败: HTTP {}", resp.status().as_u16()));
     }
-    let json = resp
-        .json::<Value>()
+    let body = resp
+        .bytes()
         .await
+        .map_err(|e| format!("解析更新信息失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(body.len() as u64);
+    let json: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("解析更新信息失败: {e}"))?;
     let info = match channel {
         UpdateChannel::Stable => parse_github_release_json(&json)?,
@@ -1236,6 +1239,7 @@ where
         if is_download_cancelled(cancel_flag) {
             return Err(PartError::Final("cancelled".to_string()));
         }
+        crate::perf_monitor::record_net_rx(chunk.len() as u64);
         file.write_all(&chunk).map_err(disk_err)?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
@@ -1796,7 +1800,7 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 重构逐字上浮缩放为无裁剪 DrawGlyphRun，统一全局液态玻璃方向性高光与三点浮窗展开节奏\n\
              • 降低播放时的 CPU 与 GPU 占用，支持静止态局部重绘（贡献者：@ShiomiMio）"
         ),
-        "0.5.0" | _ => format!(
+        "0.5.0" => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【新增内容】\n\
              • 新增网易云新版推荐、精选与播客页布局，含特征卡、播放量角标与分类标签\n\
@@ -1829,6 +1833,24 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 调整桌面歌词动效对齐歌词页逐字上浮，优化 Apple Music 新发现页 2026 分类（贡献者：@ShiomiMio）\n\
              • 优化局部重绘、后台停绘、VSync 节流、预解码及重采样性能（贡献者：@ShiomiMio）\n\
              • 等多项改进"
+        ),
+        "0.5.1" | _ => format!(
+            "AM Light v{ver} 更新概要 / What's New:\n\
+             【新增内容】\n\
+             • 新增歌词页 AudioLink 背景样式（丝绸流光、隐现像素）与音频律动开关\n\
+             • 新增纯 Rust 流式 WAV/RF64 解码器，支持 600MB 以上及 4GB 以上大体积音频播放\n\
+             • 新增高级设置「性能监视浮窗」，实时展示本进程帧耗时、CPU/GPU、内存/显存与磁盘/网络图表\n\
+             • 新增下载时内嵌元数据、封面与同步歌词，优化系统托盘菜单与快捷键录制\n\
+             • 新增设置关于页「更新通道」切换，与常规设置保持同步\n\
+             【Bug 修复】\n\
+             • 修复歌词页切换背景后无法切回封面流光的问题\n\
+             • 修复歌词页悬浮菜单点击切换背景或显示选项后被意外关闭的问题\n\
+             • 修复歌词页开启背景律动时未接入实时音频频谱的问题\n\
+             • 修复纯黑封面加载帧导致背景闪烁的问题，优化歌词背景切换渐变与亮度\n\
+             【其他改动】\n\
+             • 精简歌词页三点菜单：合并「添加到…」、折叠「歌词」子菜单并支持展开具体歌词来源\n\
+             • 移除歌词页「夏日波纹」背景、示例舞台条目及「前往艺人」菜单项\n\
+             • 调整歌词页显示菜单为轮换切换背景样式"
         ),
     }
 }

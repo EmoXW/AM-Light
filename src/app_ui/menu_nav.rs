@@ -62,6 +62,7 @@ fn opens_submenu(action: &UiAction) -> Option<u8> {
         UiAction::ToggleContextArtistSubmenu => 2,
         UiAction::ToggleContextDisplaySubmenu => 3,
         UiAction::ToggleContextPlaylistSubmenu => 4,
+        UiAction::ToggleContextLyricsSubmenu => 5,
         _ => return None,
     })
 }

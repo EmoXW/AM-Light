@@ -3559,6 +3559,32 @@ impl AppUi {
         self.key_focus.hide()
     }
 
+    pub(in crate::app_ui) fn apply_lyrics_source_pref(&mut self, pref: lyrics::LyricsSourcePref) {
+        self.lyrics_view.source_pref = pref;
+        self.set_lyrics_offset(0.0);
+        self.attach_current_lyrics(None);
+        self.lyrics_view.invalidate_layout_cache();
+        let lbl = pref.label();
+        if !self.smtc.title.is_empty() {
+            let key = lyrics::make_lyrics_cache_key(
+                self.smtc.adam_id.as_deref(),
+                &self.smtc.title,
+                &self.smtc.artist,
+            );
+            self.current_lyrics_key = key.clone();
+            self.dispatch_lyrics_fetch(
+                key,
+                self.smtc.adam_id.clone(),
+                self.smtc.title.clone(),
+                self.smtc.artist.clone(),
+                self.smtc.album.clone(),
+                self.smtc.duration_sec,
+                true,
+            );
+        }
+        self.set_banner(format!("歌词来源：{lbl}"), false);
+    }
+
     pub fn handle_lyrics_action(&mut self, act: LyricsHitAction) {
         match act {
             LyricsHitAction::CloseLyrics => {
@@ -3617,29 +3643,8 @@ impl AppUi {
                 self.execute_action(UiAction::ToggleRepeatMode);
             }
             LyricsHitAction::CycleLyricsSource => {
-                self.lyrics_view.source_pref = self.lyrics_view.source_pref.next();
-                self.set_lyrics_offset(0.0);
-                self.attach_current_lyrics(None);
-                self.lyrics_view.invalidate_layout_cache();
-                let lbl = self.lyrics_view.source_pref.label();
-                if !self.smtc.title.is_empty() {
-                    let key = lyrics::make_lyrics_cache_key(
-                        self.smtc.adam_id.as_deref(),
-                        &self.smtc.title,
-                        &self.smtc.artist,
-                    );
-                    self.current_lyrics_key = key.clone();
-                    self.dispatch_lyrics_fetch(
-                        key,
-                        self.smtc.adam_id.clone(),
-                        self.smtc.title.clone(),
-                        self.smtc.artist.clone(),
-                        self.smtc.album.clone(),
-                        self.smtc.duration_sec,
-                        true,
-                    );
-                }
-                self.set_banner(format!("歌词来源：{lbl}"), false);
+                let next = self.lyrics_view.source_pref.next();
+                self.apply_lyrics_source_pref(next);
             }
             LyricsHitAction::NudgeLyricsOffset(delta) => {
                 let next = ((self.lyrics_view.sync_offset_sec + delta) * 10.0)

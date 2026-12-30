@@ -148,9 +148,16 @@ impl LyricsViewEngine {
     /// Returns the runtime engine after applying Safe Mode without mutating `self`.
     pub fn effective_engine(&self, safe_mode_bypass: bool) -> LyricsViewEngine {
         if safe_mode_bypass {
-            LyricsViewEngine::Builtin
-        } else {
-            self.clone()
+            return LyricsViewEngine::Builtin;
+        }
+        match self {
+            Self::Canvas { plugin_id } if plugin_id == SHOWCASE_CANVAS_PLUGIN_ID => {
+                LyricsViewEngine::Builtin
+            }
+            Self::WebView { plugin_id } if plugin_id == SHOWCASE_WEBVIEW_PLUGIN_ID => {
+                LyricsViewEngine::Builtin
+            }
+            _ => self.clone(),
         }
     }
 
@@ -221,7 +228,7 @@ pub fn list_available_engines_from_snapshot(
     plugins: &[PluginSummary],
     safe_mode_bypass: bool,
 ) -> Vec<LyricsEngineOption> {
-    let mut out = Vec::with_capacity(3 + plugins.len().min(8));
+    let mut out = Vec::with_capacity(1 + plugins.len().min(8));
     out.push(LyricsEngineOption {
         engine: LyricsViewEngine::Builtin,
         label: "内置原生".to_string(),
@@ -232,25 +239,6 @@ pub fn list_available_engines_from_snapshot(
     if safe_mode_bypass {
         return out;
     }
-
-    out.push(LyricsEngineOption {
-        engine: LyricsViewEngine::Canvas {
-            plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string(),
-        },
-        label: "黑胶动态舞台 (原生画布)".to_string(),
-        subtitle: "示例，使用 Direct2D".to_string(),
-        is_showcase: true,
-        enabled: true,
-    });
-    out.push(LyricsEngineOption {
-        engine: LyricsViewEngine::WebView {
-            plugin_id: SHOWCASE_WEBVIEW_PLUGIN_ID.to_string(),
-        },
-        label: "极光网页舞台 (WebView2)".to_string(),
-        subtitle: "示例，需要 WebView2".to_string(),
-        is_showcase: true,
-        enabled: true,
-    });
 
     for p in plugins {
         if !is_loadable_engine_plugin(p) {
@@ -3506,16 +3494,25 @@ mod tests {
     #[test]
     fn safe_mode_falls_back_to_builtin_without_mutating_setting() {
         let configured = LyricsViewEngine::Canvas {
-            plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string(),
+            plugin_id: "com.example.custom-canvas".to_string(),
         };
         assert_eq!(configured.effective_engine(true), LyricsViewEngine::Builtin);
         assert_eq!(configured.effective_engine(false), configured);
         assert_eq!(
             configured,
             LyricsViewEngine::Canvas {
-                plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string()
+                plugin_id: "com.example.custom-canvas".to_string()
             },
             "original setting must remain intact"
+        );
+
+        let legacy_showcase_canvas = LyricsViewEngine::Canvas {
+            plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string(),
+        };
+        assert_eq!(
+            legacy_showcase_canvas.effective_engine(false),
+            LyricsViewEngine::Builtin,
+            "removed showcase canvas plugin must fall back to Builtin"
         );
 
         let web = LyricsViewEngine::WebView {
@@ -3523,14 +3520,19 @@ mod tests {
         };
         assert_eq!(web.effective_engine(true), LyricsViewEngine::Builtin);
         assert_eq!(
+            web.effective_engine(false),
+            LyricsViewEngine::Builtin,
+            "removed showcase webview plugin must fall back to Builtin"
+        );
+        assert_eq!(
             list_available_engines_from_snapshot(&[], true).len(),
             1,
-            "Safe Mode must hide showcase and third-party engines"
+            "Safe Mode must hide third-party engines"
         );
         assert_eq!(
             list_available_engines_from_snapshot(&[], false).len(),
-            3,
-            "Normal mode must expose Builtin + 2 showcase engines"
+            1,
+            "Normal mode must only expose Builtin when no third-party engines are installed"
         );
 
         // Legacy settings JSON without `lyrics_view_engine` defaults to `Builtin`.
@@ -3619,17 +3621,81 @@ mod tests {
         // Let the 180 ms brand-new artwork fade-in finish so the rotating cover is at full opacity.
         std::thread::sleep(Duration::from_millis(210));
 
+        let test_canvas_id = "test.vinyl-canvas";
+        let test_webview_id = "test.aurora-webview";
+        let test_canvas_dir = tmp.root().join("plugins").join(test_canvas_id);
+        std::fs::create_dir_all(&test_canvas_dir).expect("create test canvas dir");
+        std::fs::write(
+            test_canvas_dir.join("vinyl-canvas.js"),
+            SHOWCASE_VINYL_CANVAS_JS,
+        )
+        .expect("write test vinyl js");
+        let canvas_manifest = PluginManifest {
+            id: test_canvas_id.to_string(),
+            name: "测试黑胶舞台".to_string(),
+            version: "1.0.0".to_string(),
+            author: "AM-Light Test".to_string(),
+            description: "Synthetic third-party LyricsCanvas test plugin".to_string(),
+            kind: PluginKind::LyricsCanvas,
+            capabilities: vec![PluginCapability::LyricsCanvas],
+            entry: Some("vinyl-canvas.js".to_string()),
+            ..PluginManifest::default()
+        };
+        let webview_manifest = PluginManifest {
+            id: test_webview_id.to_string(),
+            name: "测试网页舞台".to_string(),
+            version: "1.0.0".to_string(),
+            author: "AM-Light Test".to_string(),
+            description: "Synthetic third-party LyricsWebView test plugin".to_string(),
+            kind: PluginKind::LyricsWebView,
+            capabilities: vec![PluginCapability::LyricsWebView],
+            entry: Some("index.html".to_string()),
+            ..PluginManifest::default()
+        };
+
         let mut ui = AppUi::new(0);
         ui.settings.language = AppLanguage::ZhCn;
         i18n::set_active_language(AppLanguage::ZhCn);
         ui.settings.reduce_motion = false;
         ui.settings.set_surface_style(UiSurfaceStyle::LiquidGlass);
         ui.settings.lyrics_view_engine = LyricsViewEngine::Canvas {
-            plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string(),
+            plugin_id: test_canvas_id.to_string(),
         };
         ui.plugins_ui.test_only = true;
         ui.plugins_ui.loaded_once = true;
         ui.plugins_ui.safe_mode_override = Some(SafeModePolicy::inactive());
+        ui.plugins_ui.plugins = vec![
+            PluginSummary {
+                id: test_canvas_id.to_string(),
+                name: canvas_manifest.name.clone(),
+                version: canvas_manifest.version.clone(),
+                author: canvas_manifest.author.clone(),
+                description: canvas_manifest.description.clone(),
+                kind: PluginKind::LyricsCanvas,
+                capabilities: vec![PluginCapability::LyricsCanvas],
+                dir: test_canvas_dir.clone(),
+                manifest: Some(canvas_manifest),
+                enabled: true,
+                trusted: true,
+                status: PluginRuntimeStatus::Ready,
+                requires_trust: false,
+            },
+            PluginSummary {
+                id: test_webview_id.to_string(),
+                name: webview_manifest.name.clone(),
+                version: webview_manifest.version.clone(),
+                author: webview_manifest.author.clone(),
+                description: webview_manifest.description.clone(),
+                kind: PluginKind::LyricsWebView,
+                capabilities: vec![PluginCapability::LyricsWebView],
+                dir: tmp.root().join("plugins").join(test_webview_id),
+                manifest: Some(webview_manifest),
+                enabled: true,
+                trusted: true,
+                status: PluginRuntimeStatus::Ready,
+                requires_trust: false,
+            },
+        ];
 
         let js_host = Arc::new(JsPluginHost::new_for_test(tmp.root()));
         ui.lyrics_canvas_host
@@ -3812,7 +3878,7 @@ mod tests {
         assert_eq!(
             ui.settings.lyrics_view_engine,
             LyricsViewEngine::Canvas {
-                plugin_id: SHOWCASE_CANVAS_PLUGIN_ID.to_string()
+                plugin_id: test_canvas_id.to_string()
             },
             "Safe Mode render must never overwrite persisted lyrics_view_engine"
         );

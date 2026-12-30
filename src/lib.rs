@@ -70,8 +70,11 @@ pub mod motion_art;
 pub mod netease_api;
 #[cfg(feature = "full-app")]
 pub mod ogg_decoder;
+#[cfg(feature = "full-app")]
+pub mod wav_decoder;
 pub mod pace;
 pub mod paths;
+pub mod perf_monitor;
 #[cfg(feature = "full-app")]
 pub mod perf_policy;
 #[cfg(feature = "full-app")]

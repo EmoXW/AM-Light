@@ -2639,6 +2639,7 @@ async fn prefetch_portrait_video_blocks(
                 }
                 match tokio::time::timeout(Duration::from_secs(6), resp.chunk()).await {
                     Ok(Ok(Some(chunk))) => {
+                        crate::perf_monitor::record_net_rx(chunk.len() as u64);
                         let remaining = max_read - buf.len();
                         let take = chunk.len().min(remaining);
                         buf.extend_from_slice(&chunk[..take]);
@@ -3181,6 +3182,7 @@ async fn fetch_block_from_mirrors(
             };
             match chunk_res {
                 Ok(Ok(Some(chunk))) => {
+                    crate::perf_monitor::record_net_rx(chunk.len() as u64);
                     data.extend_from_slice(&chunk);
                     if status.as_u16() == 200 && data.len() > VIDEO_PROXY_BLOCK_BYTES as usize {
                         data.truncate(VIDEO_PROXY_BLOCK_BYTES as usize);
@@ -3581,6 +3583,7 @@ async fn probe_and_seed_video_stream(
         while buf.len() < max_read {
             match tokio::time::timeout(VIDEO_PROXY_CHUNK_IDLE_TIMEOUT, resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
+                    crate::perf_monitor::record_net_rx(chunk.len() as u64);
                     if !is_session_active(shared, sess_id) {
                         return Err("已取消视频缓冲".to_string());
                     }

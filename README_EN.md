@@ -74,7 +74,7 @@ Native Windows multi-backend desktop music player built with Rust, Direct2D, and
 
 ## What's new in dev
 
-Cumulative development changes after `v0.5.0`; pre-release installers are published on the [dev pre-release page](https://github.com/N20xDuli/AM-Light/releases/tag/dev).
+Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre-release installers are published on the [dev pre-release page](https://github.com/N20xDuli/AM-Light/releases/tag/dev).
 
 ### New Features
 - Add experimental "Queue Next" action for playlists and albums.
@@ -88,7 +88,11 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Add a rounded frosted system tray context menu with cover art, track info, favorite toggle, playback controls, and desktop lyrics/lock/mini-window switches.
 - Expand global hotkeys to 13 actions with per-shortcut enable/disable toggles, an interactive visual keyboard editor, modifier layer switching, and one-click key assignment.
 - Add an Update Channel switcher (Stable / Early Access) under Settings → About synced with General.
-- Add AudioLink shader backdrops (Silk Sheen, Summer Pool, Latent Pixels) to Lyrics backdrop styles with smooth crossfade transitions.
+- Add Silk Sheen and Latent Pixels AudioLink shader backdrops for Lyrics with smooth crossfade transitions.
+- Add Audio Reactivity (AudioLink) toggle in Lyrics settings and the Display menu.
+- Add streaming WAV/RF64 decoder supporting 600 MB+ and 4 GB+ audio files.
+- Add opt-in Performance Monitor Overlay under Advanced Settings tracking AM-Light process frame spikes, CPU/GPU, RAM/VRAM, and Disk/Net charts.
+- And many more improvements.
 
 ### Bug Fixes
 - Fix NetEase Home ranking, recommended new songs, and desktop home cards not starting playback.
@@ -98,10 +102,16 @@ Cumulative development changes after `v0.5.0`; pre-release installers are publis
 - Fix Bilibili QR login code size, credential parsing, and silent polling errors.
 - Fix KuGou Concept VIP tracks capping at 1-minute previews and distinguish Concept VIP from Super VIP badges.
 - Fix intermittent black cover and backdrop flashes during lyrics track switches or slow artwork loads.
+- Fix switching away from Artwork Aurora failing to switch back cleanly.
+- Fix floating Lyrics menu closing unexpectedly when toggling backdrop or display options.
+- Fix Lyrics shader backdrops not receiving live audio spectrum levels.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.
 - Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
+- Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", group lyrics actions into a "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
+- Change the Lyrics Display backdrop selector to click-to-cycle.
+- Remove Summer Pool lyrics backdrop, sample showcase stage entries, and "Go to Artist" from the Now Playing menu.
 
 ## What's new in v0.5.0
 

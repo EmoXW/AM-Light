@@ -868,9 +868,12 @@ async fn ne_get_json(url: &str, cookie: Option<&str>) -> Result<Value, String> {
     if !resp.status().is_success() {
         return Err(format!("网易云接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))
+        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("网易云 JSON 解析失败: {e}"))
 }
 
 async fn ne_post_form_json(
@@ -890,9 +893,12 @@ async fn ne_post_form_json(
     if !resp.status().is_success() {
         return Err(format!("网易云接口 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
+    let bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))
+        .map_err(|e| format!("网易云 JSON 解析失败: {e}"))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("网易云 JSON 解析失败: {e}"))
 }
 
 /// Describes an answer that lacks the requested data, e.g. `301` for an expired login.
@@ -1019,14 +1025,22 @@ pub async fn ne_eapi_post_json(
             .send()
             .await;
         match res {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(v) => {
-                    let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
-                    if code == 200 || code == 301 || code == 502 {
-                        return Ok(v);
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => {
+                    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                    match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(v) => {
+                            let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
+                            if code == 200 || code == 301 || code == 502 {
+                                return Ok(v);
+                            }
+                            last_err = format!("网易云 EAPI 返回状态 {code}");
+                            last_val = Some(v);
+                        }
+                        Err(e) => {
+                            last_err = format!("网易云 EAPI JSON 解析失败: {e}");
+                        }
                     }
-                    last_err = format!("网易云 EAPI 返回状态 {code}");
-                    last_val = Some(v);
                 }
                 Err(e) => {
                     last_err = format!("网易云 EAPI JSON 解析失败: {e}");
@@ -6584,6 +6598,7 @@ pub async fn upload_track_to_cloud_disk(
                 complete,
                 context.as_deref(),
             );
+            let chunk_len = chunk.len() as u64;
             let resp = NE_HTTP
                 .post(&url)
                 .header("x-nos-token", nos_token)
@@ -6594,6 +6609,7 @@ pub async fn upload_track_to_cloud_disk(
                 .send()
                 .await
                 .map_err(|e| format!("上传音频到网易云存储失败: {e}"))?;
+            crate::perf_monitor::record_net_tx(chunk_len);
             if !resp.status().is_success() {
                 return Err(format!(
                     "上传音频到网易云存储失败 (HTTP {})",
@@ -6601,7 +6617,9 @@ pub async fn upload_track_to_cloud_disk(
                 ));
             }
             if !complete {
-                let body_json = resp.json::<Value>().await.unwrap_or(Value::Null);
+                let bytes = resp.bytes().await.unwrap_or_default();
+                crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                let body_json = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
                 context = body_json
                     .get("context")
                     .and_then(Value::as_str)
@@ -7104,13 +7122,16 @@ async fn ne_eapi_post_json_budgeted(
                         .deadline
                         .saturating_duration_since(Instant::now())
                         .min(NE_STREAM_PER_ATTEMPT_CAP);
-                    match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                        Ok(Ok(v)) => {
-                            let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
-                            if code == 200 || code == 301 || code == 502 {
-                                return Some(v);
+                    match tokio::time::timeout(body_cap, resp.bytes()).await {
+                        Ok(Ok(bytes)) => {
+                            crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                                let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
+                                if code == 200 || code == 301 || code == 502 {
+                                    return Some(v);
+                                }
+                                last_val = Some(v);
                             }
-                            last_val = Some(v);
                         }
                         Ok(Err(e)) if e.is_timeout() => budget.record_timeout(),
                         Ok(Err(_)) => {}
@@ -7157,8 +7178,11 @@ async fn ne_post_form_json_budgeted(
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .min(NE_STREAM_PER_ATTEMPT_CAP);
-            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                Ok(Ok(v)) => Some(v),
+            match tokio::time::timeout(body_cap, resp.bytes()).await {
+                Ok(Ok(bytes)) => {
+                    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                    serde_json::from_slice::<Value>(&bytes).ok()
+                }
                 Ok(Err(e)) if e.is_timeout() => {
                     budget.record_timeout();
                     None
@@ -7207,8 +7231,11 @@ async fn ne_get_json_budgeted(
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .min(NE_STREAM_PER_ATTEMPT_CAP);
-            match tokio::time::timeout(body_cap, resp.json::<Value>()).await {
-                Ok(Ok(v)) => Some(v),
+            match tokio::time::timeout(body_cap, resp.bytes()).await {
+                Ok(Ok(bytes)) => {
+                    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                    serde_json::from_slice::<Value>(&bytes).ok()
+                }
                 Ok(Err(e)) if e.is_timeout() => {
                     budget.record_timeout();
                     None

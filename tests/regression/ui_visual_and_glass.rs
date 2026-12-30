@@ -4855,12 +4855,16 @@ fn test_dev_lyrics_backdrops_and_about_channel_proof() {
         }
     };
 
-    // 7, 8, 9. AudioLink shaders: Silk, Pool, Latent
+    // Legacy "Pool" deserializes safely to ArtworkAurora after Summer Pool removal.
+    assert_eq!(
+        serde_json::from_str::<LyricsBackdropStyle>("\"Pool\"").expect("legacy Pool serde"),
+        LyricsBackdropStyle::ArtworkAurora
+    );
+
+    // 7, 9. AudioLink shaders: Silk, Latent (Pool removed)
     wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Silk, &white_bgra);
     let silk_bgra = save_shot(&mut ui, &mut renderer, "07_lyrics_silk.png");
-    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Pool, &silk_bgra);
-    let pool_bgra = save_shot(&mut ui, &mut renderer, "08_lyrics_pool.png");
-    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Latent, &pool_bgra);
+    wait_cloudy_ready(&mut ui, &mut renderer, LyricsBackdropStyle::Latent, &silk_bgra);
     let latent_bgra = save_shot(&mut ui, &mut renderer, "09_lyrics_latent.png");
 
     // 10. Smooth style crossfade midpoint (ArtworkAurora -> Latent, reduce_motion = false)

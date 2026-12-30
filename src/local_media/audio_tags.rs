@@ -1664,15 +1664,18 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
     if reader.read_exact(&mut riff).is_err() {
         return meta;
     }
-    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+    let is_rf64 = &riff[0..4] == b"RF64";
+    if (!is_rf64 && &riff[0..4] != b"RIFF") || &riff[8..12] != b"WAVE" {
         return meta;
     }
 
     let mut byte_rate = 0u32;
     let mut data_size = 0u64;
+    let mut ds64_data_size = 0u64;
+    let mut data_pos_opt: Option<u64> = None;
     let mut pos = 12u64;
 
-    for _ in 0..256 {
+    for _ in 0..2048 {
         if pos + 8 > file_size {
             break;
         }
@@ -1684,12 +1687,20 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
             break;
         }
         let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
-        let csize = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+        let csize_u32 = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]);
+        let csize = csize_u32 as u64;
         let data_pos = pos + 8;
-        let padded = csize.saturating_add(csize & 1);
-        pos = data_pos.saturating_add(padded);
+        let mut advance = csize;
 
         match &cid {
+            b"ds64" if csize >= 28 => {
+                let mut ds = [0u8; 28];
+                if reader.read_exact(&mut ds).is_ok() {
+                    ds64_data_size = u64::from_le_bytes([
+                        ds[8], ds[9], ds[10], ds[11], ds[12], ds[13], ds[14], ds[15],
+                    ]);
+                }
+            }
             b"fmt " if csize >= 16 && csize <= 4096 => {
                 let mut fmt = vec![0u8; csize as usize];
                 if reader.read_exact(&mut fmt).is_ok() {
@@ -1716,7 +1727,17 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
                 }
             }
             b"data" => {
-                data_size = csize;
+                data_pos_opt = Some(data_pos);
+                data_size = if is_rf64 && csize_u32 == u32::MAX && ds64_data_size > 0 {
+                    advance = ds64_data_size;
+                    ds64_data_size
+                } else if csize_u32 == 0 || csize_u32 == u32::MAX {
+                    let avail = file_size.saturating_sub(data_pos);
+                    advance = avail;
+                    avail
+                } else {
+                    csize
+                };
             }
             b"LIST" if csize >= 4 && csize <= 1024 * 1024 => {
                 let mut list = vec![0u8; csize as usize];
@@ -1774,6 +1795,19 @@ pub(super) fn parse_wav_reader<R: Read + Seek>(reader: &mut R, file_size: u64) -
                 }
             }
             _ => {}
+        }
+        let padded = advance.saturating_add(advance & 1);
+        let next_pos = data_pos.saturating_add(padded);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if let Some(dp) = data_pos_opt {
+        let avail = file_size.saturating_sub(dp);
+        if data_size > avail {
+            data_size = avail;
         }
     }
 
@@ -2091,7 +2125,10 @@ pub(super) fn parse_audio_file_metadata(path: &Path, ext: &str, file_size: u64) 
             let _ = file.seek(SeekFrom::Start(0));
             if n >= 4 && &magic[..4] == b"fLaC" {
                 parse_flac_reader(&mut file, file_size)
-            } else if n >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+            } else if n >= 12
+                && (&magic[..4] == b"RIFF" || &magic[..4] == b"RF64")
+                && &magic[8..12] == b"WAVE"
+            {
                 parse_wav_reader(&mut file, file_size)
             } else if n >= 12
                 && &magic[..4] == b"FORM"

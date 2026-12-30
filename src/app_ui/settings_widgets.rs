@@ -34,6 +34,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     PerfPageCache = 301,
     UpdateProxy = 703,
     PerfAggressiveMemTrim = 302,
+    PerfMonitorOverlay = 303,
 
     LyricsLimitUnfocusedFps = 401,
     LyricsImmersive = 402,
@@ -60,6 +61,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     LyricsQualityShowIcon = 423,
     LyricsQualityShowBorder = 424,
     LyricsAntialiasingEnabled = 425,
+    LyricsAudioLink = 426,
 
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,

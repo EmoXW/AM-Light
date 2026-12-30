@@ -1181,6 +1181,7 @@ async fn kg_send_bytes(opts: KgReqOpts<'_>) -> Result<Vec<u8>, String> {
         .await
         .map_err(|e| format!("读取酷狗响应失败 ({}): {e}", opts.path))?
         .to_vec();
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
     if let Some(code) = ssa {
         // Never attempt to bypass or spoof SSA/captcha challenges.
         return Err(format!(

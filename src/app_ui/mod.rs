@@ -290,6 +290,7 @@ mod page_netease;
 mod page_plugins;
 mod page_search;
 mod page_settings;
+mod perf_hud;
 mod language_fonts;
 mod playback_and_sync;
 mod player_fx;
@@ -1042,6 +1043,7 @@ pub struct AppUi {
     perf_telemetry_override: Option<PerfTelemetrySnapshot>,
     last_vram_poll_at: Instant,
     last_perf_frame_ms: f32,
+    perf_vram_sampled_at: Option<Instant>,
     last_perf_telemetry: PerfTelemetrySnapshot,
     last_perf_target_hz: u32,
     last_perf_was_animating: bool,

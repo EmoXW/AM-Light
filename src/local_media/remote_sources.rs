@@ -305,6 +305,7 @@ pub(super) async fn webdav_propfind(
         .text()
         .await
         .map_err(|e| format!("读取 WebDAV XML 失败: {}", e.without_url()))?;
+    crate::perf_monitor::record_net_rx(text.len() as u64);
     Ok(parse_webdav_propfind_xml(&text))
 }
 
@@ -646,10 +647,13 @@ pub(super) async fn subsonic_get_json(
     if !status.is_success() {
         return Err(format!("Subsonic 返回 HTTP {}", status.as_u16()));
     }
-    let val: Value = resp
-        .json()
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|e| format!("解析 Subsonic JSON 失败: {}", e.without_url()))?;
+    crate::perf_monitor::record_net_rx(bytes.len() as u64);
+    let val: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("解析 Subsonic JSON 失败: {e}"))?;
     let _ = parse_subsonic_envelope(&val)?;
     Ok(val)
 }

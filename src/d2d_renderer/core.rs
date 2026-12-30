@@ -2312,10 +2312,9 @@ impl D2DRenderer {
         self.lyrics_font_rev
     }
 
-    /// Queries local GPU VRAM utilization (`CurrentUsage * 100 / Budget`, clamped `0..=100`)
-    /// via `IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`.
-    /// Returns `None` cleanly on unsupported adapters or query failure without ever panicking.
-    pub fn query_vram_usage_pct(&self) -> Option<u8> {
+    /// Returns `(current_usage_bytes, budget_bytes)` for the calling process on the local GPU
+    /// memory segment via `IDXGIAdapter3::QueryVideoMemoryInfo`.
+    pub fn query_process_vram_bytes(&self) -> Option<(u64, u64)> {
         let adapter3 = self.dxgi_adapter3.as_ref()?;
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         unsafe {
@@ -2323,10 +2322,18 @@ impl D2DRenderer {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
                 .ok()?;
         }
-        if info.Budget == 0 {
+        Some((info.CurrentUsage, info.Budget))
+    }
+
+    /// Queries local GPU VRAM utilization (`CurrentUsage * 100 / Budget`, clamped `0..=100`)
+    /// via `IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`.
+    /// Returns `None` cleanly on unsupported adapters or query failure without ever panicking.
+    pub fn query_vram_usage_pct(&self) -> Option<u8> {
+        let (usage, budget) = self.query_process_vram_bytes()?;
+        if budget == 0 {
             return None;
         }
-        let pct = info.CurrentUsage.saturating_mul(100) / info.Budget;
+        let pct = usage.saturating_mul(100) / budget;
         Some(pct.min(100) as u8)
     }
 

@@ -571,6 +571,7 @@ where
             if cancel.load(Ordering::Acquire) {
                 return Err("CANCELLED".to_string());
             }
+            crate::perf_monitor::record_net_rx(chunk.len() as u64);
             file.write_all(&chunk)
                 .map_err(|e| format!("写入本地文件失败: {e}"))?;
             received = received.saturating_add(chunk.len() as u64);

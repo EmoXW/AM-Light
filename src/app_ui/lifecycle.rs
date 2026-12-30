@@ -53,8 +53,11 @@ impl AppUi {
         crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
         crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
+        crate::perf_monitor::set_enabled(settings.perf_monitor_overlay_enabled && wake_hwnd != 0);
         let mut lyrics_view = LyricsViewState::default();
         lyrics_view.music_free_blur = settings.lyrics_free_blur;
+        lyrics_view.backdrop_style = settings.lyrics_backdrop_style;
+        lyrics_view.audiolink_enabled = settings.lyrics_audiolink_enabled;
         lyrics_view.immersive_mode = settings.lyrics_immersive_mode;
         lyrics_view.left_enlarged = settings.lyrics_left_enlarged;
         lyrics_view.center_axis = settings.lyrics_center_axis;
@@ -865,6 +868,7 @@ impl AppUi {
             perf_telemetry_override: None,
             last_vram_poll_at: now - std::time::Duration::from_secs(2),
             last_perf_frame_ms: 0.0,
+            perf_vram_sampled_at: None,
             last_perf_telemetry: PerfTelemetrySnapshot::default(),
             last_perf_target_hz: 0,
             last_perf_was_animating: false,
@@ -2566,9 +2570,14 @@ impl AppUi {
             && !self.settings.reduce_motion
             && self.smtc.status == "Playing"
             && !self.show_lyrics_overlay;
+        let want_lyrics_audiolink = !self.is_window_minimized
+            && self.show_lyrics_overlay
+            && self.settings.lyrics_audiolink_enabled
+            && !self.settings.reduce_motion
+            && self.smtc.status == "Playing";
         let mode = if on_viz {
             audio_viz::VizSubMode::FullVisualizer
-        } else if want_icon_fft {
+        } else if want_icon_fft || want_lyrics_audiolink {
             audio_viz::VizSubMode::MiniBars5
         } else {
             audio_viz::VizSubMode::Off
@@ -3241,6 +3250,9 @@ impl AppUi {
         self.settings.desktop_lyrics_locked.hash(&mut h);
         self.settings.desktop_lyrics_above_taskbar.hash(&mut h);
         self.settings.lyrics_aurora_pipeline.hash(&mut h);
+        self.settings.lyrics_backdrop_style.hash(&mut h);
+        self.settings.lyrics_audiolink_enabled.hash(&mut h);
+        self.settings.perf_monitor_overlay_enabled.hash(&mut h);
         self.search_focused.hash(&mut h);
         self.search_query.hash(&mut h);
         self.search_cursor.hash(&mut h);
@@ -3813,6 +3825,9 @@ impl AppUi {
                 self.settings.aggressive_memory_release.hash(&mut ch);
                 self.settings.live_eq_icon_spectrum.hash(&mut ch);
                 self.settings.lyrics_free_blur.hash(&mut ch);
+                self.settings.lyrics_backdrop_style.hash(&mut ch);
+                self.settings.lyrics_audiolink_enabled.hash(&mut ch);
+                self.settings.perf_monitor_overlay_enabled.hash(&mut ch);
                 self.settings.lyrics_immersive_mode.hash(&mut ch);
                 self.settings.lyrics_blur_downsample.hash(&mut ch);
                 self.settings.lyrics_show_translation.hash(&mut ch);
@@ -5585,6 +5600,14 @@ impl AppUi {
     /// monitor refresh rate, window focus state, and independent Visualizer/Lyrics settings.
     pub fn effective_frame_pacing(&self) -> (u32, u32, Option<u64>) {
         let pacing = self.page_frame_pacing();
+        let pacing = if self.settings.perf_monitor_overlay_enabled
+            && !self.is_window_minimized
+            && pacing.1 < 15
+        {
+            (0, 15, Some(66_666_666))
+        } else {
+            pacing
+        };
         if pacing.1 < 12 && self.tooltip.wake_ms().is_some() {
             // The slowest rates would show the label of a button late.
             return (0, 12, Some(83_000_000));

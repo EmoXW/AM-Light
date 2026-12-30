@@ -1322,8 +1322,19 @@ fn test_backend_clock_immediate_unlock_visualizer_sub_and_non_emph_lyrics() {
     assert!(is_viz_subscribed(), "Visualizer page must subscribe WASAPI");
 
     ui.show_lyrics_overlay = true;
+    ui.settings.lyrics_audiolink_enabled = true;
+    ui.settings.reduce_motion = false;
     ui.update_viz_subscription();
-    assert!(!is_viz_subscribed(), "Lyrics overlay on Visualizer must pause WASAPI capture");
+    assert!(
+        is_viz_subscribed(),
+        "Lyrics overlay with AudioLink enabled must keep lightweight WASAPI capture"
+    );
+    ui.settings.lyrics_audiolink_enabled = false;
+    ui.update_viz_subscription();
+    assert!(
+        !is_viz_subscribed(),
+        "Lyrics overlay with AudioLink disabled must pause WASAPI capture"
+    );
     set_viz_subscribed(false);
 
     // 3. NonEmphasisLyricsEffect default & TTML emphasis vs normal syllable classification

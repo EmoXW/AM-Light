@@ -285,7 +285,8 @@ index! {
         "进度波浪效果", "歌词进度边界弹性波浪" => ToggleLyricsFrontierWave,
         "中日文字形变", "中文/日文等方块字扭曲动效 波浪" => ToggleLyricsCjkWaveShear,
         "行末单词渐亮", "末尾停留整词渐亮 发光" => ToggleLyricsEndHoldGlow,
-        "背景样式", "封面流光 丝绸流光 夏日波纹 隐现像素 AudioLink 波纹 像素 歌词背景" => SetLyricsBackdropStyle(_),
+        "背景样式", "封面流光 丝绸流光 隐现像素 AudioLink 像素 歌词背景" => SetLyricsBackdropStyle(_),
+        "音频律动 (AudioLink)", "AudioLink 律动 音频律动 节奏 封面流光 丝绸流光 隐现像素 歌词背景" => ToggleLyricsAudioLink,
         "背景渲染", "歌词背景渲染管线 标准 轻量 经典轻量 高精度 卡顿" [AURORA_ONLY] => SetLyricsAuroraPipeline(_),
         "流动封面背景", "歌词页流动封面纹理 FreeBlur 模糊" [AURORA_ONLY] => ToggleLyricsBlurMode,
         "降低未唱歌词清晰度", "未唱歌词轻度降采样节能 模糊 省电" => ToggleLyricsBlurDownsample,
@@ -329,6 +330,7 @@ index! {
         "性能策略", "自动均衡 极致视觉 省电轻量 省电 卡顿 掉帧 硬件负载 流畅 CPU GPU 显存" => SetPerfPolicyMode(_),
         "增强内存释放", "内存优化 占内存 内存 显存 卡顿" => ToggleAggressiveMemoryRelease,
         "减弱动态效果", "减少动画 减弱动效 省电 reduce motion" => ToggleReduceMotion,
+        "性能监视浮窗", "性能监视 性能浮窗 FPS 帧率 CPU GPU 内存 显存 磁盘 网络 监控 HUD" => TogglePerfMonitorOverlay,
     }
     Advanced (Cache) => {
         "缓存", "各平台缓存状态与空间占用 占空间 缓存大小 磁盘占用 清理缓存 清空缓存 清空全部 cache" => RefreshCacheStats | AskBefore(_) | ClearPlatformCache(_),

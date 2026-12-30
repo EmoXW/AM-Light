@@ -533,6 +533,19 @@ impl D2DRenderer {
         self.lyrics_backdrop_trans.is_active()
     }
 
+    /// Returns `true` while `VizShadersGpu` must remain alive for the lyrics overlay
+    /// (target style uses Cloudy/Folia, a crossfade is active, or the outgoing frame is still
+    /// waiting to be snapshotted before releasing GPU shader resources).
+    #[inline]
+    pub fn lyrics_needs_cloudy_alive(&self, target_style: LyricsBackdropStyle) -> bool {
+        target_style.cloudy_preset().is_some()
+            || self.lyrics_backdrop_trans.is_active()
+            || self
+                .lyrics_backdrop_trans
+                .last_sig
+                .is_some_and(|s| s.0.cloudy_preset().is_some())
+    }
+
     /// Unified Lyrics backdrop renderer supporting `ArtworkAurora` (`HighPrecision` / `Legacy`),
     /// AudioLink Cloudy/Folia presets (`Silk` / `Pool` / `Latent`), smooth crossfades across any
     /// style/pipeline/blur/cover-ready transition, and compile-time old-frame hold.
@@ -600,8 +613,17 @@ impl D2DRenderer {
         let sig = (style, self.lyrics_aurora_pipeline, free_blur, will_have_cover);
         if let Some(old_sig) = self.lyrics_backdrop_trans.last_sig {
             if old_sig != sig {
+                if style == LyricsBackdropStyle::ArtworkAurora {
+                    self.mesh_last_bake_at = None;
+                    self.mesh_last_fallback_bake_at = None;
+                }
                 if reduce_motion {
                     self.lyrics_backdrop_trans.waiting_ready = false;
+                    self.lyrics_backdrop_trans.started = None;
+                } else if self.lyrics_backdrop_trans.waiting_ready
+                    && self.lyrics_backdrop_trans.prev_bmp.is_some()
+                {
+                    // Keep the already-captured outgoing frame while switching again during compile.
                     self.lyrics_backdrop_trans.started = None;
                 } else if self.capture_lyrics_backdrop_snapshot(win_rect) {
                     self.lyrics_backdrop_trans.waiting_ready = true;
@@ -1365,6 +1387,8 @@ impl D2DRenderer {
                     }
                     self.dc.SetTransform(&Matrix3x2::identity());
                     self.resume_dirty_clip();
+                } else {
+                    self.flush_dc();
                 }
 
                 let params = crate::lyrics_backdrop_gpu::LyricsBackdropParams {

@@ -782,11 +782,16 @@ pub(super) fn walk_mp4_boxes_for_lyrics<R: Read + Seek>(
 
 pub(super) fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_size: u64) -> Option<String> {
     let mut riff = [0u8; 12];
-    if reader.read_exact(&mut riff).is_err() || &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+    if reader.read_exact(&mut riff).is_err() {
         return None;
     }
+    let is_rf64 = &riff[0..4] == b"RF64";
+    if (!is_rf64 && &riff[0..4] != b"RIFF") || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut ds64_data_size = 0u64;
     let mut pos = 12u64;
-    for _ in 0..256 {
+    for _ in 0..2048 {
         if pos + 8 > file_size {
             break;
         }
@@ -798,12 +803,21 @@ pub(super) fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
             break;
         }
         let cid = [chdr[0], chdr[1], chdr[2], chdr[3]];
-        let csize = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+        let csize_u32 = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]);
+        let csize = csize_u32 as u64;
         let data_pos = pos + 8;
-        let padded = csize.saturating_add(csize & 1);
-        pos = data_pos.saturating_add(padded);
+        let mut advance = csize;
 
-        if (&cid == b"id3 " || &cid == b"ID3 ")
+        if &cid == b"ds64" && csize >= 28 {
+            let mut ds = [0u8; 28];
+            if reader.read_exact(&mut ds).is_ok() {
+                ds64_data_size = u64::from_le_bytes([
+                    ds[8], ds[9], ds[10], ds[11], ds[12], ds[13], ds[14], ds[15],
+                ]);
+            }
+        } else if &cid == b"data" && is_rf64 && csize_u32 == u32::MAX && ds64_data_size > 0 {
+            advance = ds64_data_size;
+        } else if (&cid == b"id3 " || &cid == b"ID3 ")
             && csize >= 10
             && csize <= MAX_EMBEDDED_LYRICS_TAG_BYTES as u64
         {
@@ -814,6 +828,12 @@ pub(super) fn extract_wav_embedded_lyrics<R: Read + Seek>(reader: &mut R, file_s
                 }
             }
         }
+        let padded = advance.saturating_add(advance & 1);
+        let next_pos = data_pos.saturating_add(padded);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
     }
     None
 }
@@ -880,7 +900,10 @@ pub(super) fn extract_embedded_lyrics_from_reader<R: Read + Seek>(
             let _ = reader.seek(SeekFrom::Start(0));
             if n >= 4 && &magic[..4] == b"fLaC" {
                 extract_flac_embedded_lyrics(reader)
-            } else if n >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WAVE" {
+            } else if n >= 12
+                && (&magic[..4] == b"RIFF" || &magic[..4] == b"RF64")
+                && &magic[8..12] == b"WAVE"
+            {
                 extract_wav_embedded_lyrics(reader, file_size)
             } else if n >= 12
                 && &magic[..4] == b"FORM"
