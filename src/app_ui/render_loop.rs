@@ -1888,7 +1888,6 @@ impl AppUi {
             }
             self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
-            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.draw_fading_frame(r, win_rect, None);
@@ -1984,7 +1983,6 @@ impl AppUi {
             }
             self.draw_key_focus(r);
             self.decay_unvisited_hover_alphas(dt);
-            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             if self.theme_crossfade_t > 0.004 {
@@ -2108,7 +2106,6 @@ impl AppUi {
                 self.draw_close_prompt_modal(r, win_rect);
             }
             self.draw_key_focus(r);
-            self.draw_perf_monitor_hud(r, win_rect);
             self.draw_tooltip(r, win_rect);
             self.has_active_glass_motion = r.has_active_glass_motion();
             self.draw_fading_frame(r, win_rect, None);
@@ -2169,12 +2166,11 @@ impl AppUi {
             && !compact
             && lyr_open_t <= 0.004
             && !has_overlay_popup
-            && !self.settings.perf_monitor_overlay_enabled
             && !r.has_active_artwork_fade()
             && self.fits_live_tick();
         if live_fit && live_hint == Some(true) {
             let progress = (prog_px_bucket, prog_sec_bucket);
-            if self.try_live_tick(r, progress) {
+            if self.try_live_tick(r, progress, budget_ms) {
                 self.last_rendered_motion_seq = cur_global_motion_seq;
                 return;
             }
@@ -2186,7 +2182,6 @@ impl AppUi {
             && self.page_fade_t <= 0.0
             && !self.show_settings_overlay
             && self.settings_overlay_open_t <= 0.008
-            && !self.settings.perf_monitor_overlay_enabled
         {
             DirtyFramePlan {
                 dirty_rects_dip: dirty_rects,
@@ -2989,7 +2984,6 @@ impl AppUi {
             r.set_light_mode(prev_light);
         }
         self.draw_key_focus(r);
-        self.draw_perf_monitor_hud(r, win_rect);
         self.draw_tooltip(r, win_rect);
         self.maybe_dispatch_hover_detail_prefetch();
         self.maybe_flush_viewport_local_covers();

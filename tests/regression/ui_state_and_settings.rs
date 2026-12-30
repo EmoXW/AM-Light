@@ -4359,7 +4359,7 @@ fn test_v040_release_metadata_tray_tooltip_and_app_defaults() {
     assert!(notes51.contains("其他改动"));
     assert!(notes51.contains("AudioLink"));
     assert!(notes51.contains("WAV/RF64"));
-    assert!(notes51.contains("性能监视浮窗"));
+    assert!(notes51.contains("性能监视窗口"));
 
     let notes50 = embedded_changelog_summary("0.5.0");
     assert!(notes50.contains("新增内容"));

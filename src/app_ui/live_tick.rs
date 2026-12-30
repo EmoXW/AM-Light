@@ -138,6 +138,7 @@ impl AppUi {
         &mut self,
         r: &mut D2DRenderer,
         progress: (i32, i32),
+        budget_ms: f32,
     ) -> bool {
         if !r.live_ready()
             || self.live.full_at.is_none_or(|t| t.elapsed() >= FULL_FRAME_EVERY)
@@ -153,11 +154,13 @@ impl AppUi {
         if still && self.live.drawn_progress == progress {
             return true;
         }
+        let t0 = Instant::now();
         if !r.begin_live_tick() {
             return false;
         }
         self.draw_live_parts(r);
         r.present_live_tick();
+        crate::perf_monitor::record_frame_sample(t0.elapsed().as_secs_f32() * 1000.0, budget_ms);
         self.live.drawn_progress = progress;
         self.last_progress_pixel_bucket = progress.0;
         self.last_progress_sec_bucket = progress.1;
@@ -283,7 +286,7 @@ mod tests {
                     ui.smtc.position_sec = if scale == 1.0 { at } else { 90.0 + n as f64 };
                     ui.live.scene = ui.live_scene(&r);
                     ui.live.full_at = Some(Instant::now());
-                    assert!(ui.try_live_tick(&mut r, (n as i32, 0)), "{what}: tick {n}");
+                    assert!(ui.try_live_tick(&mut r, (n as i32, 0), 16.67), "{what}: tick {n}");
                     if n == 0 {
                         assert_ne!(kept, pixels(&r), "{what}: tick changed nothing");
                     }

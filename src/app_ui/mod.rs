@@ -84,6 +84,8 @@ pub const WM_APP_TRAY_TOGGLE_WINDOW: u32 = 0x8037;
 pub const WM_APP_TRAY_POPUP_ACTION: u32 = 0x8038;
 /// Notify main window that the custom frosted tray popup window dismissed itself.
 pub const WM_APP_TRAY_POPUP_CLOSED: u32 = 0x8039;
+/// Notify main window of commands from the standalone performance monitor window (e.g. Close).
+pub const WM_APP_PERF_MONITOR_CMD: u32 = 0x803A;
 
 static SMTC_POLL_RESET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WIC_DECODE_SEM: once_cell::sync::Lazy<tokio::sync::Semaphore> =
@@ -290,7 +292,6 @@ mod page_netease;
 mod page_plugins;
 mod page_search;
 mod page_settings;
-mod perf_hud;
 mod language_fonts;
 mod playback_and_sync;
 mod player_fx;
@@ -585,6 +586,7 @@ pub struct AppUi {
     pub latest_viz_snap: LiveVisualizerSnapshot,
     pub lyrics_view: LyricsViewState,
     pub desktop_lyrics: crate::desktop_lyrics::DesktopLyricsBridge,
+    pub(in crate::app_ui) perf_window: crate::perf_window::PerfWindowBridge,
     pub current_lyrics_key: String,
     pub current_lyrics: Option<ParsedLyrics>,
     current_lyrics_rev: u64,

@@ -4402,9 +4402,9 @@ impl AppUi {
                 }
             }
             UiAction::TogglePerfMonitorOverlay => {
-                let on = !self.settings.perf_monitor_overlay_enabled;
-                self.settings.perf_monitor_overlay_enabled = on;
-                crate::perf_monitor::set_enabled(on && self.wake_hwnd != 0);
+                self.settings.perf_monitor_overlay_enabled =
+                    !self.settings.perf_monitor_overlay_enabled;
+                self.sync_perf_monitor_window();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                     Self::post_ui_wake(self.wake_hwnd);
@@ -4826,6 +4826,7 @@ impl AppUi {
             UiAction::SetAppLanguage(lang) => {
                 self.settings.language = lang;
                 i18n::set_active_language(lang);
+                self.sync_perf_monitor_window();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                     if self.settings.playback_backend.is_apple_music() {

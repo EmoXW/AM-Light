@@ -91,7 +91,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add Silk Sheen and Latent Pixels AudioLink shader backdrops for Lyrics with smooth crossfade transitions.
 - Add Audio Reactivity (AudioLink) toggle in Lyrics settings and the Display menu.
 - Add streaming WAV/RF64 decoder supporting 600 MB+ and 4 GB+ audio files.
-- Add opt-in Performance Monitor Overlay under Advanced Settings tracking AM-Light process frame spikes, CPU/GPU, RAM/VRAM, and Disk/Net charts.
+- Add opt-in standalone Performance Monitor Window (draggable, pinnable) under Advanced Settings tracking AM-Light process frame spikes, CPU/GPU, RAM/VRAM, and Disk/Net charts.
 - And many more improvements.
 
 ### Bug Fixes
@@ -105,11 +105,12 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix switching away from Artwork Aurora failing to switch back cleanly.
 - Fix floating Lyrics menu closing unexpectedly when toggling backdrop or display options.
 - Fix Lyrics shader backdrops not receiving live audio spectrum levels.
+- Fix 144 Hz monitors running above refresh rate when composition `Present` returns without blocking.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.
 - Slightly brighten the standard (high-precision) lyrics backdrop between the previous dark output and Legacy mode while keeping bright-cover anti-flash protection.
-- Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", group lyrics actions into a "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
+- Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
 - Change the Lyrics Display backdrop selector to click-to-cycle.
 - Remove Summer Pool lyrics backdrop, sample showcase stage entries, and "Go to Artist" from the Now Playing menu.
 

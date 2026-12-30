@@ -6050,7 +6050,7 @@ impl AppUi {
                 next(ROW_H),
                 RowKind::Next,
                 SettingsToggleId::PerfMonitorOverlay,
-                "性能监视浮窗",
+                "性能监视窗口",
                 "",
                 self.settings.perf_monitor_overlay_enabled,
                 UiAction::TogglePerfMonitorOverlay,

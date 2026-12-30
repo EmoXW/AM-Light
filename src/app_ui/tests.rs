@@ -25157,6 +25157,13 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
         !ui.menu_nav.rows.iter().any(|row| row.label == "添加到资料库" || row.label == "重新匹配歌词"),
         "folded actions must not stay at top level"
     );
+    assert!(
+        !ui.hit_regions.iter().any(|hr| matches!(
+            hr.action,
+            UiAction::NudgeLyricsOffset(_) | UiAction::ResetLyricsOffset
+        )),
+        "Lyrics offset stepper must not appear in main NowPlaying menu"
+    );
     if let Some(ref d) = proof_dir {
         r.save_backbuffer_to_png(&d.join("01_lyrics_more_main.png")).expect("save 01");
     }
@@ -25194,6 +25201,34 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
             pref
         );
     }
+    assert!(
+        ui.hit_regions
+            .iter()
+            .any(|hr| matches!(hr.action, UiAction::NudgeLyricsOffset(d) if d < 0.0))
+            && ui
+                .hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::ResetLyricsOffset))
+            && ui
+                .hit_regions
+                .iter()
+                .any(|hr| matches!(hr.action, UiAction::NudgeLyricsOffset(d) if d > 0.0)),
+        "歌词 submenu must contain Lyrics Offset - / value / + stepper hit regions"
+    );
+    ui.execute_action(UiAction::NudgeLyricsOffset(0.1));
+    assert!(
+        (ui.lyrics_view.sync_offset_sec - 0.1).abs() < 0.01,
+        "NudgeLyricsOffset(0.1) must update sync_offset_sec (got {})",
+        ui.lyrics_view.sync_offset_sec
+    );
+    assert!(
+        ui.context_menu
+            .as_ref()
+            .is_some_and(|cm| cm.show_lyrics_submenu),
+        "Adjusting lyrics offset must keep 歌词 submenu open"
+    );
+    ui.execute_action(UiAction::ResetLyricsOffset);
+    ui.step_and_render_ex(&mut r, 0.016, false);
     if let Some(ref d) = proof_dir {
         r.save_backbuffer_to_png(&d.join("03_lyrics_more_lyrics_submenu_expanded.png")).expect("save 03");
     }
@@ -25243,18 +25278,18 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     ui.banner_toast_spring.snap(0.0);
     ui.closing_banner_toast = None;
 
-    // 4. Performance Monitor HUD proofs with synthetic burst spikes (Lyrics Dark, Home Dark, Home Light)
+    // 4. Standalone Performance Monitor window proofs at 100% and 150% DPI (144 Hz target + bursts)
     crate::perf_monitor::clear_history_for_test();
     for i in 0..crate::perf_monitor::HISTORY_LEN {
         let t = i as f32 / crate::perf_monitor::HISTORY_LEN as f32;
-        let spike = if i == 42 || i == 96 { 24.8 } else { 0.0 };
+        let spike = if i == 42 || i == 96 { 12.6 } else { 0.0 };
         let io_burst = if (70..80).contains(&i) { 42.0 * 1024.0 * 1024.0 } else { 1.4 * 1024.0 * 1024.0 };
         let net_burst = if (25..40).contains(&i) { 18.5 * 1024.0 * 1024.0 } else { 420.0 * 1024.0 };
         crate::perf_monitor::push_synthetic_sample_for_test(crate::perf_monitor::PerfSample {
-            fps: if spike > 0.0 { 44.0 } else { 60.0 },
-            frame_ms_peak: 4.8 + (t * 14.0).sin().abs() * 3.1 + spike,
-            frame_ms_avg: 4.6 + (t * 9.0).cos().abs() * 1.4,
-            frame_budget_ms: 16.67,
+            fps: if spike > 0.0 { 112.0 } else { 144.0 },
+            frame_ms_peak: 3.1 + (t * 14.0).sin().abs() * 1.6 + spike,
+            frame_ms_avg: 3.0 + (t * 9.0).cos().abs() * 0.9,
+            frame_budget_ms: 6.94,
             cpu_pct: 6.5 + (t * 18.0).sin().abs() * 11.0 + if spike > 0.0 { 16.0 } else { 0.0 },
             gpu_pct: 12.0 + (t * 10.0).cos().abs() * 14.0 + if spike > 0.0 { 28.0 } else { 0.0 },
             gpu_from_pdh: true,
@@ -25267,31 +25302,29 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
             net_tx_bps: 18.0 * 1024.0,
         });
     }
-    ui.settings.perf_monitor_overlay_enabled = true;
-    r.finish_lyrics_backdrop_crossfade();
-    ui.step_and_render_ex(&mut r, 0.016, false);
+    let perf_snap = crate::perf_monitor::snapshot();
     if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("07c_perf_hud_lyrics_dark.png")).expect("save 07c");
+        crate::perf_window::render_perf_window_proof_png(
+            &perf_snap,
+            true,
+            None,
+            1.0,
+            &d.join("08a_standalone_perf_window_100dpi.png"),
+        )
+        .expect("save 08a");
+        crate::perf_window::render_perf_window_proof_png(
+            &perf_snap,
+            false,
+            Some(crate::perf_window::HeaderButton::Close),
+            1.5,
+            &d.join("08b_standalone_perf_window_150dpi.png"),
+        )
+        .expect("save 08b");
     }
 
     // 5. Settings -> Lyrics -> Motion and Settings -> Advanced proofs
     ui.show_lyrics_overlay = false;
     ui.lyrics_open_spring.snap(0.0);
-    ui.settings.perf_monitor_overlay_enabled = true;
-    ui.route = PageRoute::Home;
-    ui.step_and_render_ex(&mut r, 0.016, false);
-    if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("07a_perf_hud_home_dark.png")).expect("save 07a");
-    }
-    Theme::set_light_mode(true);
-    ui.settings.theme_mode = AppThemeMode::Light;
-    ui.theme_crossfade_t = 0.0;
-    ui.step_and_render_ex(&mut r, 0.016, false);
-    if let Some(ref d) = proof_dir {
-        r.save_backbuffer_to_png(&d.join("07b_perf_hud_home_light.png")).expect("save 07b");
-    }
-    Theme::set_light_mode(false);
-    ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.perf_monitor_overlay_enabled = false;
     ui.route = PageRoute::Settings;
     ui.execute_action(UiAction::OpenSettingsSubpage(

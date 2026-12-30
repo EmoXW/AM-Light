@@ -330,7 +330,7 @@ index! {
         "性能策略", "自动均衡 极致视觉 省电轻量 省电 卡顿 掉帧 硬件负载 流畅 CPU GPU 显存" => SetPerfPolicyMode(_),
         "增强内存释放", "内存优化 占内存 内存 显存 卡顿" => ToggleAggressiveMemoryRelease,
         "减弱动态效果", "减少动画 减弱动效 省电 reduce motion" => ToggleReduceMotion,
-        "性能监视浮窗", "性能监视 性能浮窗 FPS 帧率 CPU GPU 内存 显存 磁盘 网络 监控 HUD" => TogglePerfMonitorOverlay,
+        "性能监视窗口", "性能监视 监控 浮窗 独立窗口 fps cpu gpu 内存 显存 磁盘 网络 HUD" => TogglePerfMonitorOverlay,
     }
     Advanced (Cache) => {
         "缓存", "各平台缓存状态与空间占用 占空间 缓存大小 磁盘占用 清理缓存 清空缓存 清空全部 cache" => RefreshCacheStats | AskBefore(_) | ClearPlatformCache(_),

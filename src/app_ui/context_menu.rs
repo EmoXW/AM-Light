@@ -109,6 +109,7 @@ enum CascadingSubmenuItem {
         action: UiAction,
     },
     Note(&'static str),
+    LyricsOffsetStepper,
     PrefixNote {
         prefix: &'static str,
         value: String,
@@ -2050,7 +2051,6 @@ impl AppUi {
                 color: Color,
             },
             Divider,
-            LyricsOffsetStepper,
         }
         fn local_playlist_menu_items(id: &str) -> [CtxMenuItem; 2] {
             [
@@ -2748,8 +2748,7 @@ impl AppUi {
                     items.push(CtxMenuItem::Divider);
                 }
 
-                // Group 2: Lyrics timing & folded Lyrics submenu
-                items.push(CtxMenuItem::LyricsOffsetStepper);
+                // Group 2: Folded Lyrics submenu (includes timing offset at top)
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::LyricsBubble,
                     label: "歌词".to_string(),
@@ -2758,6 +2757,8 @@ impl AppUi {
                     toggle_state: None,
                     disabled: false,
                 });
+                lyrics_submenu_items.push(CascadingSubmenuItem::LyricsOffsetStepper);
+                lyrics_submenu_items.push(CascadingSubmenuItem::Divider);
                 lyrics_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Refresh,
                     label: "重新匹配歌词".to_string(),
@@ -3269,50 +3270,37 @@ impl AppUi {
             .iter()
             .any(|it| matches!(it, CtxMenuItem::IconAction { toggle_state: Some(_), .. }));
         let mark_w = if has_marks { MENU_MARK_W } else { 0.0 };
-        let offset_label_w = if is_now_playing {
-            let label = i18n::translate_ui_text("歌词偏移");
-            r.measure_single_line_text_width(label.as_ref(), 13.0, 500).ceil() + 1.0
-        } else {
-            114.0
-        };
         let base_menu_w = if bottom_sheet {
             win_rect.w - 24.0
         } else if is_now_playing {
-            // Long names may be cut off, the row with the buttons may not.
+            // Long names may be cut off; keep compact popover width.
             let (min_w, max_w) = if is_lyrics_translate {
                 (180.0f32, 240.0f32)
             } else {
                 (222.0f32, 272.0f32)
             };
             let mut max_row_w = min_w;
-            let mut needed_w = 0.0f32;
             for it in &items {
-                match it {
-                    CtxMenuItem::IconAction { label, action, .. } => {
-                        let tr = i18n::translate_ui_text(label);
-                        let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
-                        let right_extra = if matches!(
-                            action,
-                            Some(
-                                UiAction::ToggleContextArtistSubmenu
-                                    | UiAction::ToggleContextDisplaySubmenu
-                                    | UiAction::ToggleContextPlaylistSubmenu
-                                    | UiAction::ToggleContextLyricsSubmenu
-                            )
-                        ) {
-                            36.0
-                        } else {
-                            20.0
-                        };
-                        max_row_w = max_row_w.max(20.0 + mark_w + 36.0 + tw + right_extra);
-                    }
-                    CtxMenuItem::LyricsOffsetStepper => {
-                        needed_w = 24.0 + mark_w + 36.0 + offset_label_w + 10.0 + STEPPER_W;
-                    }
-                    _ => {}
+                if let CtxMenuItem::IconAction { label, action, .. } = it {
+                    let tr = i18n::translate_ui_text(label);
+                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
+                    let right_extra = if matches!(
+                        action,
+                        Some(
+                            UiAction::ToggleContextArtistSubmenu
+                                | UiAction::ToggleContextDisplaySubmenu
+                                | UiAction::ToggleContextPlaylistSubmenu
+                                | UiAction::ToggleContextLyricsSubmenu
+                        )
+                    ) {
+                        36.0
+                    } else {
+                        20.0
+                    };
+                    max_row_w = max_row_w.max(20.0 + mark_w + 36.0 + tw + right_extra);
                 }
             }
-            max_row_w.clamp(min_w, max_w).max(needed_w)
+            max_row_w.clamp(min_w, max_w)
         } else {
             let is_minimal = matches!(cm.target, ContextMenuTarget::MinimalNowPlaying);
             let mut widest = if is_minimal { 196.0f32 } else { 224.0f32 };
@@ -3352,14 +3340,12 @@ impl AppUi {
             r.measure_wrapped_text_height(text.as_ref(), info_w, 11.5, 500).ceil().max(16.0) + 10.0
         };
         let div_h = if is_now_playing { 12.0f32 } else { 9.0f32 };
-        let step_h = if is_now_playing { 40.0f32 } else { 38.0f32 };
         let items_h: f32 = items
             .iter()
             .map(|it| match it {
                 CtxMenuItem::Action { .. } | CtxMenuItem::IconAction { .. } => row_h,
                 CtxMenuItem::StatusInfo { label, .. } => info_h_of(r, label),
                 CtxMenuItem::Divider => div_h,
-                CtxMenuItem::LyricsOffsetStepper => step_h,
             })
             .sum();
         let raw_menu_h = (if is_now_playing { 22.0 } else { 16.0 }) + items_h;
@@ -3519,142 +3505,6 @@ impl AppUi {
                         );
                     }
                     cy += div_h;
-                }
-                CtxMenuItem::LyricsOffsetStepper => {
-                    if !clipped || (cy + step_h >= clip_r.y && cy <= clip_r.bottom()) {
-                    let row_r = RectF::new(
-                        menu_r.x + left_pad,
-                        cy,
-                        (menu_r.w - left_pad - right_pad).max(60.0),
-                        step_h,
-                    );
-                    if is_now_playing {
-                        r.draw_icon(
-                            SfIcon::Clock,
-                            RectF::new(row_r.x + mark_w + 12.0, row_r.center_y() - 7.5, 15.0, 15.0),
-                            Theme::text_primary().with_alpha(0.86),
-                        );
-                        r.draw_text(
-                            "歌词偏移",
-                            RectF::new(row_r.x + mark_w + 36.0, row_r.y, offset_label_w, row_r.h),
-                            13.0,
-                            500,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                    } else {
-                        r.draw_text(
-                            "歌词偏移",
-                            RectF::new(row_r.x + 12.0, row_r.y, offset_label_w, row_r.h),
-                            13.0,
-                            500,
-                            Theme::text_primary(),
-                            TextAlign::Left,
-                            true,
-                            false,
-                        );
-                    }
-
-                    // Glass does not lie on glass: the menu is the glass, its controls are fills.
-                    let pressed = self.mouse_down;
-                    let step_fill = |over: bool| match (over, pressed) {
-                        (true, true) => Theme::control_fill_hover().lerp(Theme::text_primary(), 0.12),
-                        (true, false) => Theme::control_fill_hover(),
-                        (false, _) => Theme::control_fill(),
-                    };
-                    let btn_h = 26.0f32;
-                    let btn_y = row_r.center_y() - btn_h * 0.5;
-                    let plus_r = RectF::new(row_r.right() - 6.0 - 28.0, btn_y, 28.0, btn_h);
-                    let val_r = RectF::new(plus_r.x - 4.0 - 58.0, btn_y, 58.0, btn_h);
-                    let minus_r = RectF::new(val_r.x - 4.0 - 28.0, btn_y, 28.0, btn_h);
-
-                    let minus_hit = clip_hit(minus_r);
-                    let minus_hov = minus_hit
-                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.fill_rounded_rect(minus_r, 7.5, step_fill(minus_hov));
-                    r.draw_text(
-                        "-",
-                        minus_r,
-                        14.0,
-                        700,
-                        Theme::text_primary(),
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    if let Some(hr) = minus_hit {
-                        self.hit_regions.push(HitRegion {
-                            rect: hr,
-                            action: UiAction::NudgeLyricsOffset(-0.1),
-                        });
-                    }
-
-                    let off = self.lyrics_view.sync_offset_sec;
-                    let off_nonzero = off.abs() >= 0.04;
-                    let off_txt = if !off_nonzero {
-                        "0.0s".to_string()
-                    } else {
-                        format!("{off:+.1}s")
-                    };
-                    let val_hit = clip_hit(val_r);
-                    let val_hov = val_hit
-                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.fill_rounded_rect(
-                        val_r,
-                        7.5,
-                        if val_hov {
-                            Theme::control_fill_hover()
-                        } else if off_nonzero {
-                            Theme::accent().with_alpha(0.20)
-                        } else {
-                            Theme::control_fill()
-                        },
-                    );
-                    r.draw_mono_text(
-                        &off_txt,
-                        val_r,
-                        12.0,
-                        600,
-                        if off_nonzero {
-                            Theme::accent().lerp(Theme::text_primary(), 0.25)
-                        } else {
-                            Theme::text_primary()
-                        },
-                        TextAlign::Center,
-                        true,
-                    );
-                    if let Some(hr) = val_hit {
-                        self.hit_regions.push(HitRegion {
-                            rect: hr,
-                            action: UiAction::ResetLyricsOffset,
-                        });
-                    }
-
-                    let plus_hit = clip_hit(plus_r);
-                    let plus_hov = plus_hit
-                        .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
-                    r.fill_rounded_rect(plus_r, 7.5, step_fill(plus_hov));
-                    r.draw_text(
-                        "+",
-                        plus_r,
-                        14.0,
-                        700,
-                        Theme::text_primary(),
-                        TextAlign::Center,
-                        true,
-                        false,
-                    );
-                    if let Some(hr) = plus_hit {
-                        self.hit_regions.push(HitRegion {
-                            rect: hr,
-                            action: UiAction::NudgeLyricsOffset(0.1),
-                        });
-                    }
-                    }
-
-                    cy += step_h;
                 }
                 CtxMenuItem::IconAction {
                     icon,
@@ -4042,6 +3892,15 @@ impl AppUi {
         } else {
             14.0f32
         };
+        let has_stepper = items
+            .iter()
+            .any(|it| matches!(it, CascadingSubmenuItem::LyricsOffsetStepper));
+        let offset_label_w = if has_stepper {
+            let label = i18n::translate_ui_text("歌词偏移");
+            r.measure_single_line_text_width(label.as_ref(), 13.0, 500).ceil() + 1.0
+        } else {
+            0.0
+        };
         let mut max_row_w = if has_icons { 196.0f32 } else { 156.0f32 };
         for it in items {
             match it {
@@ -4065,6 +3924,10 @@ impl AppUi {
                     let tw = r.measure_single_line_text_width(tr.as_ref(), 12.0, 400).ceil();
                     max_row_w = max_row_w.max(tw + 34.0);
                 }
+                CascadingSubmenuItem::LyricsOffsetStepper => {
+                    max_row_w =
+                        max_row_w.max(16.0 + left_gutter + offset_label_w + 10.0 + STEPPER_W);
+                }
                 CascadingSubmenuItem::PrefixNote { prefix, value } => {
                     let full = format!("{}{value}", i18n::translate_ui_text(prefix));
                     let tw = r.measure_single_line_text_width(&full, 11.8, 400).ceil();
@@ -4074,6 +3937,7 @@ impl AppUi {
             }
         }
         let row_h = 34.0f32;
+        let step_h = 40.0f32;
         let div_h = 10.0f32;
         let pad_v = 8.0f32;
         let raw_h: f32 = pad_v * 2.0
@@ -4081,6 +3945,7 @@ impl AppUi {
                 .iter()
                 .map(|it| match it {
                     CascadingSubmenuItem::Divider => div_h,
+                    CascadingSubmenuItem::LyricsOffsetStepper => step_h,
                     _ => row_h,
                 })
                 .sum::<f32>();
@@ -4091,7 +3956,8 @@ impl AppUi {
         *scroll_y = (*scroll_y).clamp(0.0, max_scroll_y);
         let clipped = max_scroll_y > 0.5;
         let right_pad = if clipped { 14.0f32 } else { 8.0f32 };
-        let sub_w = (max_row_w + right_pad).clamp(168.0, 280.0);
+        let max_sub_w = if has_stepper { 316.0 } else { 280.0 };
+        let sub_w = (max_row_w + right_pad).clamp(168.0, max_sub_w);
 
         let (sub_r, opened_right) =
             compute_cascading_submenu_rect(parent_rect, anchor_row, sub_w, sub_h, win_rect);
@@ -4235,6 +4101,138 @@ impl AppUi {
                             action: action.clone(),
                         });
                     }
+                }
+                CascadingSubmenuItem::LyricsOffsetStepper => {
+                    if !clipped || (cy + step_h >= clip_r.y && cy <= clip_r.bottom()) {
+                        let rr = RectF::new(
+                            sub_r.x + 8.0,
+                            cy,
+                            (sub_r.w - 8.0 - right_pad).max(60.0),
+                            step_h,
+                        );
+                        r.draw_icon(
+                            SfIcon::Clock,
+                            RectF::new(rr.x + mark_w + 12.0, rr.center_y() - 7.5, 15.0, 15.0),
+                            Theme::text_primary().with_alpha(0.86),
+                        );
+                        r.draw_text(
+                            "歌词偏移",
+                            RectF::new(rr.x + left_gutter, rr.y, offset_label_w, rr.h),
+                            13.0,
+                            500,
+                            Theme::text_primary(),
+                            TextAlign::Left,
+                            true,
+                            false,
+                        );
+
+                        let pressed = self.mouse_down;
+                        let step_fill = |over: bool| match (over, pressed) {
+                            (true, true) => {
+                                Theme::control_fill_hover().lerp(Theme::text_primary(), 0.12)
+                            }
+                            (true, false) => Theme::control_fill_hover(),
+                            (false, _) => Theme::control_fill(),
+                        };
+                        let btn_h = 26.0f32;
+                        let btn_y = rr.center_y() - btn_h * 0.5;
+                        let plus_r = RectF::new(rr.right() - 4.0 - 28.0, btn_y, 28.0, btn_h);
+                        let val_r = RectF::new(plus_r.x - 4.0 - 58.0, btn_y, 58.0, btn_h);
+                        let minus_r = RectF::new(val_r.x - 4.0 - 28.0, btn_y, 28.0, btn_h);
+
+                        let minus_hit = hit_of(minus_r);
+                        let minus_hov = emit_hits
+                            && minus_hit
+                                .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                        r.fill_rounded_rect(minus_r, 7.5, step_fill(minus_hov));
+                        r.draw_text(
+                            "-",
+                            minus_r,
+                            14.0,
+                            700,
+                            Theme::text_primary(),
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        if emit_hits {
+                            if let Some(hr) = minus_hit {
+                                self.hit_regions.push(HitRegion {
+                                    rect: hr,
+                                    action: UiAction::NudgeLyricsOffset(-0.1),
+                                });
+                            }
+                        }
+
+                        let off = self.lyrics_view.sync_offset_sec;
+                        let off_nonzero = off.abs() >= 0.04;
+                        let off_txt = if !off_nonzero {
+                            "0.0s".to_string()
+                        } else {
+                            format!("{off:+.1}s")
+                        };
+                        let val_hit = hit_of(val_r);
+                        let val_hov = emit_hits
+                            && val_hit
+                                .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                        r.fill_rounded_rect(
+                            val_r,
+                            7.5,
+                            if val_hov {
+                                Theme::control_fill_hover()
+                            } else if off_nonzero {
+                                Theme::accent().with_alpha(0.20)
+                            } else {
+                                Theme::control_fill()
+                            },
+                        );
+                        r.draw_mono_text(
+                            &off_txt,
+                            val_r,
+                            12.0,
+                            600,
+                            if off_nonzero {
+                                Theme::accent().lerp(Theme::text_primary(), 0.25)
+                            } else {
+                                Theme::text_primary()
+                            },
+                            TextAlign::Center,
+                            true,
+                        );
+                        if emit_hits {
+                            if let Some(hr) = val_hit {
+                                self.hit_regions.push(HitRegion {
+                                    rect: hr,
+                                    action: UiAction::ResetLyricsOffset,
+                                });
+                            }
+                        }
+
+                        let plus_hit = hit_of(plus_r);
+                        let plus_hov = emit_hits
+                            && plus_hit
+                                .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
+                        r.fill_rounded_rect(plus_r, 7.5, step_fill(plus_hov));
+                        r.draw_text(
+                            "+",
+                            plus_r,
+                            14.0,
+                            700,
+                            Theme::text_primary(),
+                            TextAlign::Center,
+                            true,
+                            false,
+                        );
+                        if emit_hits {
+                            if let Some(hr) = plus_hit {
+                                self.hit_regions.push(HitRegion {
+                                    rect: hr,
+                                    action: UiAction::NudgeLyricsOffset(0.1),
+                                });
+                            }
+                        }
+                    }
+                    cy += step_h;
                 }
                 CascadingSubmenuItem::Divider => {
                     if !clipped || (cy + div_h >= clip_r.y && cy <= clip_r.bottom()) {

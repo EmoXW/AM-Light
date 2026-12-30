@@ -75,6 +75,7 @@ pub mod wav_decoder;
 pub mod pace;
 pub mod paths;
 pub mod perf_monitor;
+pub mod perf_window;
 #[cfg(feature = "full-app")]
 pub mod perf_policy;
 #[cfg(feature = "full-app")]
@@ -339,6 +340,95 @@ pub fn vsync_wait_ns(
     }
     let refresh_ns = 1_000_000_000u64 / monitor_hz.max(30) as u64;
     (refresh_ns * refreshes as u64 * 9 / 10).saturating_sub(elapsed_ns)
+}
+
+/// Frame pacer guarding hardware VSync against non-blocking `CreateSwapChainForComposition`
+/// `Present(sync_interval, 0)` returns (e.g. Windows DWM/VRR/GPU drivers returning in 3–5 ms on
+/// 144 Hz monitors, which previously exceeded the old 45% spin threshold and ran at 200+ FPS).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VsyncPacer {
+    fast_streak: u32,
+    slow_streak: u32,
+    sw_fallback_active: bool,
+    next_sw_deadline: Option<std::time::Instant>,
+    last_key: (u32, u32),
+}
+
+impl VsyncPacer {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_sw_fallback_active(&self) -> bool {
+        self.sw_fallback_active
+    }
+
+    /// Computes nanoseconds to wait after `Present` completes for the current frame.
+    pub fn compute_wait_ns(
+        &mut self,
+        pacing: (u32, u32, Option<u64>),
+        now: std::time::Instant,
+        frame_start: std::time::Instant,
+        clock: Option<VblankClock>,
+        now_ticks: i64,
+        monitor_hz: u32,
+    ) -> u64 {
+        let (sync_interval, resolved_hz, sw_target_ns) = pacing;
+        if sync_interval > 0 {
+            let key = (sync_interval, resolved_hz);
+            if self.last_key != key {
+                self.fast_streak = 0;
+                self.slow_streak = 0;
+                self.sw_fallback_active = false;
+                self.next_sw_deadline = None;
+                self.last_key = key;
+            }
+            let target_ns = 1_000_000_000u64 / resolved_hz.clamp(30, 500) as u64;
+            let elapsed = now.saturating_duration_since(frame_start);
+            let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            if !self.sw_fallback_active {
+                if elapsed_ns < (target_ns * 85) / 100 {
+                    self.fast_streak = self.fast_streak.saturating_add(1);
+                    if self.fast_streak >= 4 {
+                        self.sw_fallback_active = true;
+                        self.slow_streak = 0;
+                    }
+                } else {
+                    self.fast_streak = 0;
+                }
+                if !self.sw_fallback_active {
+                    self.next_sw_deadline = None;
+                    return 0;
+                }
+            }
+            if elapsed_ns >= (target_ns * 95) / 100 {
+                self.slow_streak = self.slow_streak.saturating_add(1);
+                if self.slow_streak >= 2 {
+                    self.sw_fallback_active = false;
+                    self.fast_streak = 0;
+                    self.slow_streak = 0;
+                    self.next_sw_deadline = None;
+                }
+                return 0;
+            }
+            self.slow_streak = 0;
+            if let Some(c) = clock.filter(|c| c.runs_at(monitor_hz)) {
+                self.next_sw_deadline = None;
+                vsync_wait_ns(Some(c), now_ticks, elapsed, sync_interval, monitor_hz)
+            } else {
+                compute_monotonic_sw_wait_ns(now, frame_start, target_ns, &mut self.next_sw_deadline)
+            }
+        } else if let Some(target_ns) = sw_target_ns {
+            self.fast_streak = 0;
+            self.slow_streak = 0;
+            self.sw_fallback_active = false;
+            self.last_key = (0, resolved_hz);
+            compute_monotonic_sw_wait_ns(now, frame_start, target_ns, &mut self.next_sw_deadline)
+        } else {
+            self.reset();
+            0
+        }
+    }
 }
 
 /// Formats the Windows notification-area tooltip for the current playing track.
@@ -3810,6 +3900,24 @@ mod win_app {
                 settings::open(hwnd);
                 LRESULT(0)
             }
+            crate::app_ui::WM_APP_PERF_MONITOR_CMD => {
+                if let Some(crate::perf_window::PerfWindowCmd::Close) =
+                    crate::perf_window::PerfWindowCmd::from_wparam(wparam.0)
+                {
+                    WIN_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.ui.settings.perf_monitor_overlay_enabled = false;
+                                ctx.ui.sync_perf_monitor_window();
+                                ctx.ui.save_settings();
+                                ctx.dirty = true;
+                            }
+                        }
+                    });
+                    settings::refresh();
+                }
+                LRESULT(0)
+            }
             WM_APP_SYNC_GLOBAL_HOTKEYS => {
                 sync_global_hotkeys_for_hwnd(hwnd);
                 LRESULT(0)
@@ -4763,8 +4871,7 @@ mod win_app {
             let hr_timer: Option<HANDLE> = win_compat::create_waitable_timer_compat();
 
             let mut last_frame = Instant::now();
-            let mut next_sw_deadline: Option<Instant> = None;
-            let mut fast_vsync_streak: u32 = 0;
+            let mut vsync_pacer = crate::VsyncPacer::default();
             let mut eco_qos_guard = crate::EcoQosGuard::new();
             let mut msg = MSG::default();
             let mut running = true;
@@ -4855,8 +4962,7 @@ mod win_app {
                         break;
                     }
                     if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                        next_sw_deadline = None;
-                        fast_vsync_streak = 0;
+                        vsync_pacer.reset();
                         continue;
                     }
 
@@ -4900,55 +5006,26 @@ mod win_app {
                     // Commit deferred OS minimize outside WIN_CTX borrow right after the final
                     // opacity-0.0 frame presented, skipping frame wait so idle sleep engages immediately!
                     if flush_pending_os_minimize_if_needed(hwnd) {
-                        next_sw_deadline = None;
-                        fast_vsync_streak = 0;
+                        vsync_pacer.reset();
                         continue;
                     }
 
                     // Single-source pacing:
-                    // - Focused hardware VSync (`sync_interval > 0`): driven by DXGI VBlank, as `Present` blocks
-                    //   once two frames are queued. Only after 3+ consecutive sub-45% early returns (genuine
-                    //   DXGI occlusion / disabled-VSync spin) the frame waits here, never after a single fast
-                    //   flip-queue present or mid-VBlank wake from `GetMessageW`. That wait ends on the
-                    //   compositor's next vblank: sleeping `1 / Hz` would drift past one about once a second.
-                    // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY by the
-                    //   monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with zero beat-frequency jitter!
-                    let (sync_interval, resolved_hz, sw_target_ns) = pacing;
-                    let wait_ns = if sync_interval > 0 {
-                        next_sw_deadline = None;
-                        let elapsed = frame_start.elapsed();
-                        let elapsed_ns = elapsed.as_nanos() as u64;
-                        let min_ns = 1_000_000_000u64 / (resolved_hz.max(30) as u64);
-                        let fast_threshold_ns = (min_ns * 45) / 100;
-                        if elapsed_ns < fast_threshold_ns {
-                            fast_vsync_streak = fast_vsync_streak.saturating_add(1);
-                        } else {
-                            fast_vsync_streak = 0;
-                        }
-                        if fast_vsync_streak >= 3 {
-                            crate::vsync_wait_ns(
-                                win_compat::compositor_vblank_clock(),
-                                crate::plugins::clock_shm::query_qpc(),
-                                elapsed,
-                                sync_interval,
-                                monitor_hz,
-                            )
-                        } else {
-                            0
-                        }
-                    } else if let Some(target_ns) = sw_target_ns {
-                        fast_vsync_streak = 0;
-                        crate::compute_monotonic_sw_wait_ns(
-                            Instant::now(),
-                            frame_start,
-                            target_ns,
-                            &mut next_sw_deadline,
-                        )
-                    } else {
-                        next_sw_deadline = None;
-                        fast_vsync_streak = 0;
-                        0
-                    };
+                    // - Focused hardware VSync (`sync_interval > 0`): delegates to `VsyncPacer`, which lets
+                    //   blocking hardware VSync drive freely, but falls back cleanly to the compositor vblank
+                    //   or monotonic deadline grid after 4 consecutive sub-85% non-blocking `Present` returns
+                    //   (preventing 200+ FPS spin on 144 Hz monitors when composition `Present` doesn't block).
+                    // - Unfocused visible Lyrics & software-paced paths (`sync_interval == 0`): driven SOLELY
+                    //   by the monotonic high-res waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`).
+                    let resolved_hz = pacing.1;
+                    let wait_ns = vsync_pacer.compute_wait_ns(
+                        pacing,
+                        Instant::now(),
+                        frame_start,
+                        win_compat::compositor_vblank_clock(),
+                        crate::plugins::clock_shm::query_qpc(),
+                        monitor_hz,
+                    );
 
                     if wait_ns >= 250_000 {
                         if let Some(th) = hr_timer {
@@ -5004,8 +5081,7 @@ mod win_app {
                         }
                     }
                 } else {
-                    next_sw_deadline = None;
-                    fast_vsync_streak = 0;
+                    vsync_pacer.reset();
                     // === IDLE / SILENT STATE: Monitor-paced non-blocking present if dirty (prevents 300-1000Hz
                     //     paused mouse-move Present(0, 0) GPU storms!), then block in kernel `GetMessageW` (0.00% CPU/GPU!) ===
                     let (should_draw, idle_mon_hz) = if is_minimized {
@@ -5306,6 +5382,7 @@ mod tray_tests {
             WM_APP_SYNC_WINDOW_THEME,
             WM_APP_SYNC_GLOBAL_HOTKEYS,
             crate::app_ui::WM_APP_SETTINGS_WINDOW,
+            crate::app_ui::WM_APP_PERF_MONITOR_CMD,
             WM_APP_GLOBAL_HOTKEY_FALLBACK,
             WM_APP_DESKTOP_LYRICS_CMD,
             WM_APP_AUDIO_WAKE,
@@ -5844,5 +5921,69 @@ mod frame_pacing_tests {
         assert_eq!(min_frame_wait_ns(Duration::from_millis(2), 100), 8_000_000);
         assert_eq!(min_frame_wait_ns(Duration::from_millis(16), 144), 0);
         assert_eq!(min_frame_wait_ns(Duration::from_secs(3600), 60), 0);
+    }
+
+    #[test]
+    fn vsync_pacer_caps_nonblocking_144hz_and_avoids_false_triggers() {
+        use super::VsyncPacer;
+        let t0 = std::time::Instant::now();
+        let period_144 = 10_000_000 / 144;
+        let clock_144 = VblankClock {
+            vblank: 1_000_000,
+            period: period_144,
+            ticks_per_sec: 10_000_000,
+        };
+
+        // 1. Non-blocking Present(1, 0) returning in 4.2 ms (previously bypassed 45% check -> 238 FPS!)
+        let mut p = VsyncPacer::default();
+        let mut waits = Vec::new();
+        for i in 0..8 {
+            let fs = t0 + Duration::from_millis(i * 10);
+            let now = fs + Duration::from_micros(4_200);
+            waits.push(p.compute_wait_ns((1, 144, None), now, fs, Some(clock_144), 1_000_000 + 42_000, 144));
+        }
+        assert_eq!(&waits[..3], &[0, 0, 0], "waits for 4 consecutive fast frames");
+        assert!(p.is_sw_fallback_active(), "4th 4.2ms frame at 144Hz must engage fallback");
+        assert!(waits[3] > 1_500_000 && waits[3] < 7_500_000, "wait_ns={}", waits[3]);
+
+        // Mismatched / VRR clock falls back to monotonic deadline grid (~2.74 ms remaining).
+        let mut p_vrr = VsyncPacer::default();
+        let mut last_wait = 0;
+        for i in 0..5 {
+            let fs = t0 + Duration::from_micros(i * 6_944);
+            let now = fs + Duration::from_micros(4_200);
+            last_wait = p_vrr.compute_wait_ns((1, 144, None), now, fs, None, 0, 144);
+        }
+        assert!(p_vrr.is_sw_fallback_active());
+        assert!(
+            (2_400_000..=3_100_000).contains(&last_wait),
+            "expected ~2.74ms wait at 144Hz after 4.2ms render, got {last_wait}"
+        );
+
+        // 2. Genuine blocking hardware VSync (~6.94 ms with occasional 5.5 ms catch-up) never triggers.
+        let mut p_hw = VsyncPacer::default();
+        for d_us in [6_944u64, 7_050, 5_500, 5_500, 6_944, 6_944, 5_500, 6_944] {
+            let now = t0 + Duration::from_micros(d_us);
+            assert_eq!(p_hw.compute_wait_ns((1, 144, None), now, t0, Some(clock_144), 1_000_000, 144), 0);
+        }
+        assert!(!p_hw.is_sw_fallback_active());
+
+        // 3. Adaptive 60/72 on 144 Hz (sync=2, hz=72) with non-blocking 6.94 ms Present engages & paces to 72 Hz.
+        let mut p_72 = VsyncPacer::default();
+        let mut w72 = 0;
+        for i in 0..5 {
+            let fs = t0 + Duration::from_micros(i * 13_888);
+            let now = fs + Duration::from_micros(6_944);
+            w72 = p_72.compute_wait_ns((2, 72, Some(13_888_888)), now, fs, None, 0, 144);
+        }
+        assert!(p_72.is_sw_fallback_active());
+        assert!((6_500_000..=7_300_000).contains(&w72), "expected ~6.94ms wait at 72Hz, got {w72}");
+
+        // 4. Disengages cleanly after 2 consecutive blocking (>=95%) frames.
+        for _ in 0..2 {
+            let now = t0 + Duration::from_micros(13_600);
+            assert_eq!(p_72.compute_wait_ns((2, 72, Some(13_888_888)), now, t0, None, 0, 144), 0);
+        }
+        assert!(!p_72.is_sw_fallback_active());
     }
 }

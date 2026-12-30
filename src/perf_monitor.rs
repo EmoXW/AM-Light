@@ -69,6 +69,8 @@ pub struct PerfMonitorSnapshot {
     /// Index of the oldest slot (`(head + i) % HISTORY_LEN` yields chronological order).
     pub head: usize,
     pub len: usize,
+    /// Monotonic counter bumped whenever a new sample is pushed.
+    pub seq: u64,
     pub latest: PerfSample,
     pub peak_frame_ms: f32,
     pub peak_cpu_gpu_pct: f32,
@@ -83,6 +85,7 @@ impl Default for PerfMonitorSnapshot {
             samples: [PerfSample::default(); HISTORY_LEN],
             head: 0,
             len: 0,
+            seq: 0,
             latest: PerfSample::default(),
             peak_frame_ms: 16.7,
             peak_cpu_gpu_pct: 0.0,
@@ -97,6 +100,7 @@ struct RingBuffer {
     samples: [PerfSample; HISTORY_LEN],
     head: usize,
     len: usize,
+    seq: u64,
 }
 
 impl Default for RingBuffer {
@@ -105,6 +109,7 @@ impl Default for RingBuffer {
             samples: [PerfSample::default(); HISTORY_LEN],
             head: 0,
             len: 0,
+            seq: 0,
         }
     }
 }
@@ -119,6 +124,7 @@ impl RingBuffer {
             self.samples[self.head] = sample;
             self.head = (self.head + 1) % HISTORY_LEN;
         }
+        self.seq = self.seq.wrapping_add(1);
     }
 
     fn snapshot(&self) -> PerfMonitorSnapshot {
@@ -126,6 +132,7 @@ impl RingBuffer {
             samples: self.samples,
             head: self.head,
             len: self.len,
+            seq: self.seq,
             ..Default::default()
         };
         if self.len > 0 {

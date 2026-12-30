@@ -53,6 +53,10 @@ impl AppUi {
         crate::audio_viz::set_kiai_detector_mode(settings.kiai_detector_mode);
         crate::audio_viz::set_kiai_sensitivity(settings.kiai_sensitivity);
 
+        let mut perf_window = crate::perf_window::PerfWindowBridge::default();
+        if settings.perf_monitor_overlay_enabled && wake_hwnd != 0 {
+            perf_window.set_visible(wake_hwnd, true, settings.language);
+        }
         crate::perf_monitor::set_enabled(settings.perf_monitor_overlay_enabled && wake_hwnd != 0);
         let mut lyrics_view = LyricsViewState::default();
         lyrics_view.music_free_blur = settings.lyrics_free_blur;
@@ -447,6 +451,7 @@ impl AppUi {
             latest_viz_snap: LiveVisualizerSnapshot::default(),
             lyrics_view,
             desktop_lyrics: crate::desktop_lyrics::DesktopLyricsBridge::default(),
+            perf_window,
             current_lyrics_key: String::new(),
             current_lyrics: None,
             current_lyrics_rev: 0,
@@ -1431,6 +1436,7 @@ impl AppUi {
         }
         local_media::stop_watcher();
         self.ui_layout.stop_watching();
+        self.perf_window.shutdown();
         self.unmount_lyrics_webview();
         crate::plugins::bridge::shutdown_rpc_plugins();
         crate::plugins::companion_gateway::stop();
@@ -3252,7 +3258,6 @@ impl AppUi {
         self.settings.lyrics_aurora_pipeline.hash(&mut h);
         self.settings.lyrics_backdrop_style.hash(&mut h);
         self.settings.lyrics_audiolink_enabled.hash(&mut h);
-        self.settings.perf_monitor_overlay_enabled.hash(&mut h);
         self.search_focused.hash(&mut h);
         self.search_query.hash(&mut h);
         self.search_cursor.hash(&mut h);
@@ -5598,16 +5603,15 @@ impl AppUi {
 
     /// Returns `(dxgi_sync_interval, resolved_hz, software_interval_ns)` for the current active page,
     /// monitor refresh rate, window focus state, and independent Visualizer/Lyrics settings.
+    pub fn sync_perf_monitor_window(&mut self) {
+        let on = self.settings.perf_monitor_overlay_enabled;
+        crate::perf_monitor::set_enabled(on && self.wake_hwnd != 0);
+        self.perf_window
+            .set_visible(self.wake_hwnd, on, self.settings.language);
+    }
+
     pub fn effective_frame_pacing(&self) -> (u32, u32, Option<u64>) {
         let pacing = self.page_frame_pacing();
-        let pacing = if self.settings.perf_monitor_overlay_enabled
-            && !self.is_window_minimized
-            && pacing.1 < 15
-        {
-            (0, 15, Some(66_666_666))
-        } else {
-            pacing
-        };
         if pacing.1 < 12 && self.tooltip.wake_ms().is_some() {
             // The slowest rates would show the label of a button late.
             return (0, 12, Some(83_000_000));
