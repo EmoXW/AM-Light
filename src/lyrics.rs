@@ -940,6 +940,8 @@ pub struct LineAnimState {
     pub bg_syllable_lifts: Vec<Spring1D>,
     pub char_lifts: Vec<Spring1D>,
     pub bg_char_lifts: Vec<Spring1D>,
+    pub blossom: crate::lyrics_blossom::BlossomLineState,
+    blossom_seen_seek_seq: u64,
     pub has_active_lifts: bool,
     pub measured_height: f32,
     /// Per-line monotonic playhead high-water mark (`< 0.80s` non-seek anti-jitter clamp)
@@ -969,6 +971,8 @@ impl LineAnimState {
             bg_syllable_lifts: vec![Spring1D::syllable_lift(0.0); bg_syllable_count],
             char_lifts: vec![Spring1D::char_lift(0.0); char_count],
             bg_char_lifts: vec![Spring1D::char_lift(0.0); bg_char_count],
+            blossom: crate::lyrics_blossom::BlossomLineState::default(),
+            blossom_seen_seek_seq: 0,
             has_active_lifts: false,
             measured_height: 64.0,
             max_word_t: -1.0,
@@ -1073,6 +1077,8 @@ pub struct LyricsAnimator {
     pub latin_by_word: bool,
     /// Vertical lift distance multiplier (`0.40` = Small, `0.70` = Medium, `1.00` = Large / current max).
     pub lift_distance_scale: f32,
+    /// LyricsBlossom closed-form analytic spring motion config mirrored from `AppSettings`.
+    pub blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig,
     /// Lines take their place at once instead of gliding there.
     pub reduce_motion: bool,
     /// Lyrics without timing: evenly lit, and they stay where the user scrolled them.
@@ -1115,6 +1121,7 @@ impl Default for LyricsAnimator {
             hovered_line: None,
             latin_by_word: true,
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
+            blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig::default(),
             reduce_motion: false,
             plain_text: false,
             column_fade: 1.0,
@@ -1454,6 +1461,7 @@ impl LyricsAnimator {
                     || !s.hover_blend.is_settled_norm()
                     || s.char_lifts.iter().any(|l| !l.is_settled_norm())
                     || s.bg_char_lifts.iter().any(|l| !l.is_settled_norm())
+                    || s.blossom.is_animating()
             })
     }
 
@@ -1504,6 +1512,7 @@ impl LyricsAnimator {
             for st in &mut self.line_states {
                 st.max_word_t = -1.0;
             }
+            self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
             self.last_playhead_sec = playhead_sec;
         } else if self.last_playhead_sec < 0.0 || playhead_sec > self.last_playhead_sec {
             self.last_playhead_sec = playhead_sec;
@@ -2092,6 +2101,22 @@ impl LyricsAnimator {
                 }
 
                 st.has_active_lifts = any_lift_active;
+            }
+
+            // Step LyricsBlossom analytic spring state (per-word/per-char lift, scale, spread, echo).
+            if self.blossom_cfg.enabled && !self.reduce_motion {
+                let main_units = line.units_for_mode(self.latin_by_word);
+                let bg_units = line.bg_units_for_mode(self.latin_by_word);
+                st.blossom.ensure_synced(main_units, bg_units, self.latin_by_word);
+                let is_past = playhead_sec > line.vocal_end_sec();
+                if st.blossom_seen_seek_seq != self.clamp_reset_seq || !self.layout_initialized {
+                    st.blossom.sync_for_seek(t_word, is_sel, is_past, self.blossom_cfg);
+                    st.blossom_seen_seek_seq = self.clamp_reset_seq;
+                } else {
+                    st.blossom.update(t_word, dt_clean as f64, is_sel, self.blossom_cfg);
+                }
+            } else if st.blossom.is_animating() {
+                st.blossom.clear();
             }
         }
 

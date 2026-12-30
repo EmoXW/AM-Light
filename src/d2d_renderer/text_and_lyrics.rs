@@ -2606,6 +2606,134 @@ impl D2DRenderer {
         }
     }
 
+    /// Draws a shaped glyph span clipped by a continuous line-wide linear gradient `(grad_x0 -> grad_x1)`.
+    /// Fast-paths solid brushes when the span lies completely behind or ahead of the feather band.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glyph_span_linear_sweep(
+        &self,
+        run: &lyrics_glyphs::ShapedGlyphRun,
+        glyph_range: std::ops::Range<usize>,
+        origin_x: f32,
+        origin_y: f32,
+        grad_x0: f32,
+        grad_x1: f32,
+        sung_color: Color,
+        upcoming_color: Color,
+    ) {
+        if glyph_range.is_empty() {
+            return;
+        }
+        let (lx0, lx1) = run.span_x_bounds(&glyph_range);
+        let span_l = origin_x + lx0;
+        let span_r = origin_x + lx1;
+        let is_rtl = grad_x0 > grad_x1;
+        if !is_rtl {
+            if span_r <= grad_x0 {
+                self.draw_glyph_span_solid(run, glyph_range, origin_x, origin_y, sung_color);
+                return;
+            }
+            if span_l >= grad_x1 {
+                self.draw_glyph_span_solid(run, glyph_range, origin_x, origin_y, upcoming_color);
+                return;
+            }
+        } else {
+            if span_l >= grad_x0 {
+                self.draw_glyph_span_solid(run, glyph_range, origin_x, origin_y, sung_color);
+                return;
+            }
+            if span_r <= grad_x1 {
+                self.draw_glyph_span_solid(run, glyph_range, origin_x, origin_y, upcoming_color);
+                return;
+            }
+        }
+        let end_x = if (grad_x1 - grad_x0).abs() < 0.5 {
+            grad_x0 + if is_rtl { -0.5 } else { 0.5 }
+        } else {
+            grad_x1
+        };
+        if let Some(grad) = self.get_or_create_linear_grad_2stop(
+            grad_x0,
+            0.0,
+            end_x,
+            0.0,
+            sung_color,
+            upcoming_color,
+        ) {
+            let rt: &ID2D1RenderTarget = &self.dc;
+            let brush: &windows::Win32::Graphics::Direct2D::ID2D1Brush = &grad;
+            lyrics_glyphs::draw_glyph_span(rt, run, glyph_range, (origin_x, origin_y), brush);
+        }
+    }
+
+    /// Draws lit-only white glow emission along a continuous line-wide linear gradient `(grad_x0 -> grad_x1)`
+    /// fading from `glow_alpha` to exact `0.0` so unlit characters never acquire hazy bloom.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glyph_span_lit_glow_linear(
+        &self,
+        run: &lyrics_glyphs::ShapedGlyphRun,
+        glyph_range: std::ops::Range<usize>,
+        origin_x: f32,
+        origin_y: f32,
+        grad_x0: f32,
+        grad_x1: f32,
+        glow_alpha: f32,
+    ) {
+        let ga = glow_alpha.clamp(0.0, 1.0);
+        if glyph_range.is_empty() || ga <= 0.004 {
+            return;
+        }
+        let (lx0, lx1) = run.span_x_bounds(&glyph_range);
+        let span_l = origin_x + lx0;
+        let span_r = origin_x + lx1;
+        let is_rtl = grad_x0 > grad_x1;
+        if !is_rtl {
+            if span_l >= grad_x1 {
+                return;
+            }
+            if span_r <= grad_x0 {
+                self.draw_glyph_span_solid(
+                    run,
+                    glyph_range,
+                    origin_x,
+                    origin_y,
+                    Color::rgba(255, 255, 255, ga),
+                );
+                return;
+            }
+        } else {
+            if span_r <= grad_x1 {
+                return;
+            }
+            if span_l >= grad_x0 {
+                self.draw_glyph_span_solid(
+                    run,
+                    glyph_range,
+                    origin_x,
+                    origin_y,
+                    Color::rgba(255, 255, 255, ga),
+                );
+                return;
+            }
+        }
+        let end_x = if (grad_x1 - grad_x0).abs() < 0.5 {
+            grad_x0 + if is_rtl { -0.5 } else { 0.5 }
+        } else {
+            grad_x1
+        };
+        if let Some(grad) = self.get_or_create_linear_grad_2stop(
+            grad_x0,
+            0.0,
+            end_x,
+            0.0,
+            Color::rgba(255, 255, 255, ga),
+            Color::rgba(255, 255, 255, 0.0),
+        ) {
+            let rt: &ID2D1RenderTarget = &self.dc;
+            let brush: &windows::Win32::Graphics::Direct2D::ID2D1Brush = &grad;
+            lyrics_glyphs::draw_glyph_span(rt, run, glyph_range, (origin_x, origin_y), brush);
+        }
+    }
+
     /// Pushes an `ID2D1Layer` with a cached smooth cubic vertical alpha-gradient mask
     /// (`0 -> 1 -> 1 -> 0`) covering the full `rect`.
     pub fn push_vertical_fade_layer(
@@ -3840,8 +3968,8 @@ impl D2DRenderer {
         };
         let outer_sig = outer_sigma.clamp(4.5, 22.0) * scale;
         let inner_sig = inner_sigma.clamp(2.4, 8.5) * scale;
-        let oa = outer_alpha.clamp(0.0, 0.48);
-        let ia = inner_alpha.clamp(0.0, 0.36);
+        let oa = outer_alpha.clamp(0.0, 0.88);
+        let ia = inner_alpha.clamp(0.0, 0.68);
 
         // Note: Direct2D `CLSID_D2D1ColorMatrix` defaults to `D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED`,
         // which un-premultiplies RGB, multiplies by the 5x4 matrix, and re-premultiplies by the new A.

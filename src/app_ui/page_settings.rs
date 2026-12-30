@@ -5147,6 +5147,94 @@ impl AppUi {
         cw: f32,
         view_h: f32,
     ) -> f32 {
+        let header = "灵动上浮与高光";
+        let blossom_on = self.settings.lyrics_blossom_motion;
+        let bh = ROW_H + if blossom_on { 54.0 * 3.0 + ROW_H } else { 0.0 };
+        if on_screen(y, group_height(header, bh, 0.0), view_h) {
+            let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, bh), cw);
+            self.draw_settings_toggle_row(
+                r,
+                next(ROW_H),
+                RowKind::First,
+                SettingsToggleId::LyricsBlossomMotion,
+                "启用 Blossom 动效",
+                "",
+                blossom_on,
+                UiAction::ToggleLyricsBlossomMotion,
+            );
+            if blossom_on {
+                let lift_lv = self
+                    .settings
+                    .lyrics_blossom_lift_level
+                    .min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX);
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "上浮档位",
+                    320.0,
+                    [
+                        ("2dp", 0u8),
+                        ("3dp", 1),
+                        ("4dp", 2),
+                        ("5dp", 3),
+                        ("6dp", 4),
+                    ]
+                    .map(|(label, v)| (label, lift_lv == v, UiAction::SetLyricsBlossomLiftLevel(v))),
+                );
+                let emph_ver = self.settings.lyrics_blossom_emphasis_version;
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "强调上浮版本",
+                    280.0,
+                    [
+                        ("v0 基础", crate::lyrics_blossom::BlossomEmphasisVersion::V0),
+                        (
+                            "v1 叠加高潮",
+                            crate::lyrics_blossom::BlossomEmphasisVersion::V1,
+                        ),
+                    ]
+                    .map(|(label, v)| {
+                        (
+                            label,
+                            emph_ver == v,
+                            UiAction::SetLyricsBlossomEmphasisVersion(v),
+                        )
+                    }),
+                );
+                let glow_boost =
+                    crate::lyrics_blossom::clamp_glow_boost(self.settings.lyrics_blossom_glow_boost);
+                self.draw_settings_slider_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    "高光强度",
+                    &format!("{glow_boost:.1}×"),
+                    glow_boost / crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MAX,
+                    matches!(self.active_drag, Some(ActiveDrag::LyricsBlossomGlowBoost(_))),
+                    None,
+                    UiAction::ScrubLyricsBlossomGlowBoost,
+                );
+                let echo_mode = self.settings.lyrics_blossom_echo_mode;
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "80 帧运动残影",
+                    260.0,
+                    [
+                        ("自动", crate::lyrics_blossom::BlossomEchoMode::Auto),
+                        ("强制", crate::lyrics_blossom::BlossomEchoMode::Force),
+                        ("关闭", crate::lyrics_blossom::BlossomEchoMode::Off),
+                    ]
+                    .map(|(label, v)| (label, echo_mode == v, UiAction::SetLyricsBlossomEchoMode(v))),
+                );
+            }
+        }
+        y += group_height(header, bh, 0.0);
+
         let header = "强调";
         let auto = self.settings.lyrics_auto_emphasis;
         let h = ROW_H * 2.0 + if auto { DEP_H } else { 0.0 } + 54.0;

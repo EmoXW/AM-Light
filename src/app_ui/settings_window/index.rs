@@ -77,6 +77,7 @@ const BG_ANY: &[Need] = &[Only("不适用于默认背景", |ui| {
     ui.settings.custom_bg_mode != CustomBgMode::Default
 })];
 const AUTO_EMPHASIS: &[Need] = &[On("自动强调歌词", |ui| ui.settings.lyrics_auto_emphasis)];
+const BLOSSOM_MOTION: &[Need] = &[On("启用 Blossom 动效", |ui| ui.settings.lyrics_blossom_motion)];
 const AURORA_ONLY: &[Need] = &[Only("仅在封面流光背景时可用", |ui| {
     ui.settings.lyrics_backdrop_style == d2d_renderer::LyricsBackdropStyle::ArtworkAurora
 })];
@@ -275,6 +276,11 @@ index! {
     }
     Lyrics (Motion) => {
         "动效", "歌词动画 动效与刷新率",
+        "启用 Blossom 动效", "LyricsBlossom 解析弹簧 上浮 高光 残影" => ToggleLyricsBlossomMotion,
+        "上浮档位", "LyricsBlossom 歌词上浮 2dp 3dp 4dp 5dp 6dp" [BLOSSOM_MOTION] => SetLyricsBlossomLiftLevel(_),
+        "强调上浮版本", "LyricsBlossom v0 v1 强调上浮 叠加高潮" [BLOSSOM_MOTION] => SetLyricsBlossomEmphasisVersion(_),
+        "高光强度", "LyricsBlossom HDR+ 外发光 高光强度" [BLOSSOM_MOTION] => ScrubLyricsBlossomGlowBoost(_),
+        "80 帧运动残影", "LyricsBlossom 残影 echo 环形缓冲" [BLOSSOM_MOTION] => SetLyricsBlossomEchoMode(_),
         "标注强调的效果", "歌词标注强调效果 发光 放大 浮动 飘动" => ToggleLyricsEmphasisFx { auto_detected: false, .. },
         "自动强调歌词", "自动检测歌词强调 长音" => ToggleLyricsAutoEmphasis,
         "自动强调的效果", "自动检测强调效果 发光 放大 浮动 飘动" [AUTO_EMPHASIS] => ToggleLyricsEmphasisFx { auto_detected: true, .. },

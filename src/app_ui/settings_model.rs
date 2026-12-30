@@ -424,6 +424,14 @@ pub(in crate::app_ui) fn default_desktop_lyrics_font_weight() -> u16 {
     crate::desktop_lyrics::FONT_WEIGHT_DEFAULT
 }
 
+pub(in crate::app_ui) fn default_lyrics_blossom_lift_level() -> u8 {
+    crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_DEFAULT
+}
+
+pub(in crate::app_ui) fn default_lyrics_blossom_glow_boost() -> f32 {
+    crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_DEFAULT
+}
+
 /// Modifier bitflags matching Win32 `RegisterHotKey` (`MOD_ALT`, `MOD_CONTROL`, `MOD_SHIFT`, `MOD_WIN`).
 pub const HOTKEY_MOD_ALT: u32 = 0x0001;
 pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
@@ -1157,6 +1165,16 @@ pub struct AppSettings {
     #[serde(default)]
     pub lyrics_lift_distance: LyricsLiftDistance,
     #[serde(default = "default_true")]
+    pub lyrics_blossom_motion: bool,
+    #[serde(default = "default_lyrics_blossom_lift_level")]
+    pub lyrics_blossom_lift_level: u8,
+    #[serde(default)]
+    pub lyrics_blossom_emphasis_version: crate::lyrics_blossom::BlossomEmphasisVersion,
+    #[serde(default = "default_lyrics_blossom_glow_boost")]
+    pub lyrics_blossom_glow_boost: f32,
+    #[serde(default)]
+    pub lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode,
+    #[serde(default = "default_true")]
     pub lyrics_frontier_wave: bool,
     #[serde(default = "default_true")]
     pub lyrics_cjk_wave_shear: bool,
@@ -1572,6 +1590,11 @@ impl<'de> serde::Deserialize<'de> for AppSettings {
             crate::desktop_lyrics::clamp_glow_intensity(s.desktop_lyrics_glow_intensity);
         s.desktop_lyrics_font_weight =
             crate::desktop_lyrics::clamp_font_weight(s.desktop_lyrics_font_weight);
+        s.lyrics_blossom_lift_level = s
+            .lyrics_blossom_lift_level
+            .min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX);
+        s.lyrics_blossom_glow_boost =
+            crate::lyrics_blossom::clamp_glow_boost(s.lyrics_blossom_glow_boost);
         s.lyrics_font_style = s.lyrics_font_style.normalized();
         Ok(s)
     }
@@ -1661,6 +1684,11 @@ impl Default for AppSettings {
             lyrics_latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
             lyrics_offsets: Vec::new(),
             lyrics_lift_distance: LyricsLiftDistance::Large,
+            lyrics_blossom_motion: true,
+            lyrics_blossom_lift_level: default_lyrics_blossom_lift_level(),
+            lyrics_blossom_emphasis_version: crate::lyrics_blossom::BlossomEmphasisVersion::V1,
+            lyrics_blossom_glow_boost: default_lyrics_blossom_glow_boost(),
+            lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode::Auto,
             lyrics_frontier_wave: true,
             lyrics_cjk_wave_shear: true,
             lyrics_end_hold_glow: true,
@@ -2014,6 +2042,19 @@ impl AppSettings {
         meta: crate::plugins::theme_and_presets::LyricsPresetMeta,
     ) -> crate::plugins::theme_and_presets::AmLyricsPreset {
         crate::plugins::theme_and_presets::export_lyrics_preset(self, meta)
+    }
+
+    #[inline]
+    pub fn blossom_motion_config(&self) -> crate::lyrics_blossom::BlossomMotionConfig {
+        crate::lyrics_blossom::BlossomMotionConfig {
+            enabled: self.lyrics_blossom_motion,
+            lift_level: self
+                .lyrics_blossom_lift_level
+                .min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX),
+            emphasis_version: self.lyrics_blossom_emphasis_version,
+            glow_boost: crate::lyrics_blossom::clamp_glow_boost(self.lyrics_blossom_glow_boost),
+            echo_mode: self.lyrics_blossom_echo_mode,
+        }
     }
 
     #[inline]

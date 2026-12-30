@@ -161,6 +161,7 @@ fn everything_on(ui: &mut AppUi) {
     s.custom_bg_mode = CustomBgMode::SolidColor;
     s.custom_bg_gradient_enabled = true;
     s.lyrics_auto_emphasis = true;
+    s.lyrics_blossom_motion = true;
     s.lyrics_audio_quality_badge.enabled = true;
     s.lyrics_audio_quality_badge.show_icon = true;
     s.desktop_lyrics_enabled = true;

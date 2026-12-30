@@ -1593,6 +1593,11 @@ impl AppUi {
                     self.apply_drag_at(x, false);
                     return true;
                 }
+                UiAction::ScrubLyricsBlossomGlowBoost(bar_r) => {
+                    self.active_drag = Some(ActiveDrag::LyricsBlossomGlowBoost(bar_r));
+                    self.apply_drag_at(x, false);
+                    return true;
+                }
                 UiAction::ScrubVizCustomFps(bar_r) => {
                     self.active_drag = Some(ActiveDrag::VizCustomFps(bar_r));
                     self.apply_drag_at(x, false);
@@ -3146,6 +3151,18 @@ impl AppUi {
                 self.settings.desktop_lyrics_glow_intensity =
                     crate::desktop_lyrics::clamp_glow_intensity(snapped);
                 self.sync_desktop_lyrics();
+                if commit && self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            ActiveDrag::LyricsBlossomGlowBoost(bar) => {
+                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let val = (t * crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MAX * 10.0).round() / 10.0;
+                self.settings.lyrics_blossom_glow_boost =
+                    crate::lyrics_blossom::clamp_glow_boost(val);
+                let cfg = self.settings.blossom_motion_config();
+                self.lyrics_view.blossom_cfg = cfg;
+                self.lyrics_view.animator.blossom_cfg = cfg;
                 if commit && self.wake_hwnd != 0 {
                     self.save_settings();
                 }
