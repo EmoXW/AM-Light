@@ -244,11 +244,7 @@ pub async fn search_library(
         }
     }
 
-    for card in user_playlist_cards()
-        .iter()
-        .chain(snap.bundle.playlists.iter())
-        .chain(snap.bundle.folders.iter())
-    {
+    for card in user_playlist_cards().iter().chain(snap.bundle.playlists.iter()) {
         if card.title.to_lowercase().contains(&ql) || card.description.to_lowercase().contains(&ql) {
             if seen_playlists.insert(card.id.clone()) {
                 out.playlists.push(card.clone());

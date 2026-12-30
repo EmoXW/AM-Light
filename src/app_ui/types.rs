@@ -3426,7 +3426,9 @@ pub const PLAYLIST_CACHE_SCHEMA_VERSION: u32 = 4;
 
 /// Single source of truth for which sidebar / playlist cache `kind` values belong to a given
 /// `PlaybackBackend`. The six cacheable backends form an exact partition of all `kind` strings,
-/// while `ExternalSmtc` owns no sidebar playlists.
+/// while `ExternalSmtc` owns no sidebar playlists. For `PlaybackBackend::Local`, folder, album,
+/// and artist kinds are excluded so pre-v0.5.1 `playlists_cache_v1.json` entries containing
+/// `local-folder` / `webdav-folder` cards self-heal on load.
 pub fn is_sidebar_playlist_kind_for_backend(kind: &str, backend: PlaybackBackend) -> bool {
     match backend {
         PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
@@ -3452,9 +3454,7 @@ pub fn is_sidebar_playlist_kind_for_backend(kind: &str, backend: PlaybackBackend
         }
         PlaybackBackend::Spotify => kind.starts_with("sp-"),
         PlaybackBackend::Local => {
-            kind.starts_with("local-")
-                || kind.starts_with("webdav-")
-                || kind.starts_with("subsonic-")
+            matches!(kind, "local-playlist" | "subsonic-playlist")
         }
         PlaybackBackend::CustomSource => kind.starts_with("cs-"),
         PlaybackBackend::ExternalSmtc => false,
@@ -4052,5 +4052,54 @@ mod playlist_cache_lmd_tests {
         assert!(cache.sidebar_for(PlaybackBackend::Bilibili).is_empty());
         assert_eq!(cache.sidebar_for(PlaybackBackend::NetEase).len(), 1);
         assert_eq!(cache.sidebar_for(PlaybackBackend::AppleMusicNative).len(), 1);
+    }
+
+    #[test]
+    fn playlist_disk_cache_heals_legacy_local_folder_entries() {
+        let legacy_local_json = r#"{
+            "schema_version": 4,
+            "sidebar_by_backend": {
+                "local": [
+                    {"id": "pl-1", "kind": "local-playlist", "title": "M3U 歌单", "subtitle": "3 首", "description": "", "artwork_url": null, "badge": null},
+                    {"id": "sub-1", "kind": "subsonic-playlist", "title": "Navidrome 歌单", "subtitle": "5 首", "description": "", "artwork_url": null, "badge": null},
+                    {"id": "dir-1", "kind": "local-folder", "title": "专辑目录 A", "subtitle": "10 首", "description": "", "artwork_url": null, "badge": null},
+                    {"id": "wd-1", "kind": "webdav-folder", "title": "WebDAV 目录", "subtitle": "4 首", "description": "", "artwork_url": null, "badge": null}
+                ]
+            },
+            "details": {},
+            "last_sync_unix_sec": 300
+        }"#;
+        let mut cache: PlaylistDiskCache =
+            serde_json::from_str(legacy_local_json).expect("legacy local cache parses");
+
+        let healed = cache.sidebar_for(PlaybackBackend::Local);
+        assert_eq!(healed.len(), 2);
+        assert_eq!(healed[0].id, "pl-1");
+        assert_eq!(healed[1].id, "sub-1");
+
+        let mk_card = |id: &str, kind: &str, title: &str| MediaCardItem {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            title: title.to_string(),
+            subtitle: String::new(),
+            description: String::new(),
+            artwork_url: None,
+            badge: None,
+            track_input: None,
+        };
+        cache.upsert_sidebar_for(
+            PlaybackBackend::Local,
+            &[
+                mk_card("pl-2", "local-playlist", "用户歌单"),
+                mk_card("sub-2", "subsonic-playlist", "服务器歌单"),
+                mk_card("dir-2", "local-folder", "不应进入侧栏的目录"),
+                mk_card("wd-2", "webdav-folder", "不应进入侧栏的 WebDAV 目录"),
+            ],
+            301,
+        );
+        let saved = cache.sidebar_for(PlaybackBackend::Local);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].id, "pl-2");
+        assert_eq!(saved[1].id, "sub-2");
     }
 }

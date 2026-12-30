@@ -911,16 +911,6 @@ impl AppUi {
                         bundle.folders.into_iter().map(local_card_to_media_card).collect();
                     let playlists_raw: Vec<MediaCardItem> =
                         bundle.playlists.into_iter().map(local_card_to_media_card).collect();
-                    let mut pls_and_folders = playlists_raw.clone();
-                    let mut seen_pf: HashSet<(String, String)> = pls_and_folders
-                        .iter()
-                        .map(|c| (c.kind.clone(), c.id.clone()))
-                        .collect();
-                    for fc in &folders {
-                        if seen_pf.insert((fc.kind.clone(), fc.id.clone())) {
-                            pls_and_folders.push(fc.clone());
-                        }
-                    }
 
                     // Always update decoupled standalone Local Music collections regardless of active streaming backend!
                     self.local_songs = bundle.songs.clone();
@@ -929,7 +919,7 @@ impl AppUi {
                     self.local_albums = albums.clone();
                     self.local_artists = artists.clone();
                     self.local_folders = folders.clone();
-                    self.local_playlists = playlists_raw;
+                    self.local_playlists = playlists_raw.clone();
                     self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
 
                     if self.settings.playback_backend == PlaybackBackend::Local {
@@ -949,10 +939,10 @@ impl AppUi {
                         self.home_shelves = bundle.shelves;
                         self.browse_shelves = bundle.browse_shelves;
                         self.home_albums = albums.clone();
-                        self.home_playlists = pls_and_folders.clone();
+                        self.home_playlists = playlists_raw.clone();
                         self.home_songs = bundle.songs.clone();
                         self.lib_songs = bundle.songs;
-                        let local_sidebar: Vec<MediaCardItem> = pls_and_folders
+                        let local_sidebar: Vec<MediaCardItem> = playlists_raw
                             .iter()
                             .filter(|c| {
                                 is_sidebar_playlist_kind_for_backend(
@@ -972,7 +962,7 @@ impl AppUi {
 
                         self.lib_cards.insert("albums".to_string(), albums.clone());
                         self.lib_cards.insert("artists".to_string(), artists);
-                        self.lib_cards.insert("playlists".to_string(), pls_and_folders);
+                        self.lib_cards.insert("playlists".to_string(), playlists_raw);
                         self.lib_cards.insert(
                             "recent".to_string(),
                             if !albums.is_empty() { albums.clone() } else { folders.clone() },

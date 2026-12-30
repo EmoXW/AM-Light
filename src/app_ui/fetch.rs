@@ -3453,22 +3453,13 @@ impl AppUi {
                     let res = local_media::scan_and_fetch_home(&sources, manual)
                         .await
                         .map(|bundle| {
-                            let mut cards: Vec<MediaCardItem> = bundle
+                            let mut seen: HashSet<(String, String)> = HashSet::new();
+                            bundle
                                 .playlists
                                 .into_iter()
                                 .map(local_card_to_media_card)
-                                .collect();
-                            let mut seen: HashSet<(String, String)> = cards
-                                .iter()
-                                .map(|c| (c.kind.clone(), c.id.clone()))
-                                .collect();
-                            for f in bundle.folders {
-                                let mc = local_card_to_media_card(f);
-                                if seen.insert((mc.kind.clone(), mc.id.clone())) {
-                                    cards.push(mc);
-                                }
-                            }
-                            cards
+                                .filter(|c| seen.insert((c.kind.clone(), c.id.clone())))
+                                .collect::<Vec<MediaCardItem>>()
                         });
                     Self::send_sidebar_playlist_result(
                         &tx,

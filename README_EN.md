@@ -106,6 +106,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix floating Lyrics menu closing unexpectedly when toggling backdrop or display options.
 - Fix Lyrics shader backdrops not receiving live audio spectrum levels.
 - Fix 144 Hz monitors running above refresh rate when composition `Present` returns without blocking.
+- Fix Local / NAS backend merging local and WebDAV folder cards into sidebar, library, and search playlists.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.

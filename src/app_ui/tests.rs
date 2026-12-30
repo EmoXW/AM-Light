@@ -5384,14 +5384,20 @@ fn local_playlists_persist_per_backend_and_cache_scans_ignore_foreign_details() 
     };
     let _ = ui.tx.send(AsyncMsg::LocalHomeLoaded(bundle.clone()));
     ui.drain_messages(&mut renderer);
-    assert_eq!(ui.sidebar_playlists.len(), 2);
-    assert_eq!(ui.playlist_cache.sidebar_for(PlaybackBackend::Local).len(), 2);
+    assert_eq!(ui.sidebar_playlists.len(), 1);
+    assert_eq!(ui.sidebar_playlists[0].id, "local-pl-1");
+    assert_eq!(ui.playlist_cache.sidebar_for(PlaybackBackend::Local).len(), 1);
+    assert_eq!(ui.local_folders.len(), 1);
+    assert_eq!(ui.local_folders[0].id, "local-dir-1");
+    assert_eq!(ui.lib_cards.get("playlists").map(Vec::len), Some(1));
+    assert_eq!(ui.lib_cards.get("foryou").map(Vec::len), Some(1));
+    assert_eq!(ui.home_playlists.len(), 1);
 
     // Switching away and back restores Local playlists from Local's own disk partition.
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
     assert!(ui.sidebar_playlists.is_empty());
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::Local));
-    assert_eq!(ui.sidebar_playlists.len(), 2);
+    assert_eq!(ui.sidebar_playlists.len(), 1);
 
     // Removing the last local source clears live sidebar + Local cache and drops stale scans.
     ui.execute_action(UiAction::RemoveLocalSource("src-local-1".to_string()));

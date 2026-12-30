@@ -632,6 +632,94 @@ async fn test_local_folder_scan_search_detail_radio_and_stream() {
 }
 
 #[tokio::test]
+async fn test_nested_local_folders_stay_out_of_playlists_and_search_playlists() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "amlight_local_nested_folders_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(3)
+    ));
+    let alb_a = tmp_dir.join("ArtistOne").join("UniqueFolderAlpha");
+    let alb_b = tmp_dir.join("ArtistTwo").join("UniqueFolderBeta");
+    fs::create_dir_all(&alb_a).expect("create album dir a");
+    fs::create_dir_all(&alb_b).expect("create album dir b");
+
+    fs::write(
+        alb_a.join("01 - ArtistOne - SongA.wav"),
+        build_test_wav(44_100, 2, 16, 1),
+    )
+    .expect("write wav a");
+    fs::write(
+        alb_b.join("01 - ArtistTwo - SongB.wav"),
+        build_test_wav(44_100, 2, 16, 1),
+    )
+    .expect("write wav b");
+    fs::write(
+        alb_a.join("RealPlaylist.m3u8"),
+        "#EXTM3U\n01 - ArtistOne - SongA.wav\n",
+    )
+    .expect("write m3u8");
+
+    let src = LocalNasSource {
+        id: make_source_id(LocalSourceKind::LocalFolder, &tmp_dir.to_string_lossy()),
+        name: "NestedNAS".to_string(),
+        kind: LocalSourceKind::LocalFolder,
+        path_or_url: tmp_dir.to_string_lossy().to_string(),
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        recursive: true,
+    };
+
+    let bundle = scan_and_fetch_home(&[src.clone()], true)
+        .await
+        .expect("scan nested library");
+    assert_eq!(bundle.folders.len(), 2);
+    assert!(bundle.folders.iter().all(|c| c.kind == "local-folder"));
+    assert_eq!(bundle.playlists.len(), 1);
+    assert!(bundle.playlists.iter().all(|c| c.kind == "local-playlist"));
+
+    for folder in &bundle.folders {
+        let det = fetch_detail(&[src.clone()], "local-folder", &folder.id)
+            .await
+            .expect("folder detail remains accessible");
+        assert_eq!(det.tracks.len(), 1);
+    }
+
+    let sr_folder = search_library(&[src.clone()], "UniqueFolderAlpha")
+        .await
+        .expect("search by album folder name");
+    assert_eq!(sr_folder.songs.len(), 1);
+    assert!(
+        sr_folder
+            .playlists
+            .iter()
+            .all(|c| c.kind != "local-folder" && c.kind != "webdav-folder"),
+        "album folder name must not leak folder cards into search playlists: {:?}",
+        sr_folder.playlists
+    );
+
+    let sr_folder_beta = search_library(&[src.clone()], "UniqueFolderBeta")
+        .await
+        .expect("search by album folder name without playlist");
+    assert_eq!(sr_folder_beta.songs.len(), 1);
+    assert!(
+        sr_folder_beta.playlists.is_empty(),
+        "album folder without m3u8 must yield zero search playlists: {:?}",
+        sr_folder_beta.playlists
+    );
+
+    let sr_playlist = search_library(&[src], "RealPlaylist")
+        .await
+        .expect("search by real playlist name");
+    assert_eq!(sr_playlist.playlists.len(), 1);
+    assert_eq!(sr_playlist.playlists[0].kind, "local-playlist");
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
 async fn test_resolve_webdav_and_subsonic_streams() {
     let wd_src = LocalNasSource {
         id: make_source_id(LocalSourceKind::WebDav, "https://nas.local/dav/music"),
