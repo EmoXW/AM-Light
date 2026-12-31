@@ -2763,6 +2763,7 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
 
         // 1. Stale Apple Music messages must be dropped when active backend is Spotify
         let _ = ui.tx.send(AsyncMsg::HomeLoaded {
+            epoch: runtime_ctx::am_account_epoch(),
             albums: vec![MediaCardItem {
                 id: "am-alb-1".to_string(),
                 kind: "albums".to_string(),
@@ -5213,9 +5214,13 @@ fn am_sidebar_cache_refresh_and_auth_clears_isolate_other_backends() {
         "library-playlists",
         "AM 迁移新歌单",
     )];
+    let am_epoch_before = runtime_ctx::am_account_epoch();
     let _ = ui
         .tx
-        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards.clone()));
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed {
+            epoch: am_epoch_before,
+            cards: am_cards.clone(),
+        });
     ui.drain_messages(&mut renderer);
     assert_eq!(ui.sidebar_playlists.len(), 1);
     assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
@@ -5259,7 +5264,10 @@ fn am_sidebar_cache_refresh_and_auth_clears_isolate_other_backends() {
     // Late AmSidebarPlaylistsCacheRefreshed after ClearUserToken must be dropped.
     let _ = ui
         .tx
-        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards));
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed {
+            epoch: am_epoch_before,
+            cards: am_cards,
+        });
     ui.drain_messages(&mut renderer);
     assert!(ui
         .playlist_cache

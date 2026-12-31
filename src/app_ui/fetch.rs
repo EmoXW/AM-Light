@@ -397,7 +397,7 @@ impl AppUi {
         }
         self.lyrics_loading = true;
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let use_agent_lyrics = self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
             && self.settings.use_builtin_service
             && (self.playback_loading
@@ -721,11 +721,6 @@ impl AppUi {
                 let _ = tokio::task::spawn_blocking(|| am_agent::control("pause", None)).await;
             });
         }
-        if keep != PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
-            self.rt.spawn(async {
-                let _ = web_am_player::control("pause", None).await;
-            });
-        }
         if keep != PlaybackBackend::Spotify && spotify_player::is_active() {
             let sp_tok = non_empty_opt(&self.settings.spotify_token);
             self.rt.spawn(async move {
@@ -758,7 +753,6 @@ impl AppUi {
             spotify_player::set_shuffle(enabled);
         }
         am_agent::set_desired_shuffle(enabled);
-        web_am_player::set_desired_shuffle(enabled);
 
         if self.hybrid_queue_active
             && self.hybrid_queue.len() > 1
@@ -801,11 +795,6 @@ impl AppUi {
                         .await;
                     Self::post_ui_wake(hwnd);
                 });
-            } else if playing_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
-                self.rt.spawn(async move {
-                    let _ = web_am_player::set_shuffle(enabled).await;
-                    Self::post_ui_wake(hwnd);
-                });
             }
         }
         self.sync_smtc_publisher(false);
@@ -833,10 +822,6 @@ impl AppUi {
                         am_agent::set_repeat_mode(engine_mode)
                     })
                     .await;
-                });
-            } else if playing_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
-                self.rt.spawn(async move {
-                    let _ = web_am_player::set_repeat_mode(engine_mode).await;
                 });
             }
         }
@@ -892,7 +877,7 @@ impl AppUi {
         let playing_be = self.effective_playing_backend();
         let (be_tag, seq) = match playing_be {
             PlaybackBackend::AppleMusicNative => (0u8, am_agent::state_seq()),
-            PlaybackBackend::AppleMusicWeb => (1u8, web_am_player::state_seq()),
+            PlaybackBackend::AppleMusicWeb => (1u8, native_player::state_seq()),
             PlaybackBackend::NetEase => (2u8, native_player::state_seq()),
             PlaybackBackend::QQMusic => (3u8, native_player::state_seq()),
             PlaybackBackend::ExternalSmtc => (4u8, 0),
@@ -924,13 +909,13 @@ impl AppUi {
             }
             let playing_be = self.effective_playing_backend();
             match playing_be {
-                PlaybackBackend::NetEase
+                PlaybackBackend::AppleMusicWeb
+                | PlaybackBackend::NetEase
                 | PlaybackBackend::QQMusic
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::Local
                 | PlaybackBackend::Bilibili
                 | PlaybackBackend::CustomSource => native_player::get_queue_tracks(),
-                PlaybackBackend::AppleMusicWeb => web_am_player::get_queue_tracks(),
                 PlaybackBackend::Spotify => spotify_player::get_queue_tracks(),
                 PlaybackBackend::AppleMusicNative => am_agent::get_queue_tracks(),
                 PlaybackBackend::ExternalSmtc => Vec::new(),
@@ -1099,7 +1084,6 @@ impl AppUi {
                 || self.playback_loading
                 || am_agent::is_agent_active()
                 || native_player::is_active()
-                || web_am_player::is_active()
                 || spotify_player::is_active());
 
         let saved_vol = self.settings.playback_volume.clamp(0.0, 1.0);
@@ -1145,8 +1129,8 @@ impl AppUi {
         }
         am_agent::set_saved_volume(saved_vol);
         native_player::set_saved_volume(saved_vol);
-        web_am_player::set_saved_volume(saved_vol);
         spotify_player::set_saved_volume(saved_vol);
+        crate::web_am_player::set_saved_volume(saved_vol);
         if !keep_playing {
             if let SleepTimerMode::EndOfTrack { ref mut armed_track_key } = self.sleep_timer {
                 armed_track_key.clear();
@@ -1154,11 +1138,6 @@ impl AppUi {
             } else {
                 native_player::set_stop_after_current(false);
             }
-        }
-        if next == PlaybackBackend::AppleMusicWeb && web_am_player::get_status().running {
-            self.rt.spawn(async move {
-                let _ = web_am_player::control("volume", Some(saved_vol)).await;
-            });
         }
         if next == PlaybackBackend::Spotify && spotify_player::get_status().running {
             let sp_tok = non_empty_opt(&self.settings.spotify_token);
@@ -1237,8 +1216,7 @@ impl AppUi {
             native_player::set_repeat_mode(self.repeat_mode);
             spotify_player::set_repeat_mode(self.repeat_mode);
             am_agent::set_desired_repeat_mode(self.repeat_mode);
-            web_am_player::set_desired_repeat_mode(self.repeat_mode);
-        }
+            }
 
         // Clear catalog caches so pages cleanly reload with the new backend's content
         self.home_shelves.clear();
@@ -1384,6 +1362,11 @@ impl AppUi {
                 }
             }
             PlaybackBackend::AppleMusicWeb => {
+                if runtime_ctx::native_media_token().is_none()
+                    && native_am_login::has_stored_native_account()
+                {
+                    self.spawn_native_media_token_refresh();
+                }
                 self.web_am_status = web_am_player::get_status();
             }
             PlaybackBackend::Spotify => {
@@ -1393,6 +1376,11 @@ impl AppUi {
                 }
             }
             PlaybackBackend::AppleMusicNative => {
+                if runtime_ctx::native_media_token().is_none()
+                    && native_am_login::has_stored_native_account()
+                {
+                    self.spawn_native_media_token_refresh();
+                }
                 self.refresh_amp_compat_async(false);
             }
             _ => {}
@@ -2423,7 +2411,8 @@ impl AppUi {
         }
 
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
+        let account_epoch = runtime_ctx::am_account_epoch();
         let sf_ed = sf.clone();
         let utok_ed = utok.clone();
         let tx_home = tx.clone();
@@ -2433,7 +2422,10 @@ impl AppUi {
             if let Ok(shelves) =
                 am_api::fetch_home_editorial_shelves(&sf_ed, utok_ed.as_deref()).await
             {
-                let _ = tx_home.send(AsyncMsg::HomeShelvesLoaded(shelves));
+                let _ = tx_home.send(AsyncMsg::HomeShelvesLoaded {
+                    epoch: account_epoch,
+                    shelves,
+                });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -2446,7 +2438,10 @@ impl AppUi {
             if let Ok(bshelves) =
                 am_api::fetch_apple_music_discover_shelves(&sf_browse, utok_browse.as_deref()).await
             {
-                let _ = tx_browse.send(AsyncMsg::BrowseShelvesLoaded(bshelves));
+                let _ = tx_browse.send(AsyncMsg::BrowseShelvesLoaded {
+                    epoch: account_epoch,
+                    shelves: bshelves,
+                });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -2476,6 +2471,7 @@ impl AppUi {
                             })
                             .unwrap_or_default();
                         let _ = tx.send(AsyncMsg::HomeLoaded {
+                            epoch: account_epoch,
                             albums,
                             playlists,
                             songs,
@@ -2675,7 +2671,8 @@ impl AppUi {
         }
 
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
+        let account_epoch = runtime_ctx::am_account_epoch();
         let sf_api = sf.clone();
         let utok_api = utok.clone();
         let tx_api = tx.clone();
@@ -2683,7 +2680,10 @@ impl AppUi {
         self.rt.spawn(async move {
             let _guard = g_radio1;
             if let Ok(rshelves) = am_api::fetch_official_radio_shelves(&sf_api, utok_api).await {
-                let _ = tx_api.send(AsyncMsg::RadioShelvesLoaded(rshelves));
+                let _ = tx_api.send(AsyncMsg::RadioShelvesLoaded {
+                    epoch: account_epoch,
+                    shelves: rshelves,
+                });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -2696,7 +2696,10 @@ impl AppUi {
             if let Ok(json) = am_api::fetch_am_api(path, utok, None, Some(sf)).await {
                 let cards =
                     parse_media_cards_array(json.pointer("/results/playlists/data"), "playlists");
-                let _ = tx.send(AsyncMsg::RadioLoaded(cards));
+                let _ = tx.send(AsyncMsg::RadioLoaded {
+                    epoch: account_epoch,
+                    cards,
+                });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -3208,7 +3211,7 @@ impl AppUi {
         }
 
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let ne_ck = non_empty_opt(&self.settings.netease_cookie);
         let merge_netease = backend.is_apple_music();
         let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
@@ -3518,7 +3521,7 @@ impl AppUi {
             PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {}
         }
 
-        let Some(utok) = non_empty_opt(&self.settings.user_token) else {
+        let Some(utok) = self.am_user_token_opt() else {
             return;
         };
         let sf = self.settings.storefront.clone();

@@ -4,7 +4,6 @@ use am_light_lib::am_agent::{format_audio_traits_badge, parse_track_from_am_json
 use am_light_lib::am_api::{convert_to_musics_uri, extract_best_dev_token, normalize_user_token};
 use am_light_lib::app_ui::{AppSettings, AppUi, FpsCap};
 use am_light_lib::audio_viz::{build_blackman_harris_window, compute_fft_dbfs, compute_spectrum_32, estimate_cutoff_from_bins, parse_enhanced_hls_variants, parse_enhanced_hls_variants_with_endpoint, ForensicAccumulator};
-use am_light_lib::binaural_dsp::{BinauralConfig, BinauralEngine};
 use am_light_lib::bplist::{decode_bplist_hex, empty_dict_hex, encode_bplist_hex, PlistValue};
 use am_light_lib::downloads::{decode_file_url_to_path, parse_movpkg_boot_xml};
 use am_light_lib::lyrics::{parse_lrc_lyrics, parse_timestamp_str, parse_ttml_lyrics, parse_yrc_lyrics, LyricsAnimator, Spring1D};
@@ -110,7 +109,7 @@ fn test_compute_spectrum_32_and_forensic_fft_inspector() {
 }
 
 #[test]
-fn test_parse_movpkg_boot_xml_and_binaural_dsp() {
+fn test_parse_movpkg_boot_xml_and_dolby_binaural_init() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
     <HLSMoviePackage><Streams>
       <Stream ID="0-1145626-BBB" NetworkURL="https://aod.itunes.apple.com/P1_audio_en_gr1411_alac.m3u8">
@@ -127,17 +126,17 @@ fn test_parse_movpkg_boot_xml_and_binaural_dsp() {
     .expect("decoded path");
     assert!(p.to_string_lossy().contains("Apple Music Library.musiclibrary"));
 
-    let cfg = BinauralConfig::from_preset("apple_spatial", true, String::new(), String::new());
-    let mut eng = BinauralEngine::new(48_000, cfg);
-    let mut ir = vec![[0.0f32; 2]; 512];
-    ir[0] = [0.8, 0.0];
-    eng.process_stereo_block(&mut ir);
-    assert!(ir[0][0].abs() > 0.3);
+    // New OpenJOC-based Dolby binaural path replaces the removed virtual-cable engine.
+    am_light_lib::dolby_binaural::reset_dolby_head_orientation();
+    am_light_lib::dolby_binaural::set_dolby_head_orientation(30.0, 10.0);
+    let (yaw, pitch) = am_light_lib::dolby_binaural::dolby_head_orientation();
+    assert!((yaw - 30.0).abs() < 1.0e-4 && (pitch - 10.0).abs() < 1.0e-4);
+    am_light_lib::dolby_binaural::reset_dolby_head_orientation();
 }
 
 #[test]
 fn test_wasapi_waveformatextensible_packed_layout_and_float_detection() {
-    use am_light_lib::binaural_dsp::{
+    use am_light_lib::viz_support::{
         decode_wasapi_frame_to_stereo, encode_stereo_frame_to_wasapi,
         parse_wasapi_waveformat_bytes, PackedWaveFormatEx, PackedWaveFormatExtensible,
     };
@@ -885,30 +884,18 @@ fn test_tempo_tracker_comb_autocorr_bpm_accuracy() {
 }
 
 #[test]
-fn test_clock_fixes_fast_binaural_onset_soft_pll_alias_epoch_and_smtc() {
+fn test_clock_fixes_onset_soft_pll_alias_epoch_and_smtc() {
     use am_light_lib::am_agent::{
         current_play_cmd_epoch, dispatch_playback_event_plist, get_live_agent_playhead_ext,
         get_playback_state, state_seq, AgentTrackInput,
     };
     use am_light_lib::app_ui::AppUi;
-    use am_light_lib::binaural_dsp::fast_binaural_latency_sec;
     use am_light_lib::bplist::PlistValue;
     use am_light_lib::lyrics_view::{LyricsHitAction, LyricsViewState};
     use am_light_lib::smtc::SmtcState;
     use std::time::{Duration, Instant};
 
-    // 1. P0-1 & P2-1: Lock-free `fast_binaural_latency_sec()` (< 0.1 us/call, 0 COM, 0 locks)
-    //    and zero pause/resume jump in `LyricsViewState::synced_playhead_sec`!
-    let t_lat = Instant::now();
-    let mut lat_sum = 0.0f64;
-    for _ in 0..1000 {
-        lat_sum += fast_binaural_latency_sec();
-    }
-    let lat_total_us = t_lat.elapsed().as_secs_f64() * 1_000_000.0;
-    assert!(
-        lat_sum >= 0.0 && lat_total_us < 500.0,
-        "1000 calls to fast_binaural_latency_sec must take <500us (got {lat_total_us:.1}us)"
-    );
+    // 1. P0-1 & P2-1: zero pause/resume jump in `LyricsViewState::synced_playhead_sec`.
 
     let mut lv = LyricsViewState::default();
     lv.step(None, false, "test:pause_jump", 42.50, true, 0.0, None, 720.0, 0.016, false, true);
@@ -2169,7 +2156,7 @@ fn test_phase2_perf_network_audio_dsp_and_aux_storage() {
         SharedSpectrumAnalyzer,
     };
     use am_light_lib::backends::{ResolvedAudioStream, WebAmStatus};
-    use am_light_lib::binaural_dsp::{
+    use am_light_lib::dolby_binaural::{
         legacy_restore_marker_path_in_base, pop_restore_marker_in_base,
         restore_marker_path_in_base, save_restore_marker_in_base,
     };

@@ -1,5 +1,7 @@
 #![cfg(target_os = "windows")]
 
+use crate::web_am_player;
+
 use crate::am_agent::{
     self, format_artwork_template, format_audio_traits_badge, parse_track_from_am_json,
     AgentStatus, AgentTrackInput, AudioPrefs, CachedTrackMeta, PlaybackMismatchEvent,
@@ -16,7 +18,6 @@ use crate::backends::{
     PlatformReleaseSection, QQQuality, RepeatMode, ShelfMoreTarget, SpotifyQuality, WebAmStatus,
 };
 use crate::bilibili_api;
-use crate::binaural_dsp::{self, BinauralConfig, BinauralStatus};
 use crate::custom_bg::{self, CustomBgConfig, CustomBgMediaKind, CustomBgMode};
 use crate::d2d_renderer::{
     self, D2DRenderer, DerivedAlbumBackdrop, DirtyFramePlan, GlassBtnVariant,
@@ -56,7 +57,6 @@ use crate::theme::{
 };
 use crate::updater::{self, PendingUpdateManifest, PostUpdateSummary, ReleaseUpdateInfo};
 use crate::visualizers::{VizHitAction, VizStyle, VisualizerState};
-use crate::web_am_player;
 
 /// Custom Win32 message posted when toggling Minimal Mode so `wnd_proc` resizes to/from the square window.
 pub const WM_APP_SYNC_MINIMAL_WINDOW: u32 = 0x801B;
@@ -173,6 +173,7 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
         "local" | "am-pending" => PlaybackBackend::Local,
         "bilibili" => PlaybackBackend::Bilibili,
         "custom-source" => PlaybackBackend::CustomSource,
+        "web-am" => PlaybackBackend::AppleMusicWeb,
         _ => PlaybackBackend::NetEase,
     }
 }
@@ -181,7 +182,14 @@ pub fn native_tag_to_backend(tag: &str) -> PlaybackBackend {
 pub(in crate::app_ui) fn is_native_player_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "netease" | "qqmusic" | "kugou" | "local" | "am-pending" | "bilibili" | "custom-source"
+        "netease"
+            | "qqmusic"
+            | "kugou"
+            | "local"
+            | "am-pending"
+            | "bilibili"
+            | "custom-source"
+            | "web-am"
     )
 }
 
@@ -277,6 +285,7 @@ mod modals;
 mod motion;
 use motion::*;
 mod navigation;
+mod native_am_login;
 mod netease_inbox;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
@@ -555,7 +564,6 @@ pub struct AppUi {
     pub agent_status: AgentStatus,
     pub audio_prefs: AudioPrefs,
     pub devices: Vec<AudioOutputDevice>,
-    pub binaural: BinauralStatus,
     pub am_exclusive_status: crate::am_exclusive::ExclusiveStatusSnapshot,
     last_am_exclusive_rev: u64,
     /// Must stay `false` by default per requirement: "空间音频风味等的开关和设置默认隐藏"
@@ -662,6 +670,7 @@ pub struct AppUi {
     sleep_timer_gen: u64,
     sleep_timer_abort: Option<tokio::task::AbortHandle>,
     pub web_am_status: WebAmStatus,
+    pub(in crate::app_ui) native_am_login: native_am_login::NativeAmLoginUi,
     pub spotify_status: spotify_player::SpotifyWebStatus,
     pub spotify_account: Option<spotify_api::SpotifyAccountInfo>,
     pub spotify_token_box_focused: bool,
@@ -798,7 +807,6 @@ pub struct AppUi {
     pub post_resume_sync_until: Option<Instant>,
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     play_pause_lane: queue_control::CommandLane,
-    binaural_lane: queue_control::CommandLane,
     smtc_seek_pre_univ: i64,
     native_seek_wait_seq: u64,
     pub lyrics_fetched_with_dur: f64,
@@ -1125,8 +1133,8 @@ impl AppUi {
         }
         am_agent::set_saved_volume(v);
         native_player::set_saved_volume(v);
-        web_am_player::set_saved_volume(v);
         spotify_player::set_saved_volume(v);
+        crate::web_am_player::set_saved_volume(v);
         mark_volume_drag_guard(self.wake_hwnd);
         self.dispatch_volume_ipc(v, false);
         if commit && self.wake_hwnd != 0 {
@@ -1206,7 +1214,8 @@ impl AppUi {
                 let should_echo =
                     VOLUME_IPC_LATEST_ECHO.swap(false, std::sync::atomic::Ordering::AcqRel);
                 let res = match be {
-                    PlaybackBackend::NetEase
+                    PlaybackBackend::AppleMusicWeb
+                    | PlaybackBackend::NetEase
                     | PlaybackBackend::QQMusic
                     | PlaybackBackend::KuGou
                     | PlaybackBackend::Local
@@ -1218,9 +1227,6 @@ impl AppUi {
                         .await
                         .map_err(|e| e.to_string())
                         .and_then(|r| r)
-                    }
-                    PlaybackBackend::AppleMusicWeb => {
-                        web_am_player::control("volume", Some(target_v)).await
                     }
                     PlaybackBackend::Spotify => {
                         spotify_player::control("volume", Some(target_v), sp_tok.as_deref()).await

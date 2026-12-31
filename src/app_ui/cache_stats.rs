@@ -288,6 +288,68 @@ pub fn scan_all_platform_caches_blocking(mem: CacheMemCounts) -> CacheOverviewSn
     }
 }
 
+/// Deletes stream-cache files under `dir` while keeping active growing writers,
+/// the currently playing file (and sidecar), and fresh in-progress temp files.
+fn remove_stream_files_safely(dir: &Path) -> u64 {
+    let playing = crate::native_player::currently_playing_path();
+    let playing_meta = playing.as_ref().map(|p| p.with_extension("json"));
+    fn walk(
+        dir: &Path,
+        depth: u8,
+        freed: &mut u64,
+        playing: Option<&Path>,
+        playing_meta: Option<&Path>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_file() {
+                let growing_final = p.with_extension("m4a");
+                let active_growing = crate::am_native::store_playback::is_growing_path(&p)
+                    || crate::am_native::store_playback::is_growing_path(&growing_final);
+                let recent_temp = matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("part" | "tmp")
+                ) && meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age.as_secs() < 600);
+                if playing == Some(p.as_path())
+                    || playing_meta == Some(p.as_path())
+                    || active_growing
+                    || recent_temp
+                {
+                    continue;
+                }
+                if std::fs::remove_file(&p).is_ok() {
+                    *freed = freed.saturating_add(meta.len());
+                }
+            } else if meta.is_dir() && !meta.file_type().is_symlink() && depth < 8 {
+                walk(&p, depth + 1, freed, playing, playing_meta);
+                let _ = std::fs::remove_dir(&p);
+            }
+        }
+    }
+    let mut freed = 0u64;
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        walk(
+            dir,
+            1,
+            &mut freed,
+            playing.as_deref(),
+            playing_meta.as_deref(),
+        );
+    }
+    freed
+}
+
 /// Deletes the files [`scan_path_bytes_and_files`] counts under `dir`. Links are not followed.
 fn remove_files_in_dir(dir: &Path) -> u64 {
     fn walk(dir: &Path, depth: u8, freed: &mut u64) {
@@ -336,7 +398,9 @@ pub fn clear_platform_cache_blocking(category_id: &str) -> u64 {
         let _ = crate::spotify_player::clear_media_cache();
     }
     if all || category_id == "stream_platforms" {
-        freed = freed.saturating_add(remove_files_in_dir(&crate::paths::stream_cache_dir()));
+        // Protect active playback/writers by only deleting inactive files here;
+        // never cancel or stop the current playback.
+        freed = freed.saturating_add(remove_stream_files_safely(&crate::paths::stream_cache_dir()));
     }
     if all || category_id == "bilibili" {
         if let Some(dir) = bili_video_cache_dir() {

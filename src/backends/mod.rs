@@ -281,7 +281,7 @@ impl PlaybackBackend {
     pub fn description(self) -> &'static str {
         match self {
             Self::AppleMusicNative => "通过本机 Apple Music 播放，支持高解析度无损。",
-            Self::AppleMusicWeb => "不推荐。音质最高为 AAC 256 kbps，需要 Microsoft Edge 或 Chrome。",
+            Self::AppleMusicWeb => "纯 Rust 内置 Apple Music 引擎，支持应用内登录、无损与高解析度音频。",
             Self::NetEase => "播放网易云音乐，支持逐字歌词。",
             Self::QQMusic => "播放 QQ 音乐，登录后可用更高音质。",
             Self::KuGou => "播放酷狗音乐，支持逐字歌词。",
@@ -314,7 +314,8 @@ impl PlaybackBackend {
     pub fn uses_native_stream_player(self) -> bool {
         matches!(
             self,
-            Self::NetEase
+            Self::AppleMusicWeb
+                | Self::NetEase
                 | Self::QQMusic
                 | Self::KuGou
                 | Self::Local
@@ -2802,7 +2803,7 @@ mod tests {
         assert!(PlaybackBackend::Bilibili.uses_native_stream_player());
         assert!(PlaybackBackend::CustomSource.uses_native_stream_player());
         assert!(!PlaybackBackend::AppleMusicNative.uses_native_stream_player());
-        assert!(!PlaybackBackend::AppleMusicWeb.uses_native_stream_player());
+        assert!(PlaybackBackend::AppleMusicWeb.uses_native_stream_player());
         assert!(!PlaybackBackend::Spotify.uses_native_stream_player());
         assert!(!PlaybackBackend::ExternalSmtc.uses_native_stream_player());
 
@@ -2818,8 +2819,8 @@ mod tests {
             PlaybackBackend::AppleMusicWeb.display_name(),
             "Apple Music 网页版"
         );
-        assert!(PlaybackBackend::AppleMusicWeb.description().contains("不推荐"));
-        assert!(PlaybackBackend::AppleMusicWeb.description().contains("AAC 256 kbps"));
+        assert!(PlaybackBackend::AppleMusicWeb.description().contains("纯 Rust"));
+        assert!(PlaybackBackend::AppleMusicWeb.description().contains("高解析度音频"));
         assert_eq!(
             PlaybackBackend::Spotify.home_heading(),
             "Spotify · 主页"

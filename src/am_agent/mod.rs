@@ -800,6 +800,8 @@ pub async fn fetch_container_tracks_by_api(
     Ok(tracks)
 }
 
+/// Fetches a catalog/library/stations container's tracks without starting
+/// playback, then plays the list through the built-in AMPLibraryAgent path.
 pub async fn play_container_by_api(
     kind: String,
     id: String,

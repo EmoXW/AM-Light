@@ -298,10 +298,14 @@ impl AppUi {
             changed |= shown.is_none();
             match msg {
                 AsyncMsg::HomeLoaded {
+                    epoch,
                     albums,
                     playlists,
                     songs,
                 } => {
+                    if epoch != runtime_ctx::am_account_epoch() {
+                        continue;
+                    }
                     if self.settings.playback_backend.is_apple_music() {
                         self.home_albums = albums;
                         self.home_playlists = playlists;
@@ -313,7 +317,10 @@ impl AppUi {
                         );
                     }
                 }
-                AsyncMsg::RadioLoaded(cards) => {
+                AsyncMsg::RadioLoaded { epoch, cards } => {
+                    if epoch != runtime_ctx::am_account_epoch() {
+                        continue;
+                    }
                     if self.settings.playback_backend.is_apple_music() {
                         self.radio_cards = cards;
                         self.radio_cards_rev = self.radio_cards_rev.wrapping_add(1);
@@ -354,8 +361,10 @@ impl AppUi {
                     }
                     Err(e) => self.set_banner(format!("无法导出歌词预设：{e}"), true),
                 },
-                AsyncMsg::HomeShelvesLoaded(shelves) => {
-                    if self.settings.playback_backend.is_apple_music() {
+                AsyncMsg::HomeShelvesLoaded { epoch, shelves } => {
+                    if self.settings.playback_backend.is_apple_music()
+                        && epoch == runtime_ctx::am_account_epoch()
+                    {
                         self.home_sections = shelves
                             .iter()
                             .cloned()
@@ -369,8 +378,10 @@ impl AppUi {
                         );
                     }
                 }
-                AsyncMsg::BrowseShelvesLoaded(shelves) => {
-                    if self.settings.playback_backend.is_apple_music() {
+                AsyncMsg::BrowseShelvesLoaded { epoch, shelves } => {
+                    if self.settings.playback_backend.is_apple_music()
+                        && epoch == runtime_ctx::am_account_epoch()
+                    {
                         self.browse_sections = shelves
                             .iter()
                             .cloned()
@@ -384,8 +395,10 @@ impl AppUi {
                         );
                     }
                 }
-                AsyncMsg::RadioShelvesLoaded(shelves) => {
-                    if self.settings.playback_backend.is_apple_music() {
+                AsyncMsg::RadioShelvesLoaded { epoch, shelves } => {
+                    if self.settings.playback_backend.is_apple_music()
+                        && epoch == runtime_ctx::am_account_epoch()
+                    {
                         self.radio_shelves = shelves;
                         self.radio_shelves_rev = self.radio_shelves_rev.wrapping_add(1);
                         self.lib_route_fetched_at.insert(
@@ -1602,7 +1615,7 @@ impl AppUi {
                 }
                 AsyncMsg::WebAmStatusUpdated(st) => {
                     if let Some(tok) = web_am_player::take_captured_user_token() {
-                        if self.settings.user_token.is_empty() && !self.settings.token_cleared_by_user {
+                        if !self.has_am_user_token() && !self.settings.token_cleared_by_user {
                             let _ = self.apply_pasted_user_token(&tok);
                         }
                     }
@@ -1799,8 +1812,15 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::LibrarySongsLoaded { backend, songs } => {
-                    if backend == self.settings.playback_backend {
+                AsyncMsg::LibrarySongsLoaded {
+                    backend,
+                    epoch,
+                    songs,
+                } => {
+                    if backend == self.settings.playback_backend
+                        && (!backend.is_apple_music()
+                            || epoch == runtime_ctx::am_account_epoch())
+                    {
                         self.lib_route_fetched_at.insert(
                             Self::lib_route_cache_key(backend, "songs"),
                             Instant::now(),
@@ -1858,6 +1878,9 @@ impl AppUi {
                     res,
                     extra_meta,
                 } => {
+                    if backend.is_apple_music() && seq != self.detail_req_seq {
+                        continue;
+                    }
                     if seq == self.detail_req_seq {
                         self.detail_task_abort = None;
                     }
@@ -1954,6 +1977,9 @@ impl AppUi {
                     expected_id,
                     data,
                 } => {
+                    if backend.is_apple_music() && seq != self.detail_req_seq {
+                        continue;
+                    }
                     if backend == self.settings.playback_backend {
                         let data_hist_key = Self::detail_cache_key(backend, &data.kind, &data.id);
                         self.put_detail_history_cache(data_hist_key, data.clone(), None);
@@ -1994,8 +2020,15 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::PlaylistBackgroundUpdated { backend, data } => {
-                    if backend == self.settings.playback_backend {
+                AsyncMsg::PlaylistBackgroundUpdated {
+                    backend,
+                    epoch,
+                    data,
+                } => {
+                    if backend == self.settings.playback_backend
+                        && (!backend.is_apple_music()
+                            || epoch == runtime_ctx::am_account_epoch())
+                    {
                         if self.settings.page_cache_enabled {
                             self.put_detail_mem_cache(backend, &data.kind, &data.id, data.clone());
                         }
@@ -2019,7 +2052,7 @@ impl AppUi {
                     self.playlist_sync_in_flight
                         .store(false, std::sync::atomic::Ordering::Release);
                     if self.settings.playback_backend.is_apple_music()
-                        && !self.settings.user_token.is_empty()
+                        && self.has_am_user_token()
                     {
                         self.dispatch_background_playlist_sync();
                     }
@@ -2223,11 +2256,54 @@ impl AppUi {
                 AsyncMsg::AgentStatusUpdated(st) => {
                     self.agent_status = st;
                 }
+                AsyncMsg::NativeAmMediaTokenUpdated {
+                    epoch,
+                    account_id,
+                    token,
+                    warning,
+                } => {
+                    let current_account = self
+                        .native_am_login
+                        .current_account()
+                        .map(|account| account.id.clone());
+                    if epoch != runtime_ctx::am_account_epoch()
+                        || (account_id.is_some()
+                            && current_account.as_deref() != account_id.as_deref())
+                        || (account_id.is_none() && current_account.is_some())
+                    {
+                        continue;
+                    }
+                    runtime_ctx::set_native_media_token(token.clone());
+                    if let Some(warning) = warning {
+                        if self.settings.playback_backend.is_apple_music() {
+                            self.set_banner(
+                                format!("已登录 Apple ID，但令牌获取失败：{warning}"),
+                                true,
+                            );
+                        }
+                    } else {
+                        self.clear_token_failure_banner();
+                    }
+                    if self.settings.playback_backend.is_apple_music() {
+                        // Bump sidebar/library epochs first so the playlist sync
+                        // launched below captures the new epoch and its results
+                        // are not discarded as stale.
+                        self.refresh_native_am_pages();
+                        if token.is_some() {
+                            self.dispatch_background_playlist_sync();
+                        }
+                    }
+                }
                 AsyncMsg::AudioPrefsLoaded(p) => {
+                    if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+                        continue;
+                    }
                     let tier_changed = self.audio_prefs.lossless_enabled != p.lossless_enabled
                         || self.audio_prefs.streaming_audio_quality != p.streaming_audio_quality
                         || self.audio_prefs.dolby_atmos_setting != p.dolby_atmos_setting;
                     self.audio_prefs = p;
+                    runtime_ctx::set_audio_prefs(&self.audio_prefs);
+                    runtime_ctx::persist_audio_prefs(&self.audio_prefs);
                     if tier_changed {
                         self.smtc_catalog_cache.clear();
                         self.enriched_adam_ids.retain(|k| !k.starts_with("smtc:"));
@@ -2239,11 +2315,8 @@ impl AppUi {
                     self.devices = devs;
                     self.last_devices_refreshed_at = Some(Instant::now());
                 }
-                AsyncMsg::BinauralUpdated(b) => {
-                    self.binaural = b;
-                }
                 AsyncMsg::AuthVerified(res) => {
-                    if res.has_user_token && self.settings.user_token.trim().is_empty() {
+                    if res.has_user_token && !self.has_am_user_token() {
                         continue;
                     }
                     let msg = res.message.clone();
@@ -2304,10 +2377,14 @@ impl AppUi {
                 }
                 AsyncMsg::DetailPrefetched {
                     backend,
+                    epoch,
                     req_kind,
                     expected_id,
                     res,
                 } => {
+                    if backend.is_apple_music() && epoch != runtime_ctx::am_account_epoch() {
+                        continue;
+                    }
                     let key = Self::detail_cache_key(backend, &req_kind, &expected_id);
                     if self
                         .hover_prefetch_in_flight
@@ -2402,7 +2479,11 @@ impl AppUi {
                                 self.settings.storefront = off_sf.clone();
                                 self.settings.storefront_customized = false;
                                 dirty = true;
-                                synced_parts.push(format!("{} 区", off_sf.to_uppercase()));
+                                let region =
+                                    crate::am_native::storefront::region_from_storefront(off_sf);
+                                if !region.is_empty() {
+                                    synced_parts.push(format!("{} 区", region.to_uppercase()));
+                                }
                             } else if !self.settings.storefront_customized
                                 && self.settings.storefront != *off_sf
                             {
@@ -2417,7 +2498,7 @@ impl AppUi {
                             synced_parts.push(format!("账号 {name}"));
                         }
                     }
-                    if self.settings.user_token.is_empty()
+                    if !self.has_am_user_token()
                         && (show_banner || !self.settings.token_cleared_by_user)
                     {
                         if let Some(tok) = legacy_token {
@@ -2425,7 +2506,6 @@ impl AppUi {
                                 self.settings.user_token = tok;
                                 self.settings.token_cleared_by_user = false;
                                 self.bump_sidebar_epoch();
-                                web_am_player::set_seed_user_token(&self.settings.user_token);
                                 tok_restored = true;
                                 dirty = true;
                                 synced_parts.push("已恢复授权".to_string());
@@ -2451,7 +2531,7 @@ impl AppUi {
                         self.fetch_home_charts();
                     }
                     if (show_banner || tok_restored)
-                        && !self.settings.user_token.is_empty()
+                        && self.has_am_user_token()
                         && self.settings.playback_backend.is_apple_music()
                     {
                         self.dispatch_background_playlist_sync();
@@ -3344,8 +3424,10 @@ impl AppUi {
                         }
                     }
                 }
-                AsyncMsg::AmSidebarPlaylistsCacheRefreshed(cards) => {
-                    if !self.settings.user_token.trim().is_empty() {
+                AsyncMsg::AmSidebarPlaylistsCacheRefreshed { epoch, cards } => {
+                    if self.has_am_user_token()
+                        && epoch == runtime_ctx::am_account_epoch()
+                    {
                         let filtered: Vec<MediaCardItem> = cards
                             .into_iter()
                             .filter(|c| {
@@ -4427,6 +4509,18 @@ impl AppUi {
         self.set_banner_with_duration(msg, is_err, BANNER_DEFAULT_DURATION_MS);
     }
 
+    fn clear_token_failure_banner(&mut self) {
+        let is_token_failure = self.banner_text.as_ref().is_some_and(|(msg, is_err, _)| {
+            *is_err && msg.starts_with("已登录 Apple ID，但令牌获取失败")
+        });
+        if is_token_failure {
+            self.banner_text = None;
+            self.banner_hovered = false;
+            self.banner_can_expand = false;
+            self.banner_hover_last_at = None;
+        }
+    }
+
     pub(in crate::app_ui) fn set_banner_with_duration(&mut self, msg: String, is_err: bool, duration_ms: u64) {
         self.banner_duration_ms = duration_ms.max(1500);
         let replaces = self
@@ -4576,7 +4670,11 @@ impl AppUi {
         self.playback_loading = true;
         self.playback_loading_started = Some(Instant::now());
         self.playback_loading_container_id = container_id;
-        self.loading_cmd_epoch = am_agent::prepare_optimistic_play_epoch();
+        self.loading_cmd_epoch = if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+            am_agent::current_play_cmd_epoch()
+        } else {
+            am_agent::prepare_optimistic_play_epoch()
+        };
         self.smtc_optimistic_seek = None;
         self.seek_antibounce_lock = None;
         self.native_seek_wait_seq = 0;
@@ -5090,7 +5188,7 @@ impl AppUi {
                     let album_q = st.album.clone();
                     let dur_q = st.duration_sec;
                     let sf = self.settings.storefront.clone();
-                    let utok = non_empty_opt(&self.settings.user_token);
+                    let utok = self.am_user_token_opt();
                     let prefs = self.audio_prefs.clone();
                     let tx = self.tx.clone();
                     let hwnd = self.wake_hwnd;

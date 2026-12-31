@@ -1358,34 +1358,38 @@ impl AppUi {
         let status_color = |ok: bool| if ok { Theme::signal_green() } else { muted };
         let ask = |action: UiAction| UiAction::AskBefore(Box::new(action));
         match backend {
-            PlaybackBackend::AppleMusicWeb => Some(AccountCard {
-                title: "账号",
-                badge: None,
-                status: self.web_am_status.status_text.clone(),
-                status_color: if self.web_am_status.authorized {
-                    Theme::signal_green()
-                } else if self.web_am_status.running {
-                    Theme::signal_amber()
-                } else {
-                    muted
-                },
-                detail: None,
-                buttons: vec![
-                    ("登录", primary, UiAction::StartWebAmLogin),
-                    (
-                        if self.web_am_status.window_visible {
-                            "隐藏网页窗口"
-                        } else {
-                            "显示网页窗口"
-                        },
-                        None,
-                        UiAction::ToggleWebAmWindow,
-                    ),
-                    ("同步登录状态", None, UiAction::SyncWebAmToken),
-                    ("停止", None, UiAction::ShutdownWebAm),
-                ],
-                qr: None,
-            }),
+            PlaybackBackend::AppleMusicWeb => {
+                let account = self.native_am_login.current_account();
+                let logged_in = account.is_some();
+                let badge = account.and_then(|a| {
+                    a.subscription_active
+                        .map(|active| (if active { "订阅有效" } else { "未订阅" }.to_owned(), active))
+                });
+                let status = account
+                    .map(native_am_login::account_status_text)
+                    .unwrap_or_else(|| "未登录 Apple ID".to_string());
+                let mut buttons = vec![(
+                    if logged_in { "登录其他账号" } else { "登录 Apple ID" },
+                    primary,
+                    UiAction::StartWebAmLogin,
+                )];
+                if logged_in {
+                    buttons.push(("退出登录", None, UiAction::NativeAmLogout));
+                }
+                Some(AccountCard {
+                    title: "Apple ID 账号",
+                    badge,
+                    status,
+                    status_color: status_color(logged_in),
+                    detail: Some((
+                        "应用内原生登录；密码与验证码仅保存在内存中，不会写入设置"
+                            .to_string(),
+                        muted,
+                    )),
+                    buttons,
+                    qr: None,
+                })
+            }
             PlaybackBackend::NetEase => {
                 let account = &self.netease_account;
                 let mut buttons = vec![
@@ -1701,7 +1705,6 @@ impl AppUi {
         if let Some(card) = self.settings_account_card() {
             let account_h = Self::account_card_height(r, cw, &card);
             let quality_h = match backend {
-                PlaybackBackend::AppleMusicWeb => 0.0,
                 PlaybackBackend::NetEase | PlaybackBackend::QQMusic => 122.0,
                 _ => 54.0,
             };
@@ -1712,8 +1715,8 @@ impl AppUi {
             };
             let (header, footer) = match backend {
                 PlaybackBackend::AppleMusicWeb => (
-                    "Apple Music 网页版",
-                    "音质最高为 AAC 256 kbps，需要 Microsoft Edge 或 Chrome。建议使用 Apple Music 原生。",
+                    "Apple ID 原生登录",
+                    "会话保存在本机原生账号目录；媒体令牌仅保存在内存中；无损/高解析度播放已由纯 Rust 引擎接入。",
                 ),
                 PlaybackBackend::NetEase => ("网易云音乐", ""),
                 PlaybackBackend::QQMusic => (
@@ -1865,6 +1868,25 @@ impl AppUi {
                     .map(|q| (q.label(), cur == q, UiAction::SetSpotifyQuality(q)));
                 self.draw_settings_segmented_row(r, row, kind, "音质", 300.0, items);
             }
+            PlaybackBackend::AppleMusicWeb => {
+                let lossless = self.audio_prefs.lossless_enabled;
+                let quality = self.audio_prefs.streaming_audio_quality;
+                self.draw_settings_segmented_row(
+                    r,
+                    row,
+                    kind,
+                    "音频质量",
+                    380.0,
+                    [
+                        ("Hi-Res 24/192", lossless && quality == 20, true, 20),
+                        ("无损 24/48", lossless && quality == 15, true, 15),
+                        ("高质量 AAC", !lossless, false, 10),
+                    ]
+                    .map(|(label, on, lossless, quality)| {
+                        (label, on, UiAction::SetStreamingQuality { lossless, quality })
+                    }),
+                );
+            }
             _ => {}
         }
     }
@@ -1907,9 +1929,14 @@ impl AppUi {
     ) -> f32 {
         let muted_50 = Self::settings_note_color();
         let muted_56 = muted_50;
+        let is_web = self.settings.playback_backend == PlaybackBackend::AppleMusicWeb;
         let header = "账号与地区";
         let message_h = if self.auth_result.is_some() { 24.0 } else { 0.0 };
-        let h = NOTE_H + 54.0 + NOTE_H + 48.0 + message_h;
+        let h = if is_web {
+            NOTE_H + 54.0 + NOTE_H + message_h
+        } else {
+            NOTE_H + 54.0 + NOTE_H + 48.0 + message_h
+        };
         let group_h = group_height(header, h, 0.0);
         if !on_screen(y, group_h, view_h) {
             return y + group_h;
@@ -1919,7 +1946,12 @@ impl AppUi {
             let mut parts = vec![i18n::translate_ui_text("已读取登录").into_owned()];
             parts.extend(self.official_account.display_name.clone());
             if let Some(ref sf) = self.official_account.storefront {
-                parts.push(i18n::translate_ui_text(&format!("{} 区", sf.to_uppercase())).into_owned());
+                let region = crate::am_native::storefront::region_from_storefront(sf);
+                if !region.is_empty() {
+                    parts.push(
+                        i18n::translate_ui_text(&format!("{} 区", region.to_uppercase())).into_owned(),
+                    );
+                }
             }
             if self.official_account.subscription_active {
                 parts.push(i18n::translate_ui_text("订阅有效").into_owned());
@@ -1950,8 +1982,25 @@ impl AppUi {
         ]
         .map(|(code, label)| (label, cur == code, UiAction::SetStorefront(code.to_string())));
         self.draw_settings_segmented_row(r, next(54.0), RowKind::Next, "内容地区", 420.0, regions);
+        let box_row = if is_web {
+            let note_row = next(NOTE_H);
+            r.draw_text(
+                "资料库授权由应用内 Apple ID 原生登录管理，无需粘贴 Media-User-Token",
+                RectF::new(cx + 18.0, note_row.y, cw - 36.0, note_row.h),
+                11.8,
+                400,
+                muted_50,
+                TextAlign::Left,
+                true,
+                true,
+            );
+            note_row
+        } else {
         let token_row = next(NOTE_H);
-        if self.settings.user_token.is_empty() {
+        let native_token_managed = self.settings.playback_backend
+            == PlaybackBackend::AppleMusicNative
+            && runtime_ctx::native_media_token().is_some();
+        if !self.has_am_user_token() {
             self.draw_settings_button_row(
                 r,
                 token_row,
@@ -1961,6 +2010,18 @@ impl AppUi {
                 [
                     ("打开网页版", Some(UiAction::OpenWebAppleMusic)),
                     ("粘贴", Some(UiAction::PasteUserToken)),
+                ],
+            );
+        } else if native_token_managed {
+            self.draw_settings_button_row(
+                r,
+                token_row,
+                RowKind::Next,
+                "个人资料库授权",
+                "已配置",
+                [
+                    ("打开网页版", Some(UiAction::OpenWebAppleMusic)),
+                    ("验证", Some(UiAction::VerifyUserToken)),
                 ],
             );
         } else {
@@ -1983,10 +2044,15 @@ impl AppUi {
         }
         let box_row = next(48.0);
         let tbox = RectF::new(cx + 18.0, box_row.y, cw - 36.0, 36.0);
-        self.token_box_rect = tbox;
-        let tbox_hov = self.mouse_pos.1 >= self.settings_top_guard_y()
+        if native_token_managed {
+            self.token_box_rect = RectF::default();
+        } else {
+            self.token_box_rect = tbox;
+        }
+        let tbox_hov = !native_token_managed
+            && self.mouse_pos.1 >= self.settings_top_guard_y()
             && tbox.contains(self.mouse_pos.0, self.mouse_pos.1);
-        if self.settings.user_token.is_empty() {
+        if !self.has_am_user_token() {
             r.draw_mono_text(
                 "按 Ctrl+V 粘贴 Media-User-Token 或 Cookie",
                 tbox.inset(2.0, 0.0),
@@ -2002,7 +2068,8 @@ impl AppUi {
             );
         } else {
             let saved = i18n::translate_ui_text("已保存");
-            let masked = am_api::mask_user_token_preview(&self.settings.user_token);
+            let effective_token = self.am_user_token();
+            let masked = am_api::mask_user_token_preview(&effective_token);
             let dot_x = tbox.x + 8.0;
             r.fill_circle(dot_x, tbox.center_y(), 3.0, Theme::signal_green());
             r.draw_text(
@@ -2025,10 +2092,14 @@ impl AppUi {
                 true,
             );
         }
-        self.hit_regions.push(HitRegion {
-            rect: tbox,
-            action: UiAction::FocusTokenBox,
-        });
+        if !native_token_managed {
+            self.hit_regions.push(HitRegion {
+                rect: tbox,
+                action: UiAction::FocusTokenBox,
+            });
+        }
+        box_row
+        };
         if let Some(ref ar) = self.auth_result {
             r.draw_text(
                 &ar.message,
@@ -2855,7 +2926,7 @@ impl AppUi {
                     RowKind::Next,
                     SettingsToggleId::AudioLocalBitPerfect,
                     "无损直通",
-                    "播放期间其他程序无法发声，且不能与双耳空间渲染同时使用。",
+                    "播放期间其他程序无法发声。",
                     self.settings.local_bitperfect_enabled,
                     UiAction::ToggleLocalBitPerfect,
                 );
@@ -2897,7 +2968,7 @@ impl AppUi {
                 RectF::new(cx, top, cw, ROW_H),
                 RowKind::First,
                 Detail::SpatialAudio,
-                state_label(self.binaural.active),
+                state_label(self.settings.web_am_dolby_binaural),
             );
         }
         y + group_height("", ROW_H, 0.0)
@@ -3057,72 +3128,58 @@ impl AppUi {
         cw: f32,
         _view_h: f32,
     ) -> f32 {
-        let on = self.binaural.active;
-        let h = NOTE_H + if on { DEP_H * 4.0 } else { 0.0 };
+        let on = self.settings.web_am_dolby_binaural;
+        let status = if on {
+            crate::native_player::dolby_status_text()
+        } else {
+            String::new()
+        };
+        let h = NOTE_H
+            + if on { 58.0 } else { 0.0 }
+            + if status.is_empty() { 0.0 } else { NOTE_H };
         let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, "", h), cw);
         self.draw_settings_toggle_row(
             r,
             next(NOTE_H),
             RowKind::First,
-            SettingsToggleId::SpatialHrtf,
-            "双耳空间渲染 (HRTF)",
-            "需要两个可用的输出设备。",
+            SettingsToggleId::WebAmDolbyBinaural,
+            "杜比全景声",
+            "仅适用于 Apple Music 网页/内置：解码杜比全景声 (E-AC-3)，按下方模式输出。",
             on,
-            UiAction::ToggleBinauralEnabled,
+            UiAction::ToggleWebAmDolbyBinaural,
         );
         if on {
-            let bypass = self.binaural.config.bypass;
-            self.draw_settings_button_row(
-                r,
-                next(DEP_H),
-                RowKind::Dependent,
-                if bypass { "正在播放原声" } else { "对比原声" },
-                "",
-                [(
-                    if bypass { "恢复渲染" } else { "播放原声" },
-                    Some(UiAction::ToggleBinauralBypass),
-                )],
-            );
-            let preset = self.binaural.config.preset.clone();
+            let mode = if self.settings.web_am_dolby_passthrough {
+                2u8
+            } else if self.settings.web_am_dolby_speaker_mode {
+                1u8
+            } else {
+                0u8
+            };
             self.draw_settings_segmented_row(
                 r,
-                next(DEP_H),
+                next(58.0),
                 RowKind::Dependent,
-                "声场预设",
-                360.0,
+                "输出模式",
+                430.0,
                 [
-                    ("影院空间", "apple_spatial"),
-                    ("近场监听", "studio_nearfield"),
-                    ("音乐厅", "concert_hall"),
-                    ("人声聚焦", "intimate_vocal"),
-                ]
-                .map(|(label, id)| {
-                    (label, preset == id, UiAction::SetBinauralPreset(id.to_string()))
-                }),
+                    ("双耳渲染", mode == 0, UiAction::SetDolbyOutputMode(0)),
+                    ("7.1.4 扬声器", mode == 1, UiAction::SetDolbyOutputMode(1)),
+                    ("杜比直通", mode == 2, UiAction::SetDolbyOutputMode(2)),
+                ],
             );
-            let width = self.binaural.config.spatial_width.clamp(0.6, 1.6);
-            self.draw_settings_slider_row(
-                r,
-                next(DEP_H),
-                RowKind::Dependent,
-                "声场宽度",
-                &format!("{width:.2}x"),
-                width - 0.6,
-                matches!(self.active_drag, Some(ActiveDrag::BinauralWidth(_))),
-                None,
-                UiAction::ScrubBinauralWidth,
-            );
-            let room = self.binaural.config.room_ambience.clamp(0.0, 0.8);
-            self.draw_settings_slider_row(
-                r,
-                next(DEP_H),
-                RowKind::Dependent,
-                "房间混响",
-                &format!("{:.0}%", room * 100.0),
-                room / 0.8,
-                matches!(self.active_drag, Some(ActiveDrag::BinauralRoom(_))),
-                None,
-                UiAction::ScrubBinauralRoom,
+        }
+        if !status.is_empty() {
+            let rr = next(NOTE_H);
+            r.draw_text(
+                &status,
+                RectF::new(rr.x, rr.y, rr.w, rr.h),
+                11.5,
+                500,
+                Theme::TEXT_SECONDARY,
+                TextAlign::Left,
+                true,
+                false,
             );
         }
         y + group_height("", h, 0.0)

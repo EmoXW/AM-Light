@@ -15,6 +15,9 @@ impl AppUi {
         if self.center_prompt_open() {
             return;
         }
+        if self.native_am_login.open {
+            return;
+        }
         if self.local_folder_modal.is_some() {
             self.glide_wheel(GlideList::LocalFolders, px);
             return;
@@ -575,6 +578,9 @@ impl AppUi {
 
     pub fn on_char_input(&mut self, ch: char) -> bool {
         self.note_user_interaction();
+        if self.native_am_login.open {
+            return self.native_am_login_char_input(ch);
+        }
         if self.activate_key_focus(ch) {
             return true;
         }
@@ -772,13 +778,29 @@ impl AppUi {
     }
 
     pub fn apply_pasted_user_token(&mut self, raw: &str) -> bool {
+        if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+            self.set_banner("网页模式请通过 Apple ID 原生登录授权，无需粘贴令牌".to_string(), true);
+            return false;
+        }
+        if self.settings.playback_backend == PlaybackBackend::AppleMusicNative
+            && runtime_ctx::native_media_token().is_some()
+        {
+            self.set_banner(
+                "当前使用 Apple ID 原生登录授权，无需粘贴令牌".to_string(),
+                true,
+            );
+            return false;
+        }
         let norm = am_api::normalize_user_token(raw);
         if norm.is_empty() {
+            self.set_banner(
+                "剪贴板中没有有效的 Media-User-Token".to_string(),
+                true,
+            );
             return false;
         }
         self.settings.user_token = norm.clone();
         self.settings.token_cleared_by_user = false;
-        web_am_player::set_seed_user_token(&self.settings.user_token);
         self.bump_sidebar_epoch();
         self.save_settings();
         self.token_box_focused = false;
@@ -818,6 +840,9 @@ impl AppUi {
 
     pub fn on_paste_text(&mut self, pasted: &str) -> bool {
         self.note_user_interaction();
+        if self.native_am_login.open {
+            return self.native_am_login_paste(pasted);
+        }
         if self.local_playlist_dialog.is_some() {
             if self.focused_text_field() == Some(TextFieldId::PlaylistName) {
                 self.text_field_paste(TextFieldId::PlaylistName, pasted);
@@ -954,6 +979,13 @@ impl AppUi {
             }
         }
         if self.token_box_focused || am_api::looks_like_media_user_token(pasted) {
+            if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb
+                || (self.settings.playback_backend == PlaybackBackend::AppleMusicNative
+                    && runtime_ctx::native_media_token().is_some())
+            {
+                let _ = self.apply_pasted_user_token(pasted);
+                return true;
+            }
             if !am_api::could_be_media_user_token(pasted) {
                 self.set_banner(
                     "粘贴的内容不是有效的 Media-User-Token，未保存".to_string(),
@@ -1340,6 +1372,7 @@ impl AppUi {
         self.last_user_interaction_at = now;
         self.mouse_down = true;
         self.active_drag = None;
+        self.viz_state.dolby_marquee = None;
         self.plugins_ui.active_slider_drag = None;
         self.field_edit.note_click(x, y);
         if self.show_volume_popover {
@@ -1354,6 +1387,10 @@ impl AppUi {
         }
 
         self.menu_press = false;
+        if self.native_am_login.open {
+            self.native_am_login_focus_at(x, y);
+            return true;
+        }
         if self.is_menu_button_at(x, y) {
             if !self.show_lyrics_overlay {
                 // No field is meant, even if one lies beneath an open menu's surroundings.
@@ -1481,16 +1518,6 @@ impl AppUi {
                     return true;
                 }
                 UiAction::JumpQueueIndex(idx) if self.begin_queue_row_drag(idx, y) => {
-                    return true;
-                }
-                UiAction::ScrubBinauralWidth(bar_r) => {
-                    self.active_drag = Some(ActiveDrag::BinauralWidth(bar_r));
-                    self.apply_drag_at(x, false);
-                    return true;
-                }
-                UiAction::ScrubBinauralRoom(bar_r) => {
-                    self.active_drag = Some(ActiveDrag::BinauralRoom(bar_r));
-                    self.apply_drag_at(x, false);
                     return true;
                 }
                 UiAction::ScrubWindowCornerRadius(bar_r) => {
@@ -1634,6 +1661,104 @@ impl AppUi {
                     return true;
                 }
                 _ => {}
+            }
+        }
+
+        // Dolby head-tracking simulation: drag inside the live head stage to
+        // yaw/pitch the listener pose consumed by the binaural renderer.
+        if self.route == PageRoute::Visualizer
+            && !self.has_blocking_modal()
+            && !self.local_playlist_dialog.is_some()
+            && !self.bili_video_stage.open
+            && !self.narrow_sidebar_overlay_open
+            && !self.show_queue_popover
+            && !self.show_more_popover
+            && !self.show_output_device_popover
+            && !self.show_sidebar_footer_popover
+            && !self.show_lyrics_overlay
+            && !self.show_settings_overlay
+            && self.context_menu.is_none()
+            && !self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .is_some_and(|hr| !matches!(hr.action, UiAction::SwallowClick))
+        {
+            if let Some(toggle) = self.viz_state.dolby_view_toggle_hit {
+                if toggle.contains(x, y) {
+                    crate::dolby_binaural::toggle_dolby_3d_view();
+                    self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                    self.last_drag_ipc = Instant::now();
+                    let _ = self.focus_field_at(x, y);
+                    return true;
+                }
+            }
+            let row_hit = self
+                .viz_state
+                .dolby_row_hits
+                .iter()
+                .copied()
+                .find(|hit| hit.row.contains(x, y));
+            if let Some(hit) = row_hit {
+                let (ctrl, shift) = selection_modifiers();
+                if hit.slider.contains(x, y) {
+                    self.active_drag = Some(ActiveDrag::DolbyGainSlider {
+                        id: hit.id,
+                        slider: hit.slider,
+                    });
+                    self.apply_drag_at_xy(x, y, false);
+                } else if hit.checkbox.contains(x, y) {
+                    crate::dolby_binaural::toggle_dolby_channel_enabled(hit.id);
+                    self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                } else {
+                    crate::dolby_binaural::toggle_dolby_solo_object(hit.id, ctrl || shift);
+                    self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                }
+                self.last_drag_ipc = Instant::now();
+                let _ = self.focus_field_at(x, y);
+                return true;
+            }
+            let object_hit = self
+                .viz_state
+                .dolby_object_hits
+                .iter()
+                .filter_map(|hit| {
+                    let dx = x - hit.x;
+                    let dy = y - hit.y;
+                    let dist2 = dx * dx + dy * dy;
+                    (dist2 <= hit.radius * hit.radius).then_some((dist2, *hit))
+                })
+                .min_by(|left, right| left.0.total_cmp(&right.0))
+                .map(|(_, hit)| hit);
+            if let Some(hit) = object_hit {
+                let (ctrl, shift) = selection_modifiers();
+                crate::dolby_binaural::toggle_dolby_solo_object(hit.id, ctrl || shift);
+                // Consume the release so a panel-level click zone (for example the
+                // AudioInspector color toggle) does not also fire.
+                self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                self.last_drag_ipc = Instant::now();
+                let _ = self.focus_field_at(x, y);
+                return true;
+            }
+            if let Some(stage) = self.viz_state.dolby_stage_hit {
+                if stage.contains(x, y) {
+                    if stage.on_head_or_knob(x, y) {
+                        self.active_drag = Some(ActiveDrag::DolbyHead {
+                            last_x: x,
+                            last_y: y,
+                        });
+                    } else {
+                        self.viz_state.dolby_marquee = Some(RectF::new(x, y, 0.0, 0.0));
+                        self.active_drag = Some(ActiveDrag::DolbyMarquee {
+                            start_x: x,
+                            start_y: y,
+                        });
+                    }
+                    self.last_drag_ipc = Instant::now();
+                    let _ = self.focus_field_at(x, y);
+                    return true;
+                }
             }
         }
 
@@ -1796,6 +1921,26 @@ impl AppUi {
         // Dragging away before letting go takes a click back.
         if pressed.is_some_and(|p| p != self.pointer_target(x, y)) {
             self.lyrics_view.animator.set_pressed_line(None);
+            return true;
+        }
+
+        if self.native_am_login.open {
+            let hit = self
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|hr| hr.rect.contains(x, y))
+                .map(|hr| hr.action.clone());
+            if let Some(act) = hit {
+                if matches!(
+                    act,
+                    UiAction::NativeAmLoginSubmit
+                        | UiAction::NativeAmLoginCancel
+                        | UiAction::SwallowClick
+                ) {
+                    self.execute_action(act);
+                }
+            }
             return true;
         }
 
@@ -2603,6 +2748,7 @@ impl AppUi {
     /// A dialog that must be answered before anything behind it reacts.
     pub(in crate::app_ui) fn has_blocking_modal(&self) -> bool {
         self.center_prompt_open()
+            || self.native_am_login.open
             || self.artist_picker_modal.is_some()
             || self.local_folder_modal.is_some()
             || self.comments_modal.open
@@ -2838,7 +2984,6 @@ impl AppUi {
             return;
         };
         self.note_user_interaction();
-        let send_now = commit || self.last_drag_ipc.elapsed() >= std::time::Duration::from_millis(85);
         match drag {
             ActiveDrag::LyricsSeek(bar) | ActiveDrag::MiniPlayerSeek(bar) => {
                 let ratio = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0) as f64;
@@ -2940,24 +3085,6 @@ impl AppUi {
                 }
             }
             ActiveDrag::BiliCarousel { .. } => self.drag_bili_carousel(x, y, commit),
-            ActiveDrag::BinauralWidth(bar) => {
-                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                let width = 0.60 + t * 1.00; // 0.60 .. 1.60
-                self.binaural.config.spatial_width = width;
-                if send_now {
-                    self.last_drag_ipc = Instant::now();
-                    self.execute_action(UiAction::AdjustBinauralWidth(width));
-                }
-            }
-            ActiveDrag::BinauralRoom(bar) => {
-                let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                let room = t * 0.80; // 0.00 .. 0.80
-                self.binaural.config.room_ambience = room;
-                if send_now {
-                    self.last_drag_ipc = Instant::now();
-                    self.execute_action(UiAction::AdjustBinauralRoom(room));
-                }
-            }
             ActiveDrag::WindowCornerRadius(bar) => {
                 let t = ((x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
                 let rad = (t * 28.0).round();
@@ -3225,6 +3352,46 @@ impl AppUi {
             ActiveDrag::AlphaIndexScrub(strip_rect) => {
                 self.apply_alpha_index_scrub(strip_rect, y);
             }
+            ActiveDrag::DolbyObjectClick => {}
+            ActiveDrag::DolbyGainSlider { id, slider } => {
+                let frac = ((x - slider.x) / slider.w.max(1.0)).clamp(0.0, 1.0);
+                crate::dolby_binaural::set_dolby_channel_gain(id, frac * 2.0);
+            }
+            ActiveDrag::DolbyMarquee { start_x, start_y } => {
+                let rect = RectF::new(
+                    start_x.min(x),
+                    start_y.min(y),
+                    (x - start_x).abs(),
+                    (y - start_y).abs(),
+                );
+                if commit {
+                    if rect.w >= 4.0 || rect.h >= 4.0 {
+                        let ids: Vec<u16> = self
+                            .viz_state
+                            .dolby_object_hits
+                            .iter()
+                            .filter(|hit| rect.contains(hit.x, hit.y))
+                            .map(|hit| hit.id)
+                            .collect();
+                        crate::dolby_binaural::toggle_dolby_channels(&ids);
+                    }
+                    self.viz_state.dolby_marquee = None;
+                } else {
+                    self.viz_state.dolby_marquee = Some(rect);
+                }
+            }
+            ActiveDrag::DolbyHead { last_x, last_y } => {
+                let (yaw, pitch) = crate::dolby_binaural::dolby_head_orientation();
+                let next_yaw = yaw + (x - last_x) * 0.75;
+                let next_pitch = pitch - (y - last_y) * 0.55;
+                crate::dolby_binaural::set_dolby_head_orientation(next_yaw, next_pitch);
+                if !commit {
+                    self.active_drag = Some(ActiveDrag::DolbyHead {
+                        last_x: x,
+                        last_y: y,
+                    });
+                }
+            }
             ActiveDrag::FieldTextSelect => self.field_edit.drag_to(x),
             ActiveDrag::SearchTextSelect => {
                 let idx = self.search_hit_test_x(x);
@@ -3376,6 +3543,10 @@ impl AppUi {
             && !self.show_settings_overlay
             && self.viz_state.close_menu()
         {
+            return true;
+        }
+        if self.native_am_login.open {
+            self.execute_action(UiAction::NativeAmLoginCancel);
             return true;
         }
         if self.local_playlist_dialog_input('\u{1b}') {

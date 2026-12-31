@@ -7,7 +7,7 @@
 //!
 //! Decoding OGG/OGA/Opus natively in pure Rust via `symphonia` + `symphonia-opus` eliminates all
 //! OS codec / Store / COM registry / Admin elevation requirements while plugging directly into
-//! `native_player`'s WASAPI, resampling, SoundCheck, binaural DSP, seek alignment, and visualizer
+//! `native_player`'s WASAPI, resampling, SoundCheck, seek alignment, and visualizer
 //! pipeline.
 
 use crate::backends::AudioClip;
@@ -147,6 +147,63 @@ pub fn is_flac_magic_file(path: &Path) -> bool {
             let mut magic = [0u8; 4];
             return f.read_exact(&mut magic).is_ok() && &magic == b"fLaC";
         }
+    }
+    false
+}
+
+/// Peeks a local file and returns `true` when its top-level ISO-BMFF boxes
+/// start with `ftyp` and include a `moof` fragment box (the plaintext layout
+/// produced by the native FairPlay decryptor).
+pub fn is_fmp4_magic_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(total_len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut pos = 0u64;
+    let mut first = true;
+    let mut scanned = 0usize;
+    while pos.saturating_add(8) <= total_len && scanned < 64 {
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            return false;
+        }
+        let mut head = [0u8; 16];
+        if f.read_exact(&mut head[..8]).is_err() {
+            return false;
+        }
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let box_type = [head[4], head[5], head[6], head[7]];
+        if first {
+            if &box_type != b"ftyp" {
+                return false;
+            }
+            first = false;
+        }
+        let (size, header_len) = if size32 == 1 {
+            if pos.saturating_add(16) > total_len || f.read_exact(&mut head[8..16]).is_err() {
+                return false;
+            }
+            (u64::from_be_bytes(head[8..16].try_into().unwrap_or([0; 8])), 16)
+        } else if size32 == 0 {
+            (total_len.saturating_sub(pos), 8)
+        } else {
+            (u64::from(size32), 8)
+        };
+        if size < header_len {
+            return false;
+        }
+        let Some(end) = pos.checked_add(size) else {
+            return false;
+        };
+        if end > total_len || end <= pos {
+            return false;
+        }
+        if &box_type == b"moof" {
+            return true;
+        }
+        pos = end;
+        scanned += 1;
     }
     false
 }
@@ -456,6 +513,17 @@ impl MediaSource for LoopbackHttpRangeMediaSource {
     }
 }
 
+/// Common interface of the pure-Rust readers that feed `native_player`'s
+/// shared WASAPI pipeline (OGG/FLAC demux+decode, and Apple Music Web E-AC-3
+/// Dolby binaural decoding).
+pub trait BuiltinAudioReader: Send {
+    fn seek_to(&mut self, target_sec: f64) -> Result<(), String>;
+    fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String>;
+    /// Wave speaker mask of each output channel (empty when unknown).
+    fn channel_positions(&self) -> &[u32];
+    fn file_duration_sec(&self) -> f64;
+}
+
 /// Built-in pure-Rust OGG (Vorbis / Opus / FLAC-in-Ogg) reader feeding interleaved `f32` PCM
 /// directly into `native_player`'s WASAPI render pipeline.
 pub struct OggAudioReader {
@@ -511,6 +579,11 @@ impl OggAudioReader {
             let source = LoopbackHttpRangeMediaSource::open(trimmed)?;
             Self::from_media_source(Box::new(source), &hint, None)
         } else {
+            if let Some(source) =
+                crate::am_native::store_playback::growing_media_source_for(Path::new(trimmed))
+            {
+                return Self::from_media_source(source, &hint, Some(Path::new(trimmed)));
+            }
             let file = File::open(trimmed)
                 .map_err(|e| format!("无法打开 {label} 音频文件 ({trimmed}): {e}"))?;
             Self::from_media_source(Box::new(file), &hint, Some(Path::new(trimmed)))
@@ -812,6 +885,24 @@ impl OggAudioReader {
                     .max(0.0),
             });
         }
+    }
+}
+
+impl BuiltinAudioReader for OggAudioReader {
+    fn seek_to(&mut self, target_sec: f64) -> Result<(), String> {
+        OggAudioReader::seek_to(self, target_sec)
+    }
+
+    fn read_interleaved_f32(&mut self, out: &mut Vec<f32>) -> Result<OggReadChunk, String> {
+        OggAudioReader::read_interleaved_f32(self, out)
+    }
+
+    fn channel_positions(&self) -> &[u32] {
+        &self.src_ch_positions
+    }
+
+    fn file_duration_sec(&self) -> f64 {
+        self.file_dur_sec
     }
 }
 

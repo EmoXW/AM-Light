@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 #[cfg(target_os = "windows")]
-use crate::{native_player, spotify_player, web_am_player};
+use crate::{native_player, spotify_player};
 
 pub struct AppleMusicNativeBackend;
 pub struct AppleMusicWebBackend;
@@ -552,41 +552,18 @@ impl MusicBackend for AppleMusicWebBackend {
     }
 
     fn is_player_active(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            web_am_player::is_active()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        native_player_is_active()
     }
 
     fn playback_snapshot(&self) -> SmtcState {
-        #[cfg(target_os = "windows")]
-        {
-            if web_am_player::is_active() {
-                return web_am_player::get_playback_state();
-            }
-        }
-        SmtcState::default()
+        native_player_snapshot()
     }
 
     fn control_transport<'a>(
         &'a self,
         req: TransportControlRequest,
     ) -> BoxFuture<'a, Result<SmtcState, String>> {
-        Box::pin(async move {
-            #[cfg(target_os = "windows")]
-            {
-                web_am_player::control(&req.action, req.seek_sec).await
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = req;
-                Err("Apple Music Web player is only available on Windows".to_string())
-            }
-        })
+        control_native_stream(req)
     }
 
     fn fetch_home<'a>(

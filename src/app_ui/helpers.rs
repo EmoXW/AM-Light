@@ -1,5 +1,28 @@
 use super::*;
 
+impl AppUi {
+    /// Apple Music API credential: the active native account's token takes
+    /// precedence, with a legacy user-pasted token only as a fallback.
+    pub(in crate::app_ui) fn am_user_token(&self) -> String {
+        if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+            return runtime_ctx::native_media_token().unwrap_or_default();
+        }
+        runtime_ctx::native_media_token()
+            .unwrap_or_else(|| self.settings.user_token.trim().to_string())
+    }
+
+
+    pub(in crate::app_ui) fn am_user_token_opt(&self) -> Option<String> {
+        let token = self.am_user_token();
+        let trimmed = token.trim();
+        (!trimmed.is_empty()).then_some(trimmed.to_string())
+    }
+
+    pub(in crate::app_ui) fn has_am_user_token(&self) -> bool {
+        !self.am_user_token().trim().is_empty()
+    }
+}
+
 /// Whether Ctrl and Shift are held, for clicks that select rows.
 pub(in crate::app_ui) fn selection_modifiers() -> (bool, bool) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
@@ -803,8 +826,9 @@ pub(in crate::app_ui) async fn start_fetched_list(
     let first = tracks[index].clone();
     let live_index = native_player::install_transition_queue(gen, backend_tag, &tracks, index);
     let queue_replace = live_index.is_none().then_some((tracks, index));
+    let resolve_timeout_secs = if backend_tag == "web-am" { 120 } else { 25 };
     let started = tokio::time::timeout(
-        std::time::Duration::from_secs(25),
+        std::time::Duration::from_secs(resolve_timeout_secs),
         resolve_and_start_native_track(backend_tag, queue_replace, live_index, &first, Some(gen)),
     )
     .await;
@@ -843,11 +867,100 @@ fn take_prepared_start(tag: &str, track_id: &str, quality_tag: &str) -> Option<P
 
 /// Looks up the NetEase / QQ Music / Kugou song that follows the one of session `gen` and fetches
 /// its first block, so that it starts without a pause.
+fn web_am_track_cancel_checker(
+    track: &AgentTrackInput,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+    let target_id = track.id.clone();
+    let target_adam = track.effective_adam_id_str().to_owned();
+    std::sync::Arc::new(move || {
+        if abort.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        !native_player::queue_target_is_current_or_next(&target_id, &target_adam)
+    })
+}
+
+static WEB_AM_PREFETCH_ABORT: once_cell::sync::Lazy<
+    std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+fn arm_web_am_prefetch_abort() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let mut slot = WEB_AM_PREFETCH_ABORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = slot.take() {
+        previous.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *slot = Some(std::sync::Arc::clone(&flag));
+    flag
+}
+
+pub(in crate::app_ui) fn cancel_web_am_prefetch() {
+    if let Some(flag) = WEB_AM_PREFETCH_ABORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(in crate::app_ui) async fn prepare_next_native_track(
     backend_tag: &str,
     track: &AgentTrackInput,
     gen: u64,
 ) {
+    if backend_tag == "web-am" {
+        if native_player::current_session_gen() != gen
+            || runtime_ctx::get_active_playing_backend() != PlaybackBackend::AppleMusicWeb
+        {
+            return;
+        }
+        let Ok(runtime) = super::native_am_login::shared_store_runtime() else {
+            return;
+        };
+        let adam_id = track.effective_adam_id_str().trim();
+        if adam_id.is_empty() || !adam_id.bytes().all(|b| b.is_ascii_digit()) {
+            return;
+        }
+        let account_epoch = runtime_ctx::am_account_epoch();
+        let ask = runtime_ctx::native_am_quality_ask_for_prefetch(&track.id);
+        let Ok(stream) =
+            crate::am_native::store_playback::resolve_stream(&runtime, None, adam_id, ask).await
+        else {
+            return;
+        };
+        if runtime_ctx::am_account_epoch() != account_epoch
+            || runtime_ctx::get_active_playing_backend() != PlaybackBackend::AppleMusicWeb
+        {
+            return;
+        }
+        let cache_dir = crate::paths::stream_cache_dir().join("native_am");
+        let song_cache = crate::am_native::cache::SongCache::new(cache_dir, 1024 * 1024 * 1024);
+        // Start streaming the next track into the cache while the current one
+        // nears its end. Cancel if the queue no longer has this track as its
+        // current or upcoming song (user switched lists/skipped). The
+        // single-flight cache lets auto-advance join the writer if needed.
+        let prefetch_abort = arm_web_am_prefetch_abort();
+        let queue_cancel = web_am_track_cancel_checker(track, std::sync::Arc::clone(&prefetch_abort));
+        let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(move || {
+                queue_cancel()
+                    || runtime_ctx::am_account_epoch() != account_epoch
+                    || runtime_ctx::get_active_playing_backend() != PlaybackBackend::AppleMusicWeb
+            });
+        let _ = crate::am_native::store_playback::prepare_streaming_cache(
+            &runtime,
+            None,
+            &stream,
+            &song_cache,
+            Some(cancel),
+        )
+        .await;
+        return;
+    }
     let played_another_way = ["local:", "webdav:", "subsonic:", "bili:"]
         .into_iter()
         .chain([crate::custom_sources::CUSTOM_TRACK_ID_PREFIX, am_import::AM_PENDING_ID_PREFIX])
@@ -914,6 +1027,30 @@ async fn resolve_catalog_stream(
     }
 }
 
+fn web_am_native_error(
+    error: crate::am_native::types::NativeError,
+    expected_gen: Option<u64>,
+    abort: Option<&std::sync::atomic::AtomicBool>,
+    initial_stream_epoch: u64,
+) -> String {
+    let session_cancelled = expected_gen
+        .is_some_and(|eg| native_player::current_session_gen() != eg);
+    let stream_cancelled =
+        crate::am_native::store_playback::current_stream_epoch() != initial_stream_epoch;
+    let aborted = abort
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let explicit_cancel = matches!(&error, crate::am_native::types::NativeError::Closed)
+        || matches!(
+            &error,
+            crate::am_native::types::NativeError::Protocol(msg) if msg.contains("取消")
+        );
+    if aborted || session_cancelled || stream_cancelled || explicit_cancel {
+        native_player::DOWNLOAD_CANCELLED_ERR.to_string()
+    } else {
+        error.user_message()
+    }
+}
+
 pub(in crate::app_ui) async fn resolve_and_start_native_track(
     backend_tag: &str,
     queue_replace: Option<(Vec<AgentTrackInput>, usize)>,
@@ -924,6 +1061,266 @@ pub(in crate::app_ui) async fn resolve_and_start_native_track(
     if let Some(eg) = expected_gen {
         if native_player::current_session_gen() != eg {
             return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+    }
+    if backend_tag == "web-am" {
+        let initial_stream_epoch = crate::am_native::store_playback::current_stream_epoch();
+        let runtime = super::native_am_login::shared_store_runtime()?;
+        let adam_id = track.effective_adam_id_str().trim();
+        if adam_id.is_empty() || !adam_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("无效的 Apple Music 歌曲 ID".to_string());
+        }
+        let ask = runtime_ctx::native_am_quality_ask_for_track(&track.id);
+        // Keep the user's quality level when only the Atmos/Dolby variant
+        // failed, so stereo ALAC is preferred before falling back to AAC.
+        let stereo_fallback_ask = crate::am_native::engine::QualityAsk {
+            level: ask.level,
+            atmos: crate::am_native::engine::AtmosMode::Off,
+            binaural: false,
+        };
+        let high_fallback_ask = crate::am_native::engine::QualityAsk {
+            level: crate::am_native::engine::QualityLevel::High,
+            atmos: crate::am_native::engine::AtmosMode::Off,
+            binaural: false,
+        };
+        let mut resolved = match crate::am_native::store_playback::resolve_stream(
+            &runtime,
+            None,
+            adam_id,
+            ask,
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(first_error)
+                if ask.binaural
+                    || matches!(
+                        ask.level,
+                        crate::am_native::engine::QualityLevel::Lossless
+                            | crate::am_native::engine::QualityLevel::HiRes
+                    ) =>
+            {
+                match crate::am_native::store_playback::resolve_stream(
+                    &runtime,
+                    None,
+                    adam_id,
+                    stereo_fallback_ask,
+                )
+                .await
+                {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        return Err(web_am_native_error(
+                            first_error,
+                            expected_gen,
+                            None,
+                            initial_stream_epoch,
+                        ))
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(web_am_native_error(
+                    error,
+                    expected_gen,
+                    None,
+                    initial_stream_epoch,
+                ))
+            }
+        };
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        if crate::am_native::store_playback::current_stream_epoch() != initial_stream_epoch {
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+        let cache_dir = crate::paths::stream_cache_dir().join("native_am");
+        let song_cache =
+            crate::am_native::cache::SongCache::new(cache_dir, 1024 * 1024 * 1024);
+        struct AbortOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut abort_guard = AbortOnDrop(std::sync::Arc::clone(&abort), true);
+        let cancel_phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let cancel: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> =
+            expected_gen.map(|eg| {
+                let abort_flag = std::sync::Arc::clone(&abort);
+                let phase = std::sync::Arc::clone(&cancel_phase);
+                let queue_cancel = web_am_track_cancel_checker(
+                    track,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let cancel_fn: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+                    std::sync::Arc::new(move || {
+                        if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            return true;
+                        }
+                        let current = native_player::current_session_gen();
+                        match phase.load(std::sync::atomic::Ordering::Acquire) {
+                            0 => current != eg,
+                            1 => {
+                                current != eg && current != eg.wrapping_add(1)
+                            }
+                            _ => queue_cancel(),
+                        }
+                    });
+                cancel_fn
+            });
+        let local_path = match crate::am_native::store_playback::prepare_streaming_cache(
+            &runtime,
+            None,
+            &resolved,
+            &song_cache,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(first_error) => {
+                let can_fallback = matches!(
+                    resolved.audio_codec,
+                    crate::am_native::hls::AudioCodec::Alac
+                        | crate::am_native::hls::AudioCodec::Ec3
+                        | crate::am_native::hls::AudioCodec::Ac3
+                )
+                    && !abort.load(std::sync::atomic::Ordering::Acquire)
+                    && expected_gen.map_or(true, |eg| native_player::current_session_gen() == eg)
+                    && crate::am_native::store_playback::current_stream_epoch()
+                        == initial_stream_epoch;
+                if !can_fallback {
+                    let message = web_am_native_error(
+                        first_error,
+                        expected_gen,
+                        Some(&abort),
+                        initial_stream_epoch,
+                    );
+                    abort.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(message);
+                }
+                // A failed Atmos variant falls back to stereo at the same
+                // quality; a failed ALAC variant only degrades to AAC.
+                let cache_fallback_ask = if matches!(
+                    resolved.audio_codec,
+                    crate::am_native::hls::AudioCodec::Ec3
+                        | crate::am_native::hls::AudioCodec::Ac3
+                ) {
+                    stereo_fallback_ask
+                } else {
+                    high_fallback_ask
+                };
+                let fallback_stream = match crate::am_native::store_playback::resolve_stream(
+                    &runtime,
+                    None,
+                    adam_id,
+                    cache_fallback_ask,
+                )
+                .await
+                {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        let message = web_am_native_error(
+                            first_error,
+                            expected_gen,
+                            Some(&abort),
+                            initial_stream_epoch,
+                        );
+                        abort.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(message);
+                    }
+                };
+                match crate::am_native::store_playback::prepare_streaming_cache(
+                    &runtime,
+                    None,
+                    &fallback_stream,
+                    &song_cache,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        resolved = fallback_stream;
+                        path
+                    }
+                    Err(fallback_error) => {
+                        let _ = fallback_error;
+                        let message = web_am_native_error(
+                            first_error,
+                            expected_gen,
+                            Some(&abort),
+                            initial_stream_epoch,
+                        );
+                        abort.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(message);
+                    }
+                }
+            }
+        };
+        if let Some(eg) = expected_gen {
+            if native_player::current_session_gen() != eg {
+                abort.store(true, std::sync::atomic::Ordering::Release);
+                return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+            }
+        }
+        if crate::am_native::store_playback::current_stream_epoch() != initial_stream_epoch {
+            abort.store(true, std::sync::atomic::Ordering::Release);
+            return Err(native_player::DOWNLOAD_CANCELLED_ERR.to_string());
+        }
+        let local_path_str = local_path.to_string_lossy().into_owned();
+        let stream = backends::ResolvedAudioStream {
+            url: format!("file:///{}", local_path_str.replace('\\', "/")),
+            file_ext: "m4a".to_string(),
+            quality_label: resolved.quality_label.clone(),
+            nominal_bitrate_kbps: resolved.bit_rate.unwrap_or(0) / 1000,
+            is_trial: false,
+            codec: resolved.codec.clone(),
+            local_path: Some(local_path_str),
+            ..Default::default()
+        };
+        let abort_for_start = std::sync::Arc::clone(&abort);
+        let phase_for_start = std::sync::Arc::clone(&cancel_phase);
+        let start_expected_gen = expected_gen;
+        if expected_gen.is_some() {
+            // Handoff window: `start_playback_file_for_gen` validates `eg` and
+            // immediately bumps the session generation once. Accept both until
+            // the worker is actually running, then switch to queue tracking.
+            cancel_phase.store(1, std::sync::atomic::Ordering::Release);
+        }
+        let started = tokio::task::spawn_blocking(move || {
+            native_player::start_playback_file_for_gen(
+                "web-am",
+                queue_replace,
+                jump_index,
+                stream,
+                local_path,
+                start_expected_gen,
+            )
+        })
+        .await;
+        match started {
+            Ok(Ok(state)) => {
+                abort_guard.1 = false;
+                if expected_gen.is_some() {
+                    phase_for_start.store(2, std::sync::atomic::Ordering::Release);
+                }
+                return Ok(state);
+            }
+            Ok(Err(error)) => {
+                abort_for_start.store(true, std::sync::atomic::Ordering::Release);
+                return Err(error);
+            }
+            Err(error) => {
+                abort_for_start.store(true, std::sync::atomic::Ordering::Release);
+                return Err(error.to_string());
+            }
         }
     }
     if let Some(entry_id) = track.id.strip_prefix(am_import::AM_PENDING_ID_PREFIX) {
@@ -1993,9 +2390,9 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::PluginInvokeMenuAction { .. } => "PluginInvokeMenuAction",
         UiAction::PluginSchemaAction { .. } => "PluginSchemaAction",
         UiAction::StartWebAmLogin => "StartWebAmLogin",
-        UiAction::ToggleWebAmWindow => "ToggleWebAmWindow",
-        UiAction::SyncWebAmToken => "SyncWebAmToken",
-        UiAction::ShutdownWebAm => "ShutdownWebAm",
+        UiAction::NativeAmLoginSubmit => "NativeAmLoginSubmit",
+        UiAction::NativeAmLoginCancel => "NativeAmLoginCancel",
+        UiAction::NativeAmLogout => "NativeAmLogout",
         UiAction::StartSpotifyLogin => "StartSpotifyLogin",
         UiAction::ToggleSpotifyWindow => "ToggleSpotifyWindow",
         UiAction::SyncSpotifyToken => "SyncSpotifyToken",
@@ -2096,9 +2493,6 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleDownloadEmbedTags => "ToggleDownloadEmbedTags",
         UiAction::ToggleDownloadEmbedLyrics => "ToggleDownloadEmbedLyrics",
         UiAction::ToggleDownloadExportLrc => "ToggleDownloadExportLrc",
-        UiAction::ToggleBinauralEnabled
-        | UiAction::ToggleBinauralBypass
-        | UiAction::SetBinauralPreset(_) => "BinauralConfig",
         UiAction::CheckForUpdates | UiAction::StartAutoUpdateNow | UiAction::SetUpdateChannel(_) => "Updater",
         UiAction::SetUiSurfaceStyle(_) => "SetUiSurfaceStyle",
         UiAction::SetFrostedGlassOpacity(_) | UiAction::ScrubFrostedGlassOpacity(_) => {

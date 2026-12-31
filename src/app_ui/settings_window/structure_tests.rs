@@ -111,6 +111,12 @@ const REMOVED: &[&str] = &[
     "TogglePerfWatchGpu", "TogglePerfWatchRam", "TogglePerfWatchVram",
     // 清空全部 covers the page cache; 恢复默认主题 covers the custom colours.
     "ClearPageCache", "ResetCustomTheme",
+    // Legacy Edge MusicKit web player controls; Apple Music Web is now native.
+    "ToggleWebAmWindow", "SyncWebAmToken", "ShutdownWebAm",
+    // Removed old local virtual-cable / preset binaural renderer.
+    "ToggleBinauralEnabled", "ToggleBinauralBypass", "SetBinauralPreset",
+    "AdjustBinauralWidth", "AdjustBinauralRoom",
+    "ScrubBinauralWidth", "ScrubBinauralRoom",
 ];
 
 /// Shown by the settings route only, which has a level above the pages.
@@ -198,7 +204,7 @@ fn everything_on(ui: &mut AppUi) {
         font_family: font("Demo"),
     }];
     ui.execute_action(UiAction::ApplyThemePreset(1));
-    ui.binaural.active = true;
+    ui.settings.web_am_dolby_binaural = true;
     ui.nas_editor.open = true;
     ui.custom_source_ui.registry = page_custom_sources::tests::demo_registry();
     let mut tasks = page_custom_sources::tests::demo_tasks();

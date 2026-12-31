@@ -595,7 +595,7 @@ impl AppUi {
             } else {
                 let ready_hint = match tm.target_backend {
                     PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
-                        if self.settings.user_token.trim().is_empty()
+                        if !self.has_am_user_token()
                             && !tm.fallback_download_to_am_library
                         {
                             "提示：尚未绑定 Apple Music Media-User-Token，请先前往「设置」绑定后再复制。"

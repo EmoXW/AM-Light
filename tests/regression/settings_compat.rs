@@ -63,7 +63,13 @@ fn settings_v2_legacy_minimal_json_deserializes_with_safe_defaults() {
     legacy.save_to_paths(&paths);
     let reloaded = AppSettings::load_from_paths(&paths).expect("reload sandbox settings");
     assert_eq!(reloaded.storefront, "cn");
-    assert_eq!(reloaded.user_token, "legacy_tok_123");
+    assert!(
+        reloaded.user_token.is_empty(),
+        "Media-User-Token must stay memory-only and never be serialized to settings"
+    );
+    let saved_text = std::fs::read_to_string(&paths[0]).expect("read saved settings");
+    assert!(!saved_text.contains("user_token"));
+    assert!(!saved_text.contains("TopSecretLegacyToken"));
     assert!(
         reloaded.liquid_glass_v2_migrated && reloaded.liquid_glass_enabled,
         "load_from_paths must apply one-time liquid glass v2 migration"

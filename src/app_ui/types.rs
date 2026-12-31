@@ -698,11 +698,15 @@ impl PlaylistProgressThrottle {
 
 pub enum AsyncMsg {
     HomeLoaded {
+        epoch: u64,
         albums: Vec<MediaCardItem>,
         playlists: Vec<MediaCardItem>,
         songs: Vec<AgentTrackInput>,
     },
-    RadioLoaded(Vec<MediaCardItem>),
+    RadioLoaded {
+        epoch: u64,
+        cards: Vec<MediaCardItem>,
+    },
     // --- Phase 3 Theme & Lyrics Presets ---
     ThemePackImported(Result<(crate::plugins::theme_and_presets::AmThemePackV2, PathBuf), String>),
     ThemePackExported(Result<PathBuf, String>),
@@ -726,6 +730,7 @@ pub enum AsyncMsg {
     },
     LibrarySongsLoaded {
         backend: PlaybackBackend,
+        epoch: u64,
         songs: Vec<AgentTrackInput>,
     },
     SidebarPlaylistsLoaded {
@@ -755,6 +760,7 @@ pub enum AsyncMsg {
     },
     PlaylistBackgroundUpdated {
         backend: PlaybackBackend,
+        epoch: u64,
         data: ContainerDetailData,
     },
     PeriodicPlaylistSyncDue,
@@ -791,7 +797,6 @@ pub enum AsyncMsg {
     AgentStatusUpdated(AgentStatus),
     AudioPrefsLoaded(AudioPrefs),
     DevicesLoaded(Vec<AudioOutputDevice>),
-    BinauralUpdated(BinauralStatus),
     AuthVerified(AuthVerifyResult),
     ArtworkBytes {
         url: String,
@@ -808,6 +813,7 @@ pub enum AsyncMsg {
     },
     DetailPrefetched {
         backend: PlaybackBackend,
+        epoch: u64,
         req_kind: String,
         expected_id: String,
         res: Result<(ContainerDetailData, Option<DetailExtraMeta>), String>,
@@ -875,9 +881,18 @@ pub enum AsyncMsg {
         report: AmpCompatReport,
         banner: Option<(String, bool)>,
     },
-    HomeShelvesLoaded(Vec<EditorialShelf>),
-    BrowseShelvesLoaded(Vec<EditorialShelf>),
-    RadioShelvesLoaded(Vec<EditorialShelf>),
+    HomeShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
+    BrowseShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
+    RadioShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
     TrackMotionVideoResolved {
         track_key: String,
         video_url: Option<String>,
@@ -1026,6 +1041,12 @@ pub enum AsyncMsg {
         gen: u64,
     },
     WebAmStatusUpdated(WebAmStatus),
+    NativeAmMediaTokenUpdated {
+        epoch: u64,
+        account_id: Option<String>,
+        token: Option<String>,
+        warning: Option<String>,
+    },
     SpotifyStatusUpdated(spotify_player::SpotifyWebStatus),
     SpotifyAccountVerified {
         token: String,
@@ -1123,7 +1144,10 @@ pub enum AsyncMsg {
         playlist_id: String,
         notice: String,
     },
-    AmSidebarPlaylistsCacheRefreshed(Vec<MediaCardItem>),
+    AmSidebarPlaylistsCacheRefreshed {
+        epoch: u64,
+        cards: Vec<MediaCardItem>,
+    },
     AmSyncEntryStatusUpdated {
         entry_id: String,
         status: am_import::AmSyncVerifyStatus,
@@ -1380,8 +1404,6 @@ pub enum ActiveDrag {
         cur_x: f32,
         dragged: bool,
     },
-    BinauralWidth(RectF),
-    BinauralRoom(RectF),
     WindowCornerRadius(RectF),
     AnimationSpeed(RectF),
     LiquidGlassRefraction(RectF),
@@ -1413,6 +1435,19 @@ pub enum ActiveDrag {
         grab_offset_y: f32,
     },
     AlphaIndexScrub(RectF),
+    DolbyHead {
+        last_x: f32,
+        last_y: f32,
+    },
+    DolbyObjectClick,
+    DolbyGainSlider {
+        id: u16,
+        slider: RectF,
+    },
+    DolbyMarquee {
+        start_x: f32,
+        start_y: f32,
+    },
     CompactTabBar {
         track: RectF,
         press_x: f32,
@@ -1814,9 +1849,9 @@ pub enum UiAction {
     SetThemeMode(AppThemeMode),
     SetPlaybackBackend(PlaybackBackend),
     StartWebAmLogin,
-    ToggleWebAmWindow,
-    SyncWebAmToken,
-    ShutdownWebAm,
+    NativeAmLoginSubmit,
+    NativeAmLoginCancel,
+    NativeAmLogout,
     StartSpotifyLogin,
     ToggleSpotifyWindow,
     SyncSpotifyToken,
@@ -2384,14 +2419,10 @@ pub enum UiAction {
     OpenWhatsNewModal,
     DismissWhatsNewModal,
     OpenUrl(String),
-    // Hidden-by-default spatial audio flavor disclosure
-    ToggleBinauralEnabled,
-    ToggleBinauralBypass,
-    SetBinauralPreset(String),
-    AdjustBinauralWidth(f32),
-    AdjustBinauralRoom(f32),
-    ScrubBinauralWidth(RectF),
-    ScrubBinauralRoom(RectF),
+    /// Apple Music Web only: toggle the Dolby Atmos renderer.
+    ToggleWebAmDolbyBinaural,
+    /// Apple Music Web Dolby output mode: 0 binaural, 1 speaker 7.1.4, 2 passthrough.
+    SetDolbyOutputMode(u8),
     DismissBanner,
 }
 

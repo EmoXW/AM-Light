@@ -165,6 +165,20 @@ pub fn roaming_root() -> Option<PathBuf> {
 }
 
 /// Primary Local root: `%LOCALAPPDATA%\AMLight` (no fallback to `%APPDATA%`).
+/// Legacy virtual-cable binaural restore marker under `%LOCALAPPDATA%\AMLight`.
+pub fn binaural_restore_marker_path_in_base(local_app_data: &Path) -> PathBuf {
+    local_app_data
+        .join("AMLight")
+        .join("binaural_restore_device.txt")
+}
+
+/// Pre-migration legacy marker under `%LOCALAPPDATA%\com.local.amlight`.
+pub fn legacy_binaural_restore_marker_path_in_base(local_app_data: &Path) -> PathBuf {
+    local_app_data
+        .join("com.local.amlight")
+        .join("binaural_restore_device.txt")
+}
+
 pub fn local_root_strict() -> Option<PathBuf> {
     if let Some(ov) = active_test_override() {
         return Some(ov.join("local").join("AMLight"));

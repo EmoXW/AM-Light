@@ -180,20 +180,22 @@ fn recursive_app_ui_settings_spatial_page_and_atmos_gate() {
         .find(|(_, prod)| prod.contains("fn draw_settings_page"))
         .expect("fn draw_settings_page must exist in app_ui module");
     let src = &settings_file.1;
-    // Spatial audio has a page of its own, and its options need the switch above them.
+    // Spatial audio now carries only the Apple Music Web Dolby binaural switch;
+    // the removed virtual-cable presets must stay gone.
     let spatial = src
         .find("fn draw_settings_spatial_audio")
         .expect("spatial audio page");
-    let switch = src[spatial..]
-        .find("UiAction::ToggleBinauralEnabled")
-        .expect("spatial switch");
-    let gate = src[spatial..].find("\n        if on {").expect("gate of the options");
-    let presets = src[spatial..]
-        .find("UiAction::SetBinauralPreset")
-        .expect("presets");
-    assert!(switch < gate && gate < presets);
-    // Dolby Atmos is not on that page. It is drawn once, only while it can be set back.
-    assert_eq!(src.matches("\"杜比全景声\"").count(), 1);
+    let spatial_end = src[spatial..]
+        .find("fn draw_settings_subpage_library")
+        .map(|p| spatial + p)
+        .unwrap_or(src.len());
+    let spatial_src = &src[spatial..spatial_end];
+    assert!(spatial_src.contains("UiAction::ToggleWebAmDolbyBinaural"));
+    assert!(!spatial_src.contains("ToggleBinauralEnabled"));
+    assert!(!spatial_src.contains("SetBinauralPreset"));
+    // Spatial audio exposes the Apple Music Web Dolby renderer and its output mode.
+    assert!(spatial_src.contains("UiAction::SetDolbyOutputMode"));
+    // The Apple Music playback page still gates its Atmos selector row.
     let gate = src.find("\n        if show_atmos {").expect("Dolby Atmos gate");
     let title = src.find("\"杜比全景声\"").expect("Dolby Atmos title");
     assert!(gate < title && title - gate < 600);
@@ -214,8 +216,8 @@ fn recursive_lib_com_security_init_order_and_visualizer_isolation() {
         .find("init_process_com_security()")
         .expect("init_process_com_security call");
     let restore_pos = run_body
-        .find("restore_stale_routing_on_startup()")
-        .expect("restore_stale_routing_on_startup call");
+        .find("restore_legacy_routing_on_startup()")
+        .expect("restore_legacy_routing_on_startup call");
     let d2d_pos = run_body
         .find("D2DRenderer::new")
         .expect("D2DRenderer::new call");
@@ -288,7 +290,7 @@ fn recursive_app_paths_centralization_gate() {
             continue;
         }
         let norm = path.to_string_lossy().replace('\\', "/");
-        if norm.ends_with("src/paths.rs") || norm.ends_with("src/binaural_dsp.rs") {
+        if norm.ends_with("src/paths.rs") {
             continue;
         }
         let full = std::fs::read_to_string(path).expect("read rs");

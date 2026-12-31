@@ -1505,7 +1505,7 @@ impl AppUi {
 
         let songs = self.lib_songs_with_hybrid_arc();
         if self.settings.playback_backend.is_apple_music()
-            && self.settings.user_token.is_empty()
+            && !self.has_am_user_token()
             && songs.is_empty()
         {
             self.alpha_index.visible = false;
@@ -3740,7 +3740,27 @@ impl AppUi {
         y: f32,
         w: f32,
     ) -> f32 {
+        let is_web = self.settings.playback_backend == PlaybackBackend::AppleMusicWeb;
         let app_ready = self.official_account.signed_in || self.agent_status.connected;
+        let title = if is_web { "登录 Apple ID" } else { "同步资料库" };
+        let body = if is_web {
+            "使用应用内 Apple ID 原生登录后，可同步播放列表、收藏并播放无损音频。"
+        } else if app_ready {
+            "已连接 Apple Music 应用。粘贴授权令牌后可同步播放列表和收藏。"
+        } else {
+            "请先在 Apple Music 应用中登录并播放任意歌曲 1 秒，再粘贴授权令牌。"
+        };
+        let actions = if is_web {
+            vec![
+                ("登录 Apple ID", UiAction::StartWebAmLogin),
+                ("查看帮助", Self::sources_help()),
+            ]
+        } else {
+            vec![
+                ("粘贴令牌", UiAction::PasteUserToken),
+                ("查看帮助", Self::sources_help()),
+            ]
+        };
         self.draw_empty_state(
             r,
             x0,
@@ -3748,16 +3768,9 @@ impl AppUi {
             w,
             EmptyState {
                 icon: SfIcon::Albums,
-                title: "同步资料库",
-                body: if app_ready {
-                    "已连接 Apple Music 应用。粘贴授权令牌后可同步播放列表和收藏。"
-                } else {
-                    "请先在 Apple Music 应用中登录并播放任意歌曲 1 秒，再粘贴授权令牌。"
-                },
-                actions: vec![
-                    ("粘贴令牌", UiAction::PasteUserToken),
-                    ("查看帮助", Self::sources_help()),
-                ],
+                title,
+                body,
+                actions,
                 accent: self.settings.playback_backend.accent_color(),
             },
         )

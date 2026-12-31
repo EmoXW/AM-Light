@@ -147,7 +147,6 @@ impl AppUi {
         native_player::set_repeat_mode(mode);
         spotify_player::set_repeat_mode(mode);
         am_agent::set_desired_repeat_mode(mode);
-        web_am_player::set_desired_repeat_mode(mode);
     }
 
     /// Runs `f` with its playback starts marked as automatic: when one fails, the next song is
@@ -418,6 +417,67 @@ impl AppUi {
             self.set_banner(fault.text, true);
             return;
         }
+        let current = native_player::current_session_gen() == fault.gen;
+        if !current {
+            self.set_banner(fault.text, true);
+            return;
+        }
+        let quality_label = native_player::get_playback_state()
+            .audio_quality
+            .or_else(|| self.smtc.audio_quality.clone())
+            .unwrap_or_default();
+        let lower_quality = quality_label.to_ascii_lowercase();
+        let current_is_dolby = quality_label.contains("杜比")
+            || lower_quality.contains("dolby")
+            || lower_quality.contains("atmos");
+        let current_is_aac = !current_is_dolby
+            && (lower_quality.contains("aac") || quality_label.contains("高效"));
+        if fault.kind != PlaybackFaultKind::Device
+            && self.effective_playing_backend() == PlaybackBackend::AppleMusicWeb
+            && !current_is_aac
+            && (runtime_ctx::native_am_quality_level_is_lossless()
+                || runtime_ctx::dolby_binaural_enabled())
+            && !runtime_ctx::is_web_am_aac_fallback_retry_gen(fault.gen)
+        {
+            if let Some(track) = native_player::get_queue_tracks()
+                .get(native_player::get_queue_index())
+                .cloned()
+            {
+                let retry_auto = native_player::is_auto_start(fault.gen);
+                let stereo_retry = current_is_dolby
+                    && runtime_ctx::native_am_quality_level_is_lossless();
+                let armed = if stereo_retry {
+                    runtime_ctx::arm_web_am_stereo_fallback(&track.id)
+                } else {
+                    runtime_ctx::arm_web_am_aac_fallback(&track.id)
+                };
+                if armed {
+                    match native_player::jump_to_queue_index_with_auto(
+                        native_player::get_queue_index(),
+                        retry_auto,
+                    ) {
+                        Ok(_) => {
+                            runtime_ctx::mark_web_am_aac_fallback_retry_gen(
+                                native_player::current_session_gen(),
+                            );
+                            self.clear_playback_loading();
+                            self.set_banner(
+                                if stereo_retry {
+                                    "杜比音轨播放失败，正在降级为立体声重试"
+                                } else {
+                                    "无损/高解析度音轨播放失败，正在降级为 AAC 重试"
+                                }.to_string(),
+                                false,
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            runtime_ctx::disarm_web_am_aac_fallback(&track.id);
+                        }
+                    }
+                }
+            }
+        }
         let skip = match fault.kind {
             PlaybackFaultKind::FormatUnsupported => true,
             PlaybackFaultKind::Track => {
@@ -425,12 +485,7 @@ impl AppUi {
             }
             PlaybackFaultKind::Device => false,
         };
-        let current = native_player::current_session_gen() == fault.gen;
-        if current {
-            self.on_song_failed(fault.text, skip);
-        } else {
-            self.set_banner(fault.text, true);
-        }
+        self.on_song_failed(fault.text, skip);
     }
 
     /// Shows why a song did not play and, with `skip`, moves on to the next one.

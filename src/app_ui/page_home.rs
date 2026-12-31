@@ -1695,7 +1695,7 @@ impl AppUi {
                 self.lib_cards.insert("recent".to_string(), cards);
                 return out;
             }
-            if be.is_apple_music() && self.settings.user_token.is_empty() {
+            if be.is_apple_music() && !self.has_am_user_token() {
                 return self.draw_connect_account_prompt(r, x0, y, w);
             }
             if self.is_showing_loading_skeleton() {
@@ -2911,7 +2911,7 @@ impl AppUi {
 
         if requires_token
             && self.settings.playback_backend.is_apple_music()
-            && self.settings.user_token.is_empty()
+            && !self.has_am_user_token()
         {
             return self.draw_connect_account_prompt(r, x0, y, w);
         }

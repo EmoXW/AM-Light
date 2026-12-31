@@ -33,8 +33,9 @@ use symphonia::core::units::{Time, TimeBase, Timestamp};
 use windows::core::HRESULT;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
-    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE_0,
+    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_SERVICE_NOT_RUNNING,
+    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE_0,
 };
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (integer PCM).
@@ -246,7 +247,7 @@ fn clear_status_of(gen: u64) {
 
 /// Picks the text for the active UI language: `zh` for Simplified Chinese, then
 /// `[Traditional Chinese, English, Japanese, Korean]`.
-fn l10n(zh: &str, other: [&str; 4]) -> String {
+pub(super) fn l10n(zh: &str, other: [&str; 4]) -> String {
     use crate::i18n::ResolvedLang;
     match crate::i18n::active_resolved_language() {
         ResolvedLang::ZhCn => zh,
@@ -306,6 +307,7 @@ fn format_candidates(bits: u32) -> Vec<OutFormat> {
 
 /// Writes left-justified `i32` samples into a little-endian device buffer.
 /// Only the low bits the container drops are discarded; callers guarantee they are zero.
+#[cfg(test)]
 fn pack_samples(src: &[i32], container_bytes: usize, dst: &mut [u8]) {
     match container_bytes {
         2 => {
@@ -327,7 +329,60 @@ fn pack_samples(src: &[i32], container_bytes: usize, dst: &mut [u8]) {
     }
 }
 
+/// Packs samples into the device layout while checking the declared low-bit
+/// mask and verifying the packed bytes in the same pass. Returns
+/// `(samples_beyond_declared_bits, packing_mismatches)`.
+fn pack_samples_checked(
+    src: &[i32],
+    container_bytes: usize,
+    dst: &mut [u8],
+    low_mask: i32,
+) -> (u64, u64) {
+    let mut beyond = 0u64;
+    let mut mismatches = 0u64;
+    match container_bytes {
+        2 => {
+            for (s, d) in src.iter().zip(dst.chunks_exact_mut(2)) {
+                let v = (*s >> 16) as i16;
+                *d.first_mut().unwrap() = v as u8;
+                *d.get_mut(1).unwrap() = (v >> 8) as u8;
+                if (v as i32).wrapping_shl(16) != *s {
+                    mismatches += 1;
+                }
+                if *s & low_mask != 0 {
+                    beyond += 1;
+                }
+            }
+        }
+        3 => {
+            for (s, d) in src.iter().zip(dst.chunks_exact_mut(3)) {
+                let b = s.to_le_bytes();
+                d[0] = b[1];
+                d[1] = b[2];
+                d[2] = b[3];
+                if i32::from_le_bytes([0, b[1], b[2], b[3]]) != *s {
+                    mismatches += 1;
+                }
+                if *s & low_mask != 0 {
+                    beyond += 1;
+                }
+            }
+        }
+        _ => {
+            for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
+                let b = s.to_le_bytes();
+                d.copy_from_slice(&b);
+                if *s & low_mask != 0 {
+                    beyond += 1;
+                }
+            }
+        }
+    }
+    (beyond, mismatches)
+}
+
 /// Reads a device buffer back into left-justified `i32` samples (inverse of [`pack_samples`]).
+#[cfg(test)]
 fn unpack_sample(src: &[u8], container_bytes: usize) -> i32 {
     match container_bytes {
         2 => (i16::from_le_bytes([src[0], src[1]]) as i32) << 16,
@@ -685,8 +740,31 @@ impl LosslessSource {
                 continue;
             }
             let total = frames * self.ch;
+            if decoded.samples_interleaved() != total {
+                decode_errors += 1;
+                self.skipped_packets += 1;
+                self.checksum_eligible = false;
+                crate::logger::warn(
+                    "bitperfect",
+                    &format!(
+                        "解码缓冲通道布局异常（期望 {} 个交错样本，实际 {}）",
+                        total,
+                        decoded.samples_interleaved()
+                    ),
+                );
+                if decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err("无损解码输出格式异常，无法继续无损直通".to_string());
+                }
+                continue;
+            }
+            // Avoid zero-filling the whole packet before overwriting it; the
+            // interleaved copy below writes every element before `out` is read.
             out.clear();
-            out.resize(total, 0);
+            out.reserve(total);
+            // SAFETY: the interleaved sample count equals `total` and the copy
+            // fills all `total` elements before `out` is read (subsequent code
+            // only truncates/drains it).
+            unsafe { out.set_len(total) };
             decoded.copy_to_slice_interleaved::<i32, _>(&mut out[..]);
 
             if let Some(required) = self.skip_to_ts {
@@ -801,6 +879,15 @@ fn try_open_lossless_source(
             is_lossless_container_extension(&ext),
         )
     } else {
+        if let Some(source) =
+            crate::am_native::store_playback::growing_media_source_for(std::path::Path::new(trimmed))
+        {
+            return LosslessSource::from_media_source(
+                source,
+                &hint,
+                is_lossless_container_extension(&ext),
+            );
+        }
         let f = File::open(trimmed).map_err(|e| format!("无法打开音频文件: {e}"))?;
         LosslessSource::from_media_source(Box::new(f), &hint, is_lossless_container_extension(&ext))
     }
@@ -836,6 +923,78 @@ fn hr_eq(e: &windows::core::Error, hr: HRESULT) -> bool {
     e.code() == hr
 }
 
+/// Localized explanation for common WASAPI exclusive HRESULTs.
+pub(super) fn audio_hresult_text(hr: HRESULT) -> Option<String> {
+    if hr == AUDCLNT_E_DEVICE_IN_USE {
+        Some(msg_device_busy())
+    } else if hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        Some(msg_exclusive_not_allowed())
+    } else if hr == AUDCLNT_E_DEVICE_INVALIDATED {
+        Some(msg_device_lost())
+    } else if hr == AUDCLNT_E_UNSUPPORTED_FORMAT || hr == E_INVALIDARG_HR {
+        Some(l10n(
+            "输出设备不支持此音频格式或采样率",
+            [
+                "輸出裝置不支援此音訊格式或取樣率",
+                "The output device does not support this audio format or sample rate",
+                "出力デバイスはこの音声形式またはサンプルレートに対応していません",
+                "출력 장치가 이 오디오 형식 또는 샘플레이트를 지원하지 않습니다",
+            ],
+        ))
+    } else if hr == AUDCLNT_E_SERVICE_NOT_RUNNING {
+        Some(l10n(
+            "Windows 音频服务未运行",
+            [
+                "Windows 音訊服務未執行",
+                "The Windows audio service is not running",
+                "Windows オーディオ サービスが実行されていません",
+                "Windows 오디오 서비스가 실행되고 있지 않습니다",
+            ],
+        ))
+    } else if hr == HRESULT(0x8007_0005_u32 as i32) {
+        Some(l10n(
+            "没有权限访问音频输出设备",
+            [
+                "沒有權限存取音訊輸出裝置",
+                "No permission to access the audio output device",
+                "オーディオ出力デバイスへのアクセス権がありません",
+                "오디오 출력 장치에 액세스할 권한이 없습니다",
+            ],
+        ))
+    } else {
+        None
+    }
+}
+
+/// A readable message for an HRESULT, never a bare `0x00000000`.
+pub(super) fn describe_hresult(hr: HRESULT, fallback_zh: &str, fallback_other: [&str; 4]) -> String {
+    let fallback = l10n(fallback_zh, fallback_other);
+    if let Some(text) = audio_hresult_text(hr) {
+        return text;
+    }
+    let code = hr.0 as u32;
+    if code == 0 {
+        fallback
+    } else {
+        format!("{fallback}（错误码 0x{code:08X}）")
+    }
+}
+
+fn clean_win_error(e: &windows::core::Error) -> String {
+    let text = e.to_string();
+    let cleaned = text
+        .replace("(0x00000000)", "")
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("The operation completed successfully.") {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
 fn describe_init_error(e: &windows::core::Error) -> BpError {
     if hr_eq(e, AUDCLNT_E_DEVICE_IN_USE) {
         BpError::DeviceBusy
@@ -844,7 +1003,32 @@ fn describe_init_error(e: &windows::core::Error) -> BpError {
     } else if hr_eq(e, AUDCLNT_E_DEVICE_INVALIDATED) {
         BpError::DeviceLost(String::new())
     } else {
-        BpError::Other(format!("独占模式初始化失败: {e}"))
+        let fallback = l10n(
+            "独占模式初始化失败",
+            [
+                "獨佔模式初始化失敗",
+                "Exclusive-mode initialization failed",
+                "排他モードの初期化に失敗しました",
+                "단독 모드 초기화에 실패했습니다",
+            ],
+        );
+        if let Some(text) = audio_hresult_text(e.code()) {
+            BpError::Other(text)
+        } else {
+            let detail = clean_win_error(e);
+            let code = e.code().0 as u32;
+            BpError::Other(if detail.is_empty() {
+                if code == 0 {
+                    fallback
+                } else {
+                    format!("{fallback}（错误码 0x{code:08X}）")
+                }
+            } else if code == 0 {
+                format!("{fallback}：{detail}")
+            } else {
+                format!("{fallback}：{detail}（错误码 0x{code:08X}）")
+            })
+        }
     }
 }
 
@@ -1010,7 +1194,7 @@ unsafe fn open_exclusive_sink(
     })
 }
 
-fn msg_device_busy() -> String {
+pub(super) fn msg_device_busy() -> String {
     l10n(
         "输出设备已被其他程序独占",
         [
@@ -1022,7 +1206,7 @@ fn msg_device_busy() -> String {
     )
 }
 
-fn msg_exclusive_not_allowed() -> String {
+pub(super) fn msg_exclusive_not_allowed() -> String {
     l10n(
         "系统未允许独占此设备。请在“声音设置 → 设备属性 → 其他设备属性 → 高级”中启用“允许应用程序独占控制该设备”",
         [
@@ -1034,7 +1218,7 @@ fn msg_exclusive_not_allowed() -> String {
     )
 }
 
-fn msg_device_lost() -> String {
+pub(super) fn msg_device_lost() -> String {
     l10n(
         "输出设备已断开或配置已更改",
         [
@@ -1049,17 +1233,17 @@ fn msg_device_lost() -> String {
 fn msg_format_unsupported(sr: u32, bits: u32, ch: usize) -> String {
     let fmt = format!("{} / {bits}-bit / {ch} ch", format_rate(sr));
     l10n(
-        "输出设备不支持以 {} 独占播放",
+        "无法以 {} 独占播放：输出设备不支持此采样率、位深或声道数",
         [
-            "輸出裝置不支援以 {} 獨佔播放",
-            "The output device does not support {} in exclusive mode",
-            "出力デバイスは {} の排他再生に対応していません",
-            "출력 장치가 {} 단독 재생을 지원하지 않습니다",
+            "無法以 {} 獨佔播放：輸出裝置不支援此取樣率、位元深度或聲道數",
+            "Cannot play {} in exclusive mode: the output device does not support this sample rate, bit depth, or channel count",
+            "{} を排他再生できません：出力デバイスはこのサンプルレート、ビット深度、またはチャンネル数に対応していません",
+            "{} 단독 재생을 할 수 없습니다: 출력 장치가 이 샘플레이트, 비트 깊이 또는 채널 수를 지원하지 않습니다",
         ],
     )
     .replace("{}", &fmt)
 }
-fn format_rate(sr: u32) -> String {
+pub(super) fn format_rate(sr: u32) -> String {
     if sr % 1000 == 0 {
         format!("{} kHz", sr / 1000)
     } else {
@@ -1112,10 +1296,86 @@ fn gain_for_volume(vol: f64) -> Option<f64> {
 // Decoder thread
 // ---------------------------------------------------------------------------------------------
 
+/// Contiguous FIFO of decoded samples. The decoder appends whole packets and
+/// the render thread consumes device-sized chunks; a plain contiguous buffer
+/// avoids the per-element bookkeeping of `VecDeque` on the audio hot path.
+#[derive(Default)]
+struct SampleQueue {
+    buf: Vec<i32>,
+    head: usize,
+}
+
+impl SampleQueue {
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.head)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    fn as_slice(&self) -> &[i32] {
+        &self.buf[self.head..]
+    }
+
+    #[allow(dead_code)]
+    fn iter(&self) -> std::slice::Iter<'_, i32> {
+        self.as_slice().iter()
+    }
+
+    fn ensure_capacity(&mut self, total: usize) {
+        if self.head > 0 {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        if self.buf.capacity() < total {
+            self.buf.reserve(total - self.buf.len());
+        }
+    }
+
+    fn extend_from_slice(&mut self, src: &[i32]) {
+        if src.is_empty() {
+            return;
+        }
+        if self.head > 0 && self.buf.len() + src.len() > self.buf.capacity() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        self.buf.extend_from_slice(src);
+    }
+
+    fn drain_into(&mut self, dst: &mut Vec<i32>, n: usize) -> usize {
+        let n = n.min(self.len());
+        if n == 0 {
+            return 0;
+        }
+        let end = self.head + n;
+        dst.extend_from_slice(&self.buf[self.head..end]);
+        self.head = end;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 65_536 && self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        n
+    }
+}
+
 #[derive(Default)]
 struct DecState {
     /// Decoded, interleaved, left-justified samples ready for the device.
-    queue: VecDeque<i32>,
+    queue: SampleQueue,
     eof: bool,
     error: Option<String>,
     /// Bumped by every seek request; chunks decoded for an older epoch are dropped.
@@ -1158,15 +1418,50 @@ fn seek_with_recovery(
     target_sec: f64,
     fallback_sec: f64,
 ) -> Result<f64, String> {
+    let growing_io_epoch = crate::am_native::store_playback::current_growing_io_epoch();
+    let is_http = url.trim_start().len() >= 4
+        && url.trim_start().as_bytes()[..4].eq_ignore_ascii_case(b"http");
+    if !is_http {
+        let path = std::path::Path::new(url);
+        if crate::am_native::store_playback::is_growing_path(path) {
+            let mut interrupted = || {
+                crate::am_native::store_playback::current_growing_io_epoch() != growing_io_epoch
+            };
+            match crate::am_native::store_playback::wait_for_growing_media_time(
+                path,
+                target_sec,
+                std::time::Duration::from_secs(30),
+                &mut interrupted,
+            ) {
+                Ok(crate::am_native::store_playback::GrowingWaitOutcome::Ready) => {}
+                Ok(crate::am_native::store_playback::GrowingWaitOutcome::Aborted) => {
+                    return Err("无损定位已取消".to_string())
+                }
+                Ok(crate::am_native::store_playback::GrowingWaitOutcome::TimedOut) => {
+                    return Ok(fallback_sec.max(0.0))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let interrupted = || {
+        crate::am_native::store_playback::current_growing_io_epoch() != growing_io_epoch
+    };
     let first_err = match src.seek_to(target_sec) {
         Ok(pos) => return Ok(pos),
         Err(e) => e,
     };
+    if interrupted() {
+        return Err("无损定位已取消".to_string());
+    }
     crate::logger::warn(
         "bitperfect",
         &format!("{first_err}; reopening the source once"),
     );
     if let Ok(Some(mut fresh)) = try_open_lossless_source(url, stream) {
+        if interrupted() {
+            return Err("无损定位已取消".to_string());
+        }
         if (fresh.sr, fresh.ch, fresh.bits) == (src.sr, src.ch, src.bits) {
             if let Ok(pos) = fresh
                 .seek_to(target_sec)
@@ -1177,6 +1472,9 @@ fn seek_with_recovery(
                 return Ok(pos);
             }
         }
+    }
+    if interrupted() {
+        return Err("无损定位已取消".to_string());
     }
     src.seek_to(fallback_sec).map_err(|_| first_err)
 }
@@ -1190,6 +1488,7 @@ fn run_decoder(
 ) {
     let mut chunk = Vec::new();
     let mut g = lock_dec(&dec);
+    g.queue.ensure_capacity(ahead_samples.saturating_add(16_384));
     g.refill_below = ahead_samples / 4 * 3;
     let mut filling = true;
     loop {
@@ -1229,7 +1528,7 @@ fn run_decoder(
             continue;
         }
         match res {
-            Ok(DecodedChunk::Data) => g.queue.extend(chunk.iter().copied()),
+            Ok(DecodedChunk::Data) => g.queue.extend_from_slice(&chunk),
             Ok(DecodedChunk::EndOfStream) => {
                 g.eof = true;
                 g.checksum = src.finish_checksum();
@@ -1247,6 +1546,9 @@ impl Drop for DecoderQuit {
     fn drop(&mut self) {
         lock_dec(&self.0).quit = true;
         self.0 .1.notify_all();
+        // Wake a decoder blocked reading a still-downloading cache file so a
+        // pause/stop/track change does not leave it waiting for the 30 s cap.
+        crate::am_native::store_playback::bump_growing_io_epoch();
     }
 }
 
@@ -1257,6 +1559,7 @@ fn is_session_over(stop: &AtomicBool, gen: u64) -> bool {
 /// Asks the decoder thread to seek without waiting for it; returns the request's epoch.
 /// Until the result arrives the queue stays empty (a failed seek is reported as a decoder error).
 fn begin_seek(dec: &DecShared, target_sec: f64, fallback_sec: f64) -> u64 {
+    crate::am_native::store_playback::bump_growing_io_epoch();
     let mut g = lock_dec(dec);
     g.epoch += 1;
     let epoch = g.epoch;
@@ -1354,7 +1657,7 @@ unsafe fn write_frames(
                 return Err(WriteError::Decoder(e));
             }
         }
-        scratch.extend(g.queue.drain(..n * ch));
+        g.queue.drain_into(scratch, n * ch);
         let drained = g.eof && g.queue.is_empty();
         if g.queue.len() < g.refill_below {
             dec.1.notify_all();
@@ -1368,24 +1671,31 @@ unsafe fn write_frames(
             *s = scale_sample(*s, gain, sink.fmt.valid_bits);
         }
         check.scaled += scratch.len() as u64;
-    } else {
-        let low_mask = low_bits_mask(info.bits);
-        check.beyond_declared_bits += scratch.iter().filter(|s| **s & low_mask != 0).count() as u64;
     }
 
     let cb = sink.fmt.container_bytes;
     let total_bytes = frames as usize * sink.block_align;
     let real_bytes = real * sink.block_align;
     staging.clear();
-    staging.resize(total_bytes, 0);
-    pack_samples(scratch, cb, &mut staging[..real_bytes]);
-
-    // Check the packed bytes against the samples they were made from.
-    for (i, s) in scratch.iter().enumerate() {
-        if unpack_sample(&staging[i * cb..i * cb + cb], cb) != *s {
-            check.mismatches += 1;
-        }
+    staging.reserve(total_bytes);
+    if gap == 0 && total_bytes == real_bytes {
+        // SAFETY: `pack_samples_checked` writes every byte of `real_bytes`
+        // (= `total_bytes`) immediately below before `staging` is read.
+        unsafe { staging.set_len(total_bytes) };
+    } else {
+        staging.resize(total_bytes, 0);
     }
+    // Declared-bit statistics apply only to unscaled, bit-perfect output;
+    // volume-scaled samples are rounded to the device's valid bits instead.
+    let low_mask = if gain.is_some() {
+        0
+    } else {
+        low_bits_mask(info.bits)
+    };
+    let (beyond, mismatches) =
+        pack_samples_checked(scratch, cb, &mut staging[..real_bytes], low_mask);
+    check.beyond_declared_bits += beyond;
+    check.mismatches += mismatches;
     check.samples += scratch.len() as u64;
     if gap > 0 {
         check.underruns += 1;
@@ -1819,11 +2129,14 @@ pub(super) fn render_bitperfect_loop(
         Err(e) => {
             let err = WorkerError {
                 kind: match e {
-                    BpError::FormatUnsupported { .. } => PlaybackFaultKind::FormatUnsupported,
                     BpError::Other(_) => PlaybackFaultKind::Track,
-                    BpError::DeviceBusy | BpError::ExclusiveNotAllowed | BpError::DeviceLost(_) => {
-                        PlaybackFaultKind::Device
-                    }
+                    // Exclusive-mode format/busy/policy failures are output-device faults:
+                    // keep the specific message visible instead of hiding it behind a
+                    // silent quality downgrade/retry.
+                    BpError::FormatUnsupported { .. }
+                    | BpError::DeviceBusy
+                    | BpError::ExclusiveNotAllowed
+                    | BpError::DeviceLost(_) => PlaybackFaultKind::Device,
                 },
                 text: e.text(),
             };
@@ -2445,6 +2758,23 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_error_texts_name_the_failure_and_never_show_bare_hex() {
+        let busy = audio_hresult_text(AUDCLNT_E_DEVICE_IN_USE).expect("busy text");
+        assert!(busy.contains("独占"), "busy={busy}");
+        let unsupported = audio_hresult_text(AUDCLNT_E_UNSUPPORTED_FORMAT).expect("format text");
+        assert!(unsupported.contains("采样率"), "unsupported={unsupported}");
+        let fmt = msg_format_unsupported(48_000, 24, 2);
+        assert!(fmt.contains("48 kHz") && fmt.contains("采样率"), "fmt={fmt}");
+        let zero = describe_hresult(HRESULT(0), "独占输出初始化失败", ["x"; 4]);
+        assert_eq!(zero, "独占输出初始化失败");
+        assert!(!zero.contains("0x"));
+        let unknown = describe_hresult(HRESULT(0x8000_4005_u32 as i32), "独占输出初始化失败", ["x"; 4]);
+        assert!(unknown.contains("独占输出初始化失败"));
+        assert!(unknown.contains("0x80004005"));
+        assert_ne!(unknown, "0x80004005");
+    }
+
+    #[test]
     fn non_transient_reopen_errors_do_not_retry() {
         assert!(BpError::ExclusiveNotAllowed.should_skip_reopen_retry());
         assert!(BpError::DeviceBusy.should_skip_reopen_retry());
@@ -2747,6 +3077,34 @@ mod tests {
                     *s,
                     "bits {bits} cb {cb}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_packing_matches_reference_and_counts_bits() {
+        let mut seed = 17u64;
+        for bits in [16u32, 24] {
+            let cb = (bits / 8) as usize;
+            let mask = !low_bits_mask(bits);
+            let src: Vec<i32> = (0..1024)
+                .map(|_| lcg(&mut seed) as i32 & mask)
+                .collect();
+            let mut got = vec![0u8; src.len() * cb];
+            let mut want = vec![0u8; src.len() * cb];
+            let (beyond, mismatches) =
+                pack_samples_checked(&src, cb, &mut got, low_bits_mask(bits));
+            pack_samples(&src, cb, &mut want);
+            assert_eq!(got, want);
+            assert_eq!((beyond, mismatches), (0, 0));
+            let mut noisy = src.clone();
+            noisy[0] |= 1;
+            let mut out = vec![0u8; noisy.len() * cb];
+            let (beyond, mismatches) =
+                pack_samples_checked(&noisy, cb, &mut out, low_bits_mask(bits));
+            assert_eq!(beyond, 1);
+            if cb < 4 {
+                assert_eq!(mismatches, 1);
             }
         }
     }

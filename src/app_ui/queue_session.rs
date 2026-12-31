@@ -53,7 +53,6 @@ enum EngineQueue {
     Included,
     Native,
     AppleMusicClient,
-    Web,
     Spotify,
 }
 
@@ -78,7 +77,6 @@ impl SavedQueue {
                 None
             }
             EngineQueue::AppleMusicClient => Some(am_agent::get_queue_tracks()),
-            EngineQueue::Web => Some(web_am_player::get_queue_tracks()),
             EngineQueue::Spotify => Some(spotify_player::get_queue_tracks()),
         };
         if let Some(tracks) = tracks {
@@ -164,7 +162,6 @@ impl AppUi {
         } else {
             match be {
                 PlaybackBackend::AppleMusicNative => EngineQueue::AppleMusicClient,
-                PlaybackBackend::AppleMusicWeb => EngineQueue::Web,
                 PlaybackBackend::Spotify => EngineQueue::Spotify,
                 _ => EngineQueue::Native,
             }

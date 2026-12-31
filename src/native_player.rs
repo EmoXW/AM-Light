@@ -45,12 +45,77 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 mod bitperfect;
 mod declick;
+mod dolby_exclusive;
 mod handover;
 pub use handover::set_next_song_callback;
 pub use bitperfect::{
     bitperfect_status_rev, bitperfect_status_text, is_enabled as is_bitperfect_enabled,
     set_enabled as set_bitperfect_enabled,
 };
+
+static DOLBY_STATUS: Lazy<RwLock<(u64, String)>> = Lazy::new(|| RwLock::new((0, String::new())));
+static DOLBY_STATUS_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Revision of the Dolby speaker/passthrough status line for UI invalidation.
+pub fn dolby_status_rev() -> u64 {
+    DOLBY_STATUS_REV.load(Ordering::Acquire)
+}
+
+/// Current Dolby exclusive output status (active mode or last clear error).
+pub fn dolby_status_text() -> String {
+    DOLBY_STATUS
+        .read()
+        .ok()
+        .map(|s| s.1.clone())
+        .unwrap_or_default()
+}
+
+pub(super) fn set_dolby_status(gen: u64, text: &str) {
+    let changed = match DOLBY_STATUS.write() {
+        Ok(mut s) if gen >= s.0 || gen == 0 => {
+            if s.0 == gen && s.1 == text {
+                false
+            } else {
+                *s = (gen, text.to_string());
+                true
+            }
+        }
+        _ => false,
+    };
+    if changed {
+        DOLBY_STATUS_REV.fetch_add(1, Ordering::AcqRel);
+        wake_ui();
+    }
+}
+
+/// Clears the Dolby output status line when the user changes output mode.
+pub fn clear_dolby_status_now() {
+    let changed = match DOLBY_STATUS.write() {
+        Ok(mut s) if !s.1.is_empty() => {
+            s.1.clear();
+            true
+        }
+        _ => false,
+    };
+    if changed {
+        DOLBY_STATUS_REV.fetch_add(1, Ordering::AcqRel);
+        wake_ui();
+    }
+}
+
+pub(super) fn clear_dolby_status(gen: u64) {
+    let changed = match DOLBY_STATUS.write() {
+        Ok(mut s) if s.0 == gen && !s.1.is_empty() => {
+            s.1.clear();
+            true
+        }
+        _ => false,
+    };
+    if changed {
+        DOLBY_STATUS_REV.fetch_add(1, Ordering::AcqRel);
+        wake_ui();
+    }
+}
 
 const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
@@ -268,7 +333,7 @@ fn publish_live_audio_clock(
     timeline_epoch: u64,
 ) {
     let rate = get_playback_rate();
-    let latency = crate::binaural_dsp::fast_binaural_latency_sec();
+    let latency = 0.0f64;
     let mut c = LIVE_AUDIO_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
     let first_pts = if active && session_gen != 0 && c.session_gen == session_gen {
         c.first_audio_pts_sec
@@ -730,6 +795,9 @@ fn set_paused_locked(g: &mut PlayerShared, paused: bool) {
 fn set_pending_seek_locked(g: &mut PlayerShared, seek: Option<f64>) {
     g.pending_seek_sec = seek;
     PENDING_SEEK_ARMED.store(seek.is_some(), Ordering::Release);
+    if seek.is_some() {
+        crate::am_native::store_playback::bump_growing_io_epoch();
+    }
 }
 
 fn stop_range_proxy_locked(g: &mut PlayerShared) -> Option<JoinHandle<()>> {
@@ -1077,6 +1145,15 @@ pub fn current_session_gen() -> u64 {
     PLAY_SESSION_GEN.load(Ordering::Acquire)
 }
 
+/// Local file currently opened by the player, if any. Stream cache eviction
+/// must never delete this path.
+pub fn currently_playing_path() -> Option<PathBuf> {
+    PLAYING_FILE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 #[inline]
 pub fn is_active() -> bool {
     NATIVE_ACTIVE.load(Ordering::Acquire)
@@ -1273,6 +1350,32 @@ pub fn set_auto_advance_gen_callback(cb: AutoAdvanceGenCb) {
     ) {
         g.auto_advance_gen_cb = Some(cb);
     }
+}
+
+/// Lightweight cancellation check: does the target track match the current or
+/// next queue entry without cloning the whole queue?
+pub fn queue_target_is_current_or_next(target_id: &str, target_adam: &str) -> bool {
+    let matches = |item: &AgentTrackInput| {
+        !target_id.is_empty() && item.id == target_id
+            || (!target_adam.is_empty() && item.effective_adam_id_str() == target_adam)
+    };
+    let check = |queue: &[AgentTrackInput], index: usize| -> bool {
+        if queue.is_empty() {
+            return false;
+        }
+        let index = index.min(queue.len().saturating_sub(1));
+        let current = queue.get(index).is_some_and(matches);
+        let next = queue.get(index + 1).is_some_and(matches)
+            || (index + 1 >= queue.len() && queue.first().is_some_and(matches));
+        current || next
+    };
+    if let Ok(Some(g)) = PLAYER.try_lock_tracked("native_player::queue_target_match") {
+        return check(&g.queue, g.queue_index);
+    }
+    if let Ok(ui) = LAST_UI_QUEUE.read() {
+        return check(&ui.queue, ui.queue_index);
+    }
+    false
 }
 
 pub fn get_queue_tracks() -> Vec<AgentTrackInput> {
@@ -1878,6 +1981,7 @@ pub fn restore_queue(state: QueueState) -> bool {
 /// Strictly non-blocking for the Win32 UI thread (`try_lock_tracked` only; the bumped
 /// `PLAY_SESSION_GEN` immediately stops any outgoing worker even if `PLAYER` is momentarily busy).
 pub fn begin_track_transition_gen() -> u64 {
+    crate::am_native::store_playback::bump_growing_io_epoch();
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     clear_audio_preroll_ready();
     PAUSED_TRANSITION_GEN.store(0, Ordering::Release);
@@ -3334,6 +3438,38 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Parses the 24-byte ALAC magic cookie (`alac` config box) from an MP4 head
+/// to recover bit depth and sample rate when the decoder does not report them.
+fn parse_alac_config(head: &[u8]) -> Option<(u32, u8)> {
+    if head.len() < 36 {
+        return None;
+    }
+    let mut i = 4usize;
+    while i + 32 <= head.len() {
+        if &head[i..i + 4] == b"alac" {
+            let size = u32::from_be_bytes([head[i - 4], head[i - 3], head[i - 2], head[i - 1]]);
+            if size >= 36 && i + 32 <= head.len() {
+                let bit_depth = head[i + 13];
+                let channels = head[i + 17];
+                let sample_rate = u32::from_be_bytes([
+                    head[i + 28],
+                    head[i + 29],
+                    head[i + 30],
+                    head[i + 31],
+                ]);
+                if (16..=32).contains(&bit_depth)
+                    && (1..=8).contains(&channels)
+                    && (8_000..=384_000).contains(&sample_rate)
+                {
+                    return Some((sample_rate, bit_depth));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Detects embedded lossless / Dolby codec atoms (`alac`, `fLaC`, `ec-3`, `ac-3`) inside MP4/M4A headers.
 fn detect_mp4_audio_atom(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
@@ -3414,11 +3550,16 @@ fn inspect_audio_file_specs_with_native_bps(
                 )
             }
         } else if ext == "alac" || mp4_atom == Some("alac") || codec_hint == "alac" {
+            let alac = parse_alac_config(head);
+            let sample_rate = alac
+                .map(|(sample_rate, _)| sample_rate)
+                .filter(|sample_rate| *sample_rate >= 8_000)
+                .unwrap_or_else(|| decoded_sr.max(44100));
             (
                 "ALAC",
                 "ALAC 无损",
-                decoded_sr.max(44100),
-                native_bps.or(Some(16)),
+                sample_rate,
+                native_bps.or_else(|| alac.map(|(_, bps)| u16::from(bps))).or(Some(16)),
                 true,
             )
         } else if mp4_atom == Some("ec-3")
@@ -3467,7 +3608,7 @@ fn inspect_audio_file_specs_with_native_bps(
     } else {
         128
     };
-    let is_hires = is_lossless && (sample_rate_hz > 48_000 || bit_depth.unwrap_or(16) >= 24);
+    let is_hires = is_lossless && sample_rate_hz > 48_000;
     let tier_label = if stream.is_trial {
         format!("试听片段 · {}", stream.quality_label)
     } else if is_hires {
@@ -6030,6 +6171,7 @@ fn clear_player_fields_locked(
 
 /// Bounded-timeout stop & clear for UI / `WM_DESTROY` callers so exit can NEVER hang indefinitely.
 pub fn stop_and_clear_timed(timeout: Duration) -> Result<(), LockFault> {
+    crate::am_native::store_playback::bump_growing_io_epoch();
     set_playback_rate(1.0);
     let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     clear_audio_preroll_ready();
@@ -6153,6 +6295,7 @@ pub fn start_playback_file_for_gen(
         }
         let prev_j = g.worker_join.take();
         let prev_p = stop_range_proxy_locked(&mut g);
+        crate::am_native::store_playback::bump_growing_io_epoch();
         let gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         if bili_hold && BILI_VIDEO_HOLD_AUDIO.load(Ordering::Acquire) {
             BILI_VIDEO_HOLD_GEN.store(gen, Ordering::Release);
@@ -6801,6 +6944,12 @@ pub fn jump_to_queue_index(index: usize) -> Result<SmtcState, String> {
     start_queue_index(index, 0.0, false)
 }
 
+/// Like `jump_to_queue_index`, but preserves whether the start was automatic
+/// (so a failed fallback retry can still auto-advance the queue).
+pub fn jump_to_queue_index_with_auto(index: usize, auto: bool) -> Result<SmtcState, String> {
+    start_queue_index(index, 0.0, auto)
+}
+
 /// Resolves and starts the queue's track `index` from `start_at_sec`. `auto` marks a start the
 /// user did not ask for (skipping a failed song).
 fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<SmtcState, String> {
@@ -6820,6 +6969,7 @@ fn start_queue_index(index: usize, start_at_sec: f64, auto: bool) -> Result<Smtc
             drop(g);
             return Ok(SmtcState::default());
         }
+        crate::am_native::store_playback::bump_growing_io_epoch();
         let next_idx = index.min(g.queue.len() - 1);
         let next_gen = PLAY_SESSION_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         clear_audio_preroll_ready();
@@ -7903,20 +8053,20 @@ unsafe fn open_wasapi_render_session(
 
 enum AudioSourceReader {
     MediaFoundation(IMFSourceReader),
-    OggBuiltIn(Box<crate::ogg_decoder::OggAudioReader>),
+    Builtin(Box<dyn crate::ogg_decoder::BuiltinAudioReader>),
     WavBuiltIn(Box<crate::wav_decoder::WavAudioReader>),
 }
 
 impl AudioSourceReader {
     #[inline]
     fn is_builtin(&self) -> bool {
-        matches!(self, Self::OggBuiltIn(_) | Self::WavBuiltIn(_))
+        matches!(self, Self::Builtin(_) | Self::WavBuiltIn(_))
     }
 
     #[inline]
     fn src_ch_positions(&self) -> &[u32] {
         match self {
-            Self::OggBuiltIn(ogg) => &ogg.src_ch_positions,
+            Self::Builtin(reader) => reader.channel_positions(),
             Self::WavBuiltIn(wav) => &wav.src_ch_positions,
             Self::MediaFoundation(_) => &[],
         }
@@ -7927,7 +8077,7 @@ impl AudioSourceReader {
         out: &mut Vec<f32>,
     ) -> Result<crate::ogg_decoder::OggReadChunk, String> {
         match self {
-            Self::OggBuiltIn(ogg) => ogg.read_interleaved_f32(out),
+            Self::Builtin(reader) => reader.read_interleaved_f32(out),
             Self::WavBuiltIn(wav) => wav.read_interleaved_f32(out),
             Self::MediaFoundation(_) => unreachable!(),
         }
@@ -7940,9 +8090,9 @@ impl AudioSourceReader {
                 let pv = make_i64_propvariant(ticks);
                 reader
                     .SetCurrentPosition(&GUID_NULL, &pv)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| format!("Media Foundation seek failed: {e}"))
             }
-            Self::OggBuiltIn(ogg) => ogg.seek_to(clamped_sec),
+            Self::Builtin(reader) => reader.seek_to(clamped_sec),
             Self::WavBuiltIn(wav) => wav.seek_to(clamped_sec),
         }
     }
@@ -8000,7 +8150,34 @@ fn open_builtin_ogg_reader(
     let native_bps = ogg.native_bps;
     let file_dur_sec = ogg.file_dur_sec;
     Ok(OpenedMfReader {
-        reader: AudioSourceReader::OggBuiltIn(Box::new(ogg)),
+        reader: AudioSourceReader::Builtin(Box::new(ogg)),
+        src_sr,
+        src_ch,
+        ch_positions,
+        native_sr,
+        native_ch,
+        native_bps,
+        file_dur_sec,
+    })
+}
+
+fn open_builtin_eac3_reader(
+    source_url_or_path: &str,
+    stream: &ResolvedAudioStream,
+) -> Result<OpenedMfReader, String> {
+    let mut reader = crate::dolby_binaural::DolbyBinauralReader::open(source_url_or_path)?;
+    if let Some(clip) = stream.clip {
+        reader = reader.with_clip(clip)?;
+    }
+    let src_sr = reader.src_sr;
+    let src_ch = reader.src_ch;
+    let ch_positions = reader.src_ch_positions.clone();
+    let native_sr = reader.native_sr;
+    let native_ch = reader.native_ch;
+    let native_bps = reader.native_bps;
+    let file_dur_sec = reader.file_dur_sec;
+    Ok(OpenedMfReader {
+        reader: AudioSourceReader::Builtin(Box::new(reader)),
         src_sr,
         src_ch,
         ch_positions,
@@ -8045,6 +8222,26 @@ unsafe fn open_mf_source_reader(
     stream: &ResolvedAudioStream,
 ) -> Result<OpenedMfReader, String> {
     let is_local = !is_http_media_url(Path::new(source_url_or_path));
+    let codec_hint = stream.codec.trim().to_ascii_lowercase();
+    // Apple Music Web caches E-AC-3 as a local growing fMP4. Only that exact
+    // Web codec hint uses the Dolby reader; generic AC-3/Atmos labels or
+    // non-local streams keep the previous Media Foundation path.
+    if codec_hint == "ec-3" && is_local {
+        match open_builtin_eac3_reader(source_url_or_path, stream) {
+            Ok(reader) => return Ok(reader),
+            Err(error) => {
+                if crate::am_native::store_playback::is_growing_path(Path::new(
+                    source_url_or_path,
+                )) {
+                    return Err(error);
+                }
+                crate::logger::warn(
+                    "dolby",
+                    &format!("E-AC-3 reader unavailable ({error}); trying Media Foundation"),
+                );
+            }
+        }
+    }
     let is_direct_https = source_url_or_path
         .trim_start()
         .as_bytes()
@@ -8080,9 +8277,24 @@ unsafe fn open_mf_source_reader(
         || (!is_direct_https && is_flac_source(source_url_or_path, stream))
         || (is_local
             && (crate::ogg_decoder::is_ogg_magic_file(Path::new(source_url_or_path))
-                || crate::ogg_decoder::is_flac_magic_file(Path::new(source_url_or_path))));
+                || crate::ogg_decoder::is_flac_magic_file(Path::new(source_url_or_path))
+                || crate::ogg_decoder::is_fmp4_magic_file(Path::new(source_url_or_path))));
     if prefer_builtin {
-        return open_builtin_ogg_reader(source_url_or_path, stream);
+        match open_builtin_ogg_reader(source_url_or_path, stream) {
+            Ok(reader) => return Ok(reader),
+            Err(error) => {
+                let is_local_fmp4 = is_local
+                    && crate::ogg_decoder::is_fmp4_magic_file(Path::new(source_url_or_path))
+                    && !crate::am_native::store_playback::is_growing_path(Path::new(
+                        source_url_or_path,
+                    ));
+                if !is_local_fmp4 {
+                    return Err(error);
+                }
+                // Fall through to Media Foundation for non-Apple fragmented
+                // MP4/M4A files the built-in audio decoder cannot handle.
+            }
+        }
     }
 
     let hpath = HSTRING::from(source_url_or_path);
@@ -8277,7 +8489,7 @@ fn sync_audible_clock_to_player_ex(
         settled_epoch.max(0) as u64,
     );
     publish_ui_snapshot(rev, &st);
-    crate::plugins::clock_shm::publish_live_anchor(st.active, st.active && !expect_paused && arm_extrapolation, st.active && expect_paused, clamped_pos, st.duration_sec, crate::binaural_dsp::fast_binaural_latency_sec(), settled_epoch.max(0) as u64);
+    crate::plugins::clock_shm::publish_live_anchor(st.active, st.active && !expect_paused && arm_extrapolation, st.active && expect_paused, clamped_pos, st.duration_sec, 0.0, settled_epoch.max(0) as u64);
     crate::plugins::companion_gateway::publish_playback_if_running(&st.title, &st.artist, &st.album, st.active && !expect_paused && arm_extrapolation, st.active && expect_paused, clamped_pos, st.duration_sec, &st.backend_mode);
     if should_wake {
         wake_ui();
@@ -8488,6 +8700,36 @@ fn render_audio_source_loop(
     }
 }
 
+fn wait_growing_seek_ready(
+    source_url_or_path: &str,
+    target_sec: f64,
+    stop: &AtomicBool,
+    gen: u64,
+    abort_on_new_seek: bool,
+) -> Result<crate::am_native::store_playback::GrowingWaitOutcome, String> {
+    use crate::am_native::store_playback::GrowingWaitOutcome;
+    if !target_sec.is_finite() || target_sec <= 0.05 {
+        return Ok(GrowingWaitOutcome::Ready);
+    }
+    let path = Path::new(source_url_or_path);
+    if is_http_media_url(path)
+        || !crate::am_native::store_playback::is_growing_path(path)
+    {
+        return Ok(GrowingWaitOutcome::Ready);
+    }
+    let mut poll = || {
+        stop.load(Ordering::Acquire)
+            || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+            || (abort_on_new_seek && PENDING_SEEK_ARMED.load(Ordering::Acquire))
+    };
+    crate::am_native::store_playback::wait_for_growing_media_time(
+        path,
+        target_sec,
+        std::time::Duration::from_secs(30),
+        &mut poll,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_audio_source_pass(
     source_url_or_path: &str,
@@ -8501,6 +8743,35 @@ fn render_audio_source_pass(
 ) -> Result<PassEnd, WorkerError> {
     if stop.load(Ordering::Acquire) || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
         return Ok(PassEnd::Done);
+    }
+    // Each new playback pass starts with a clean Dolby output status line;
+    // speaker/passthrough loops will publish their active mode or a fresh error.
+    clear_dolby_status_now();
+
+    // Apple Music Web Dolby speaker (7.1.4 PCM) and HDMI passthrough (IEC 61937)
+    // use their own exclusive-mode loops so multichannel/bitstream formats are
+    // written directly instead of being downmixed to shared-mode stereo.
+    let dolby_mode = crate::dolby_binaural::dolby_output_mode();
+    let is_local_ec3 = !is_http_media_url(Path::new(source_url_or_path))
+        && stream.codec.trim().eq_ignore_ascii_case("ec-3");
+    if is_local_ec3
+        && matches!(
+            dolby_mode,
+            crate::dolby_binaural::DolbyOutputMode::Speaker
+                | crate::dolby_binaural::DolbyOutputMode::Passthrough
+        )
+    {
+        mark_audio_preroll_ready_for_gen(gen);
+        handover::wait_for_previous_song(gen, stop, false);
+        return dolby_exclusive::render_dolby_exclusive_pass(
+            source_url_or_path,
+            stream,
+            &cached_header,
+            proxy_observed.as_ref(),
+            initial_seek_sec,
+            gen,
+            stop,
+        );
     }
 
     // Bit-perfect path: lossless integer PCM straight to a WASAPI exclusive stream.
@@ -8571,7 +8842,17 @@ fn render_audio_source_pass(
         let native_sr = opened.native_sr;
         let native_ch = opened.native_ch;
         let native_bps = opened.native_bps;
-        let file_dur_sec = opened.file_dur_sec;
+        let mut file_dur_sec = opened.file_dur_sec;
+        if file_dur_sec <= 0.5 {
+            if let Ok(g) = PLAYER.lock_timeout(
+                PLAYER_LOCK_TIMEOUT,
+                "native_player::decoded_duration_fallback",
+            ) {
+                if g.duration_sec > 0.5 {
+                    file_dur_sec = g.duration_sec;
+                }
+            }
+        }
 
         let mut seek_base_sec: f64 = 0.0;
         let mut pending_seek_align: Option<(f64, bool, usize)> = None;
@@ -8586,16 +8867,54 @@ fn render_audio_source_pass(
             } else {
                 initial_seek_sec.max(0.0)
             };
-            match reader.seek_to(clamped_init) {
+            let init_wait = match wait_growing_seek_ready(
+                source_url_or_path,
+                clamped_init,
+                stop,
+                gen,
+                true,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    crate::logger::warn(
+                        "native_player",
+                        &format!("Initial growing seek wait failed: {error}"),
+                    );
+                    crate::am_native::store_playback::GrowingWaitOutcome::TimedOut
+                }
+            };
+            let init_wait_aborted = init_wait
+                == crate::am_native::store_playback::GrowingWaitOutcome::Aborted;
+            if init_wait_aborted
+                && (stop.load(Ordering::Acquire)
+                    || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen)
+            {
+                return Ok(PassEnd::Done);
+            }
+            let seek_init_result = if init_wait
+                != crate::am_native::store_playback::GrowingWaitOutcome::Ready
+            {
+                Err(if init_wait_aborted {
+                    "initial seek superseded by a newer seek".to_string()
+                } else {
+                    "streaming audio is not buffered to the initial seek target"
+                        .to_string()
+                })
+            } else {
+                reader.seek_to(clamped_init)
+            };
+            match seek_init_result {
                 Ok(()) => {
                     seek_base_sec = clamped_init;
                     pending_seek_align = Some((clamped_init, false, 0));
                 }
                 Err(e) => {
-                    crate::logger::warn(
-                        "native_player",
-                        &format!("Initial seek({clamped_init:.2}s) failed: {e}"),
-                    );
+                    if !init_wait_aborted {
+                        crate::logger::warn(
+                            "native_player",
+                            &format!("Initial seek({clamped_init:.2}s) failed: {e}"),
+                        );
+                    }
                 }
             }
         }
@@ -8716,7 +9035,41 @@ fn render_audio_source_pass(
                 } else {
                     target_sec.max(0.0)
                 };
-                let seek_ok = match reader.seek_to(clamped_target) {
+                let growing_seek_ready = match wait_growing_seek_ready(
+                    source_url_or_path,
+                    clamped_target,
+                    stop,
+                    gen,
+                    true,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        crate::logger::warn(
+                            "native_player",
+                            &format!(
+                                "Growing seek wait({clamped_target:.2}s) failed: {error}"
+                            ),
+                        );
+                        crate::am_native::store_playback::GrowingWaitOutcome::Ready
+                    }
+                };
+                if growing_seek_ready
+                    == crate::am_native::store_playback::GrowingWaitOutcome::Aborted
+                {
+                    continue;
+                }
+                let growing_seek_timed_out = growing_seek_ready
+                    == crate::am_native::store_playback::GrowingWaitOutcome::TimedOut;
+                let seek_ok = if growing_seek_timed_out {
+                    crate::logger::warn(
+                        "native_player",
+                        &format!(
+                            "Growing seek({clamped_target:.2}s) timed out waiting for buffered data"
+                        ),
+                    );
+                    false
+                } else {
+                    match reader.seek_to(clamped_target) {
                     Ok(()) => true,
                     Err(first_err) => {
                         crate::logger::warn(
@@ -8768,6 +9121,7 @@ fn render_audio_source_pass(
                                 false
                             }
                         }
+                    }
                     }
                 };
                 if seek_ok {
@@ -9290,6 +9644,7 @@ fn render_audio_source_pass(
                         Err(err_str) => {
                             if stop.load(Ordering::Acquire)
                                 || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen
+                                || PENDING_SEEK_ARMED.load(Ordering::Acquire)
                             {
                                 break;
                             }
@@ -9320,7 +9675,7 @@ fn render_audio_source_pass(
                 }
                 let mf_reader = match reader {
                     AudioSourceReader::MediaFoundation(ref r) => r,
-                    AudioSourceReader::OggBuiltIn(_) | AudioSourceReader::WavBuiltIn(_) => unreachable!(),
+                    AudioSourceReader::Builtin(_) | AudioSourceReader::WavBuiltIn(_) => unreachable!(),
                 };
                 let mut flags = 0u32;
                 let mut sample_ts_100ns: i64 = -1;

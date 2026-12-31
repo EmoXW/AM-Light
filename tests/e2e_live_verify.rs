@@ -79,10 +79,12 @@ fn e2e_verify_login_persistence_and_live_playback() {
 
     let reloaded = AppSettings::load_from_paths(&sandbox_paths)
         .expect("reload sandboxed settings_v2.json");
-    assert_eq!(
-        reloaded.user_token, test_tok,
-        "Saved Media-User-Token must persist across sandboxed reload!"
+    assert!(
+        reloaded.user_token.is_empty(),
+        "Media-User-Token must not be serialized into settings files"
     );
+    let saved_text = std::fs::read_to_string(&sandbox_paths[0]).expect("read sandbox settings");
+    assert!(!saved_text.contains(test_tok));
 
     let _ = std::fs::remove_dir_all(&sandbox_dir);
     println!("[E2E] Sandboxed token persistence round-trip PASSED (real %APPDATA% untouched)!");

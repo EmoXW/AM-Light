@@ -16,6 +16,22 @@ const OFFICIAL_AM_PFN: &str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa";
 static HTTP_CLIENT: Lazy<crate::http_client::ProxyAwareClient> =
     Lazy::new(crate::http_client::ProxyAwareClient::browser_api);
 
+pub type AmpMediaTokenRefresher = std::sync::Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<String>> + Send>,
+        > + Send
+        + Sync,
+>;
+static AMP_MEDIA_TOKEN_REFRESHER: Mutex<Option<AmpMediaTokenRefresher>> = Mutex::new(None);
+
+pub fn set_media_token_refresher(refresher: AmpMediaTokenRefresher) {
+    *AMP_MEDIA_TOKEN_REFRESHER
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(refresher);
+}
+
 static HERO_ART_SEM: Lazy<tokio::sync::Semaphore> =
     Lazy::new(|| tokio::sync::Semaphore::new(2));
 
@@ -1390,11 +1406,25 @@ async fn fetch_amp_url(
     dev_token: Option<String>,
     storefront_hint: Option<String>,
 ) -> Result<Value, String> {
-    let normalized_user = user_token
+    let mut normalized_user = user_token
         .as_deref()
         .map(normalize_user_token)
         .filter(|s| !s.is_empty());
 
+    if url.contains("/v1/me/") && normalized_user.is_none() {
+        let refresher = AMP_MEDIA_TOKEN_REFRESHER
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(refresher) = refresher {
+            if let Some(fresh) = refresher(String::new()).await {
+                let norm = normalize_user_token(&fresh);
+                if !norm.is_empty() {
+                    normalized_user = Some(norm);
+                }
+            }
+        }
+    }
     if url.contains("/v1/me/") && normalized_user.is_none() {
         return Err("此接口需要有效的 Media-User-Token，请先在设置中登录或粘贴 Cookie".to_string());
     }
@@ -1414,6 +1444,7 @@ async fn fetch_amp_url(
 
     let mut last_err: Option<String> = None;
     let mut refreshed_dev = false;
+    let mut refreshed_media_token = false;
     let backoffs_ms = [250u64, 650];
 
     for attempt in 0..=backoffs_ms.len() {
@@ -1434,6 +1465,33 @@ async fn fetch_amp_url(
                         {
                             status = retry.0;
                             body = retry.1;
+                        }
+                    }
+                }
+
+                if (status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN)
+                    && !refreshed_media_token
+                {
+                    refreshed_media_token = true;
+                    let rejected = normalized_user.clone().unwrap_or_default();
+                    let refresher = AMP_MEDIA_TOKEN_REFRESHER
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .clone();
+                    if let Some(refresher) = refresher {
+                        if let Some(fresh) = refresher(rejected).await {
+                            let norm = normalize_user_token(&fresh);
+                            if !norm.is_empty() {
+                                normalized_user = Some(norm);
+                                if let Ok(retry) =
+                                    send_amp_get(&url, &effective_dev, normalized_user.as_deref())
+                                        .await
+                                {
+                                    status = retry.0;
+                                    body = retry.1;
+                                }
+                            }
                         }
                     }
                 }
