@@ -62,6 +62,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     LyricsQualityShowBorder = 424,
     LyricsAntialiasingEnabled = 425,
     LyricsAudioLink = 426,
+    LyricsBlossomMotion = 427,
 
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,
@@ -208,6 +209,11 @@ fn slider_default(action: &UiAction) -> Option<f32> {
             UiAction::ScrubDesktopLyricsGlowIntensity(_) => {
                 span(d.desktop_lyrics_glow_intensity, 0.0, 1.0)
             }
+            UiAction::ScrubLyricsBlossomGlowBoost(_) => span(
+                d.lyrics_blossom_glow_boost,
+                crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MIN,
+                crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MAX,
+            ),
             UiAction::ScrubLyricsFontScale(_) => span(
                 d.lyrics_font_style.lyrics_font_scale,
                 d2d_renderer::LYRICS_FONT_SCALE_MIN,

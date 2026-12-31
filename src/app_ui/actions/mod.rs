@@ -4043,6 +4043,62 @@ impl AppUi {
                     }
                 }
             }
+            UiAction::ToggleLyricsBlossomMotion => {
+                self.settings.lyrics_blossom_motion = !self.settings.lyrics_blossom_motion;
+                let cfg = self.settings.blossom_motion_config();
+                self.lyrics_view.blossom_cfg = cfg;
+                self.lyrics_view.animator.blossom_cfg = cfg;
+                self.lyrics_view.animator.reset_word_clamps();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsBlossomLiftLevel(level) => {
+                let clamped = level.min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX);
+                if self.settings.lyrics_blossom_lift_level != clamped {
+                    self.settings.lyrics_blossom_lift_level = clamped;
+                    let cfg = self.settings.blossom_motion_config();
+                    self.lyrics_view.blossom_cfg = cfg;
+                    self.lyrics_view.animator.blossom_cfg = cfg;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::SetLyricsBlossomEmphasisVersion(ver) => {
+                if self.settings.lyrics_blossom_emphasis_version != ver {
+                    self.settings.lyrics_blossom_emphasis_version = ver;
+                    let cfg = self.settings.blossom_motion_config();
+                    self.lyrics_view.blossom_cfg = cfg;
+                    self.lyrics_view.animator.blossom_cfg = cfg;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
+            UiAction::ScrubLyricsBlossomGlowBoost(bar) => {
+                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
+                let val = (t * crate::lyrics_blossom::BLOSSOM_GLOW_BOOST_MAX * 10.0).round() / 10.0;
+                self.settings.lyrics_blossom_glow_boost =
+                    crate::lyrics_blossom::clamp_glow_boost(val);
+                let cfg = self.settings.blossom_motion_config();
+                self.lyrics_view.blossom_cfg = cfg;
+                self.lyrics_view.animator.blossom_cfg = cfg;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::SetLyricsBlossomEchoMode(mode) => {
+                if self.settings.lyrics_blossom_echo_mode != mode {
+                    self.settings.lyrics_blossom_echo_mode = mode;
+                    let cfg = self.settings.blossom_motion_config();
+                    self.lyrics_view.blossom_cfg = cfg;
+                    self.lyrics_view.animator.blossom_cfg = cfg;
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
             UiAction::ToggleLyricsFrontierWave => {
                 self.settings.lyrics_frontier_wave = !self.settings.lyrics_frontier_wave;
                 if self.wake_hwnd != 0 {

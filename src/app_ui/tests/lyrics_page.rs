@@ -681,3 +681,74 @@ fn readings_ask_for_the_japanese_feature_of_windows() {
     ui.execute_action(UiAction::ToggleLyricsShowFurigana);
     assert!(ui.settings.lyrics_show_furigana);
 }
+
+const BLOSSOM_TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word" xml:lang="en">
+<head><metadata><ttm:agent type="person" xml:id="v1"/></metadata></head><body><div>
+<p begin="6.2" end="11.4" ttm:agent="v1"><span begin="6.2" end="6.66">Watch </span><span begin="6.66" end="7.00">how </span><span begin="7.00" end="7.48">every </span><span begin="7.48" end="8.12">silver </span><span begin="8.12" end="8.78">wave </span><span begin="8.78" end="9.20">will </span><span begin="9.20" end="11.40">Glow</span></p>
+<p begin="12.5" end="18.35" ttm:agent="v1"><span begin="12.5" end="13.22">微光</span><span begin="13.22" end="13.90">轻轻</span><span begin="13.90" end="14.54">落在</span><span begin="14.54" end="15.89">指尖</span><span begin="15.89" end="16.55">漫过</span><span begin="16.55" end="18.35">整片海面</span></p>
+<p begin="19.0" end="25.0" ttm:agent="v1"><span begin="19.0" end="19.36">We </span><span begin="19.36" end="19.70">are </span><span begin="19.70" end="21.45">Unstoppable </span><span begin="21.45" end="21.79">in </span><span begin="21.79" end="22.11">the </span><span begin="22.11" end="23.66">Dark</span></p>
+<p begin="29.4" end="36.22" ttm:agent="v1"><span begin="29.4" end="30.60">별빛이 </span><span begin="30.60" end="31.38">천천히 </span><span begin="31.38" end="32.02">내려와 </span><span begin="32.02" end="34.17">빛나 </span><span begin="34.17" end="36.22">영원히</span></p>
+</div></body></tt>"#;
+
+#[test]
+fn blossom_lyrics_lift_and_glow_renders_cleanly() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("blossom_lyrics_proof");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("BlossomLyricsProof"));
+    p.cover("lp://blossom", [(34, 48, 128), (118, 36, 108), (22, 92, 146)]);
+    let song = lyrics::parse_ttml_lyrics(BLOSSOM_TTML, "test").expect("blossom ttml");
+    p.ui.settings.lyrics_blossom_motion = true;
+    p.ui.settings.lyrics_blossom_lift_level = 2;
+    p.ui.settings.lyrics_blossom_glow_boost = 1.6;
+    p.ui.lyrics_view.blossom_cfg = p.ui.settings.blossom_motion_config();
+    p.ui.lyrics_view.animator.blossom_cfg = p.ui.settings.blossom_motion_config();
+    p.song("lp:blossom", "Glass Horizons", "AM-Light Demo", "lp://blossom", Some(song));
+    p.open();
+
+    let proof_dir = std::env::var_os("AMLIGHT_BLOSSOM_PROOF_DIR").map(PathBuf::from);
+    if let Some(ref d) = proof_dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // 1. English Emphasis Peak ("Watch how every silver wave will Glow")
+    p.play(6.0, 10.35);
+    assert!(
+        p.ui.lyrics_view.animator.line_states[0].blossom.peak_glow() > 0.15,
+        "expected strong emphasis glow on Glow"
+    );
+    let glow_word = p.ui.lyrics_view.animator.line_states[0]
+        .blossom
+        .words
+        .last()
+        .expect("Glow word");
+    assert!(glow_word.chars.iter().any(|c| c.lift_dp > 6.0 && c.scale > 1.05));
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_en_glow.png")).expect("save en png");
+    }
+
+    // 2. CJK Character Wave Mid-Sweep ("微光轻轻落在指尖漫过整片海面")
+    p.play(12.3, 17.55);
+    let cjk_words = &p.ui.lyrics_view.animator.line_states[1].blossom.words;
+    assert!(cjk_words.iter().any(|w| w.display_lift_dp() > 2.5));
+    assert!(cjk_words.iter().all(|w| w.glow_intensity == 0.0));
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_cjk_wave.png")).expect("save cjk png");
+    }
+
+    // 3. Hangul 80-frame Motion Echo ("별빛이 천천히 내려와 빛나 영원히")
+    p.play(29.2, 35.15);
+    let ko_words = &p.ui.lyrics_view.animator.line_states[3].blossom.words;
+    assert!(
+        ko_words
+            .iter()
+            .any(|w| w.meta.native_echo && w.glow_intensity > 0.10 && w.sample_char_echo(0).is_some()),
+        "expected Hangul syllable with native echo & glow at t=35.15"
+    );
+    if let Some(ref d) = proof_dir {
+        p.r.save_backbuffer_to_png(&d.join("blossom_ko_echo.png")).expect("save ko png");
+    }
+
+    assert_eq!(p.r.total_d2d_end_draw_errors(), 0);
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}

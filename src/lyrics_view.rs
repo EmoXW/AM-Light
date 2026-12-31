@@ -10,8 +10,12 @@ use crate::d2d_renderer::{
 };
 use crate::lyrics::{
     cjk_glow_density_scale, eval_frontier_glow_profile_ex, eval_frontier_lift_weight,
-    eval_frontier_scale_delta, eval_interlude_dots, is_cjk_char, LyricCharUnit, LyricsAnimator, LyricsLiftDistance,
-    LyricsSourcePref, NonEmphasisLyricsEffect, ParsedLyrics, Spring1D,
+    eval_frontier_scale_delta, eval_interlude_dots, is_cjk_char, LyricCharUnit, LyricsAnimator,
+    LyricsLiftDistance, LyricsSourcePref, NonEmphasisLyricsEffect, ParsedLyrics, Spring1D,
+};
+use crate::lyrics_blossom::{
+    clamp_glow_boost, eval_blossom_glyph_matrix, inverse_map_sweep_x, BlossomMotionConfig,
+    BlossomWordState, BLOSSOM_FEATHER_DIP,
 };
 pub use crate::lyrics::LyricsEmphasisEffectConfig;
 use crate::motion_art::MotionFrameSnapshot;
@@ -1530,7 +1534,7 @@ struct LyricsGlowSlotCache {
     content_hash: u64,
     max_w_q: u16,
     active_w_q: u16,
-    flags: u16,
+    flags: u32,
     last_t_sweep: f64,
     last_peak: f32,
     last_baked_at: Option<std::time::Instant>,
@@ -1624,6 +1628,8 @@ pub struct LyricsViewState {
     pub latin_letter_spacing: LyricsLatinLetterSpacing,
     /// Three-tier vertical lift / float distance (`Small` = 0.40x, `Medium` = 0.70x, `Large` = 1.00x [default max]).
     pub lift_distance: LyricsLiftDistance,
+    /// LyricsBlossom analytic spring motion & highlight config mirrored from `AppSettings`.
+    pub blossom_cfg: BlossomMotionConfig,
     /// Independent visual effect controls for explicitly tagged emphasis units (default: all on).
     pub tagged_emphasis_fx: LyricsEmphasisEffectConfig,
     /// Independent visual effect controls for auto-detected emphasis units (default: glow only).
@@ -1808,6 +1814,7 @@ impl Default for LyricsViewState {
             latin_long_word_float: true,
             latin_letter_spacing: LyricsLatinLetterSpacing::Compact,
             lift_distance: LyricsLiftDistance::Large,
+            blossom_cfg: BlossomMotionConfig::default(),
             tagged_emphasis_fx: LyricsEmphasisEffectConfig::all_on(),
             auto_emphasis_fx: LyricsEmphasisEffectConfig::glow_only(),
             audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig::default(),
@@ -5320,6 +5327,8 @@ impl LyricsViewState {
 
         let t_sweep = playhead_sec + LyricsAnimator::SWEEP_HEADSTART_SEC;
         let by_word = self.animator.latin_by_word;
+        let blossom_cfg = self.blossom_cfg;
+        let blossom_active = blossom_cfg.enabled && !reduce_motion;
         let cjk_wave_on = !reduce_motion && frontier_wave && self.cjk_wave_shear;
         let latin_float_on = !reduce_motion && self.latin_long_word_float;
         let lyr_content_hash = self.cached_layout_key.content_hash;
@@ -5413,10 +5422,17 @@ impl LyricsViewState {
                 reveal_extra_blur,
                 reduce_motion,
             );
+            let use_vector_layer = use_vector_layer
+                || (blossom_active
+                    && self.animator.line_states[i].blossom.is_animating()
+                    && render_sigma < 0.8);
             // Lazily shape and measure DirectWrite unit sweep rects ONLY for lines that actually
             // need vector word-sync or glow (skip inactive depth-blurred bitmap lines!).
-            let glow_eligible =
-                eval_lyric_line_glow_eligibility(use_vector_layer, line.has_word_sync, non_emph_fx);
+            let glow_eligible = eval_lyric_line_glow_eligibility(
+                use_vector_layer,
+                line.has_word_sync,
+                non_emph_fx,
+            ) || (blossom_active && use_vector_layer && line.has_word_sync);
             if (line.has_word_sync || !line.bg_syllables.is_empty())
                 && (use_vector_layer || (glow_eligible && !reduce_motion && active_w > 0.012))
             {
@@ -5468,7 +5484,10 @@ impl LyricsViewState {
                 } else {
                     &[]
                 };
-                let any_glow_candidate = if line.has_word_sync {
+                let any_glow_candidate = if blossom_active && line.has_word_sync {
+                    clamp_glow_boost(blossom_cfg.glow_boost) > 0.02
+                        || st.blossom.peak_glow() > 0.005
+                } else if line.has_word_sync {
                     units.iter().any(|cu| {
                         let plan = eval_lyric_unit_visual_plan_with_fx(
                             cu,
@@ -5488,15 +5507,16 @@ impl LyricsViewState {
                     let slot = next_glow_slot;
                     let vis_mul = active_w * col_alpha;
                     let active_w_q = (vis_mul * 255.0).round().clamp(0.0, 255.0) as u16;
-                    let fx_flags: u16 = ((non_emph_fx.glow() as u16) << 0)
-                        | ((non_emph_fx.scale() as u16) << 1)
-                        | ((auto_emphasis as u16) << 2)
-                        | ((cjk_wave_on as u16) << 3)
-                        | ((end_hold_glow as u16) << 4)
-                        | ((by_word as u16) << 5)
-                        | ((latin_float_on as u16) << 6)
-                        | (((tagged_fx.to_bits() as u16) & 0x7) << 8)
-                        | (((auto_fx.to_bits() as u16) & 0x7) << 11);
+                    let fx_flags: u32 = ((non_emph_fx.glow() as u32) << 0)
+                        | ((non_emph_fx.scale() as u32) << 1)
+                        | ((auto_emphasis as u32) << 2)
+                        | ((cjk_wave_on as u32) << 3)
+                        | ((end_hold_glow as u32) << 4)
+                        | ((by_word as u32) << 5)
+                        | ((latin_float_on as u32) << 6)
+                        | (((tagged_fx.to_bits() as u32) & 0x7) << 8)
+                        | (((auto_fx.to_bits() as u32) & 0x7) << 11)
+                        | (blossom_cfg.cache_bits() << 14);
                     let gc = self.glow_slot_cache[slot];
                     // v0.3.0 glow reuse window (16 ms, 0.018 s), decoupled from `VisualRenderTier`.
                     let (glow_ttl, glow_sweep_eps) =
@@ -5530,65 +5550,119 @@ impl LyricsViewState {
                         if let Some(pad_dip) =
                             r.begin_active_lyrics_glow_slot(slot, vocal_max_w, cl.total_h)
                         {
-                            let (peak, has_glow, cjk_frac) = Self::bake_active_line_glyph_emission(
-                                r,
-                                &cl.main_layout,
-                                cl.main_shaped.as_ref(),
-                                main_bindings,
-                                by_word,
-                                font_sz,
-                                units,
-                                unit_cells,
-                                &st.char_lifts,
-                                pad_dip,
-                                pad_dip,
-                                line_t_sweep,
-                                main_end_sec,
-                                line.is_rtl,
-                                vis_mul,
-                                non_emph_fx,
-                                auto_emphasis,
-                                tagged_fx,
-                                auto_fx,
-                                cjk_wave_on,
-                                latin_float_on,
-                                self.lift_distance.scale(),
-                                end_hold_glow,
-                            );
-                            if has_glow && peak > 0.005 {
-                                // Keep active glow airy and non-bloated (especially on dense CJK
-                                // ideographs) so strokes remain razor-crisp with clean open counters!
-                                let cf = cjk_frac.clamp(0.0, 1.0);
-                                let inner_sigma = 4.4 + 1.8 * cf;
-                                let inner_alpha =
-                                    ((0.13 - 0.075 * cf) + peak * (0.12 - 0.065 * cf)) * vis_mul;
-                                let outer_sigma = (10.5 + 3.0 * cf) + peak * 5.2;
-                                let outer_alpha =
-                                    ((0.14 - 0.04 * cf) + peak * (0.19 - 0.06 * cf)) * vis_mul;
-                                r.finish_and_bake_active_lyrics_glow_slot(
-                                    slot,
-                                    inner_sigma,
-                                    inner_alpha,
-                                    outer_sigma,
-                                    outer_alpha,
-                                );
-                                self.glow_slot_cache[slot] = LyricsGlowSlotCache {
-                                    valid: true,
-                                    line_idx: i,
-                                    content_hash: lyr_content_hash,
-                                    max_w_q,
-                                    active_w_q,
-                                    flags: fx_flags,
-                                    last_t_sweep: line_t_sweep,
-                                    last_peak: peak,
-                                    last_baked_at: Some(std::time::Instant::now()),
-                                };
-                                glow_peak = peak;
-                                glow_slot = Some(slot);
-                                next_glow_slot += 1;
+                            if blossom_active && line.has_word_sync && !st.blossom.words.is_empty() {
+                                let (peak, has_glow, lift_scale) =
+                                    Self::bake_blossom_line_glyph_emission(
+                                        r,
+                                        cl.main_shaped.as_ref(),
+                                        main_bindings,
+                                        font_sz,
+                                        units,
+                                        unit_cells,
+                                        &st.blossom.words,
+                                        pad_dip,
+                                        pad_dip,
+                                        line_t_sweep,
+                                        line.is_rtl,
+                                        vis_mul,
+                                        blossom_cfg,
+                                    );
+                                if has_glow {
+                                    let boost_scale = (clamp_glow_boost(blossom_cfg.glow_boost) / 1.6)
+                                        .clamp(0.25, 1.45);
+                                    let eff_s = lift_scale.max(1.0);
+                                    let inner_sigma = 4.5 * eff_s;
+                                    let inner_alpha =
+                                        ((0.16 + peak * 0.36) * boost_scale * vis_mul).clamp(0.0, 0.68);
+                                    let outer_sigma = (11.0 + peak * 4.5) * eff_s;
+                                    let outer_alpha =
+                                        ((0.20 + peak * 0.52) * boost_scale * vis_mul).clamp(0.0, 0.88);
+                                    r.finish_and_bake_active_lyrics_glow_slot(
+                                        slot,
+                                        inner_sigma,
+                                        inner_alpha,
+                                        outer_sigma,
+                                        outer_alpha,
+                                    );
+                                    self.glow_slot_cache[slot] = LyricsGlowSlotCache {
+                                        valid: true,
+                                        line_idx: i,
+                                        content_hash: lyr_content_hash,
+                                        max_w_q,
+                                        active_w_q,
+                                        flags: fx_flags,
+                                        last_t_sweep: line_t_sweep,
+                                        last_peak: peak,
+                                        last_baked_at: Some(std::time::Instant::now()),
+                                    };
+                                    glow_peak = peak;
+                                    glow_slot = Some(slot);
+                                    next_glow_slot += 1;
+                                } else {
+                                    self.glow_slot_cache[slot].valid = false;
+                                    r.end_active_lyrics_glow_slot();
+                                }
                             } else {
-                                self.glow_slot_cache[slot].valid = false;
-                                r.end_active_lyrics_glow_slot();
+                                let (peak, has_glow, cjk_frac) = Self::bake_active_line_glyph_emission(
+                                    r,
+                                    &cl.main_layout,
+                                    cl.main_shaped.as_ref(),
+                                    main_bindings,
+                                    by_word,
+                                    font_sz,
+                                    units,
+                                    unit_cells,
+                                    &st.char_lifts,
+                                    pad_dip,
+                                    pad_dip,
+                                    line_t_sweep,
+                                    main_end_sec,
+                                    line.is_rtl,
+                                    vis_mul,
+                                    non_emph_fx,
+                                    auto_emphasis,
+                                    tagged_fx,
+                                    auto_fx,
+                                    cjk_wave_on,
+                                    latin_float_on,
+                                    self.lift_distance.scale(),
+                                    end_hold_glow,
+                                );
+                                if has_glow && peak > 0.005 {
+                                    // Keep active glow airy and non-bloated (especially on dense CJK
+                                    // ideographs) so strokes remain razor-crisp with clean open counters!
+                                    let cf = cjk_frac.clamp(0.0, 1.0);
+                                    let inner_sigma = 4.4 + 1.8 * cf;
+                                    let inner_alpha =
+                                        ((0.13 - 0.075 * cf) + peak * (0.12 - 0.065 * cf)) * vis_mul;
+                                    let outer_sigma = (10.5 + 3.0 * cf) + peak * 5.2;
+                                    let outer_alpha =
+                                        ((0.14 - 0.04 * cf) + peak * (0.19 - 0.06 * cf)) * vis_mul;
+                                    r.finish_and_bake_active_lyrics_glow_slot(
+                                        slot,
+                                        inner_sigma,
+                                        inner_alpha,
+                                        outer_sigma,
+                                        outer_alpha,
+                                    );
+                                    self.glow_slot_cache[slot] = LyricsGlowSlotCache {
+                                        valid: true,
+                                        line_idx: i,
+                                        content_hash: lyr_content_hash,
+                                        max_w_q,
+                                        active_w_q,
+                                        flags: fx_flags,
+                                        last_t_sweep: line_t_sweep,
+                                        last_peak: peak,
+                                        last_baked_at: Some(std::time::Instant::now()),
+                                    };
+                                    glow_peak = peak;
+                                    glow_slot = Some(slot);
+                                    next_glow_slot += 1;
+                                } else {
+                                    self.glow_slot_cache[slot].valid = false;
+                                    r.end_active_lyrics_glow_slot();
+                                }
                             }
                         }
                     }
@@ -5882,35 +5956,58 @@ impl LyricsViewState {
                     } else {
                         &cl.main_char_bindings
                     };
-                    Self::draw_char_sequence(
-                        r,
-                        &cl.main_layout,
-                        cl.main_shaped.as_ref(),
-                        main_bindings,
-                        by_word,
-                        main_font_sz,
-                        main_units,
-                        main_cells,
-                        &st.char_lifts,
-                        pl.origin_x,
-                        pl.screen_y,
-                        pivot_x,
-                        pivot_y,
-                        combined_scale,
-                        pl.line_t_sweep,
-                        line.is_rtl,
-                        reduce_motion,
-                        true,
-                        non_emph_fx,
-                        auto_emphasis,
-                        tagged_fx,
-                        auto_fx,
-                        cjk_wave_on,
-                        latin_float_on,
-                        self.lift_distance.scale(),
-                        sung_col,
-                        up_col,
-                    );
+                    if blossom_active && !st.blossom.words.is_empty() {
+                        Self::draw_blossom_sequence(
+                            r,
+                            &cl.main_layout,
+                            cl.main_shaped.as_ref(),
+                            main_bindings,
+                            main_font_sz,
+                            main_units,
+                            main_cells,
+                            &st.blossom.words,
+                            pl.origin_x,
+                            pl.screen_y,
+                            pivot_x,
+                            pivot_y,
+                            combined_scale,
+                            pl.line_t_sweep,
+                            line.is_rtl,
+                            blossom_cfg,
+                            sung_col,
+                            up_col,
+                        );
+                    } else {
+                        Self::draw_char_sequence(
+                            r,
+                            &cl.main_layout,
+                            cl.main_shaped.as_ref(),
+                            main_bindings,
+                            by_word,
+                            main_font_sz,
+                            main_units,
+                            main_cells,
+                            &st.char_lifts,
+                            pl.origin_x,
+                            pl.screen_y,
+                            pivot_x,
+                            pivot_y,
+                            combined_scale,
+                            pl.line_t_sweep,
+                            line.is_rtl,
+                            reduce_motion,
+                            true,
+                            non_emph_fx,
+                            auto_emphasis,
+                            tagged_fx,
+                            auto_fx,
+                            cjk_wave_on,
+                            latin_float_on,
+                            self.lift_distance.scale(),
+                            sung_col,
+                            up_col,
+                        );
+                    }
                     r.set_transform(&line_xform);
                 } else {
                     r.draw_text_layout_rows(
@@ -5924,7 +6021,17 @@ impl LyricsViewState {
                 // A reading lights up and rises with its kanji.
                 for reading in &cl.ruby {
                     let (sung, lift) = if line.has_word_sync && !main_units.is_empty() {
-                        Self::reading_state(reading, main_units, &st.char_lifts, pl.line_t_sweep)
+                        if blossom_active && !st.blossom.words.is_empty() {
+                            Self::reading_state_blossom(
+                                reading,
+                                main_units,
+                                &st.blossom.words,
+                                (main_font_sz / 34.0).max(0.5),
+                                pl.line_t_sweep,
+                            )
+                        } else {
+                            Self::reading_state(reading, main_units, &st.char_lifts, pl.line_t_sweep)
+                        }
                     } else {
                         (1.0, 0.0)
                     };
@@ -5986,35 +6093,58 @@ impl LyricsViewState {
                     };
                     let bg_font_sz = cl.bg_font_sz;
                     if !line.bg_syllables.is_empty() && !bg_units.is_empty() {
-                        Self::draw_char_sequence(
-                            r,
-                            bg_lay,
-                            cl.bg_shaped.as_ref(),
-                            bg_bindings,
-                            by_word,
-                            bg_font_sz,
-                            bg_units,
-                            bg_cells,
-                            &st.bg_char_lifts,
-                            pl.origin_x,
-                            bg_y,
-                            pivot_x,
-                            bg_pivot_y,
-                            bg_line_scale,
-                            pl.line_t_sweep,
-                            line.is_rtl,
-                            reduce_motion,
-                            false,
-                            non_emph_fx,
-                            auto_emphasis,
-                            tagged_fx,
-                            auto_fx,
-                            cjk_wave_on,
-                            latin_float_on,
-                            self.lift_distance.scale(),
-                            bg_sung,
-                            bg_up,
-                        );
+                        if blossom_active && !st.blossom.bg_words.is_empty() {
+                            Self::draw_blossom_sequence(
+                                r,
+                                bg_lay,
+                                cl.bg_shaped.as_ref(),
+                                bg_bindings,
+                                bg_font_sz,
+                                bg_units,
+                                bg_cells,
+                                &st.blossom.bg_words,
+                                pl.origin_x,
+                                bg_y,
+                                pivot_x,
+                                bg_pivot_y,
+                                bg_line_scale,
+                                pl.line_t_sweep,
+                                line.is_rtl,
+                                blossom_cfg,
+                                bg_sung,
+                                bg_up,
+                            );
+                        } else {
+                            Self::draw_char_sequence(
+                                r,
+                                bg_lay,
+                                cl.bg_shaped.as_ref(),
+                                bg_bindings,
+                                by_word,
+                                bg_font_sz,
+                                bg_units,
+                                bg_cells,
+                                &st.bg_char_lifts,
+                                pl.origin_x,
+                                bg_y,
+                                pivot_x,
+                                bg_pivot_y,
+                                bg_line_scale,
+                                pl.line_t_sweep,
+                                line.is_rtl,
+                                reduce_motion,
+                                false,
+                                non_emph_fx,
+                                auto_emphasis,
+                                tagged_fx,
+                                auto_fx,
+                                cjk_wave_on,
+                                latin_float_on,
+                                self.lift_distance.scale(),
+                                bg_sung,
+                                bg_up,
+                            );
+                        }
                         r.set_transform(&line_xform);
                     } else {
                         r.set_transform(&scale_about(bg_line_scale, pivot_x, bg_pivot_y));
@@ -6157,6 +6287,463 @@ impl LyricsViewState {
         };
         let lines = self.cached_line_layouts.iter().map(of).collect();
         (lines, self.cached_layout_key.max_w_q as f32)
+    }
+
+    fn reading_state_blossom(
+        reading: &crate::d2d_renderer::RubyText,
+        units: &[LyricCharUnit],
+        words: &[BlossomWordState],
+        lift_scale: f32,
+        t: f64,
+    ) -> (f32, f32) {
+        let end = reading.start + reading.len;
+        let (mut sung, mut lift, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for (i, unit) in units.iter().enumerate() {
+            if unit.utf16_start < end && unit.utf16_start + unit.utf16_len > reading.start {
+                sung += unit.sweep_progress(t);
+                lift += words.get(i).map_or(0.0, |w| -w.display_lift_dp() * lift_scale);
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { (sung / n, lift / n) } else { (1.0, 0.0) }
+    }
+
+    fn compute_blossom_row_sweeps(
+        shaped: &ShapedLyricLine,
+        bindings: &[Vec<ClusterUnitBinding>],
+        units: &[LyricCharUnit],
+        unit_cells: &[Vec<DisjointUnitCell>],
+        now_sec: f64,
+        local_x: f32,
+        is_rtl: bool,
+        feather_dip: f32,
+    ) -> Vec<(f32, f32)> {
+        let mut row_keys: Vec<i32> = Vec::with_capacity(shaped.runs.len());
+        // (min_x, max_x, edge_x, has_edge)
+        let mut row_bounds: Vec<(f32, f32, f32, bool)> = Vec::new();
+        let mut run_row_idx: Vec<usize> = Vec::with_capacity(shaped.runs.len());
+
+        for (ri, run) in shaped.runs.iter().enumerate() {
+            let rk = (run.baseline_origin.1 * 0.5).round() as i32;
+            let ridx = if let Some(pos) = row_keys.iter().position(|&k| k == rk) {
+                pos
+            } else {
+                row_keys.push(rk);
+                row_bounds.push((f32::INFINITY, f32::NEG_INFINITY, if is_rtl { f32::INFINITY } else { f32::NEG_INFINITY }, false));
+                row_keys.len() - 1
+            };
+            run_row_idx.push(ridx);
+            let run_binds = &bindings[ri];
+            for (ci, _cl) in run.clusters.iter().enumerate() {
+                let Some(&bind) = run_binds.get(ci) else { continue; };
+                if bind.is_whitespace {
+                    continue;
+                }
+                let u_idx = bind.unit_idx as usize;
+                let (Some(u), Some(cells)) = (units.get(u_idx), unit_cells.get(u_idx)) else { continue; };
+                if cells.is_empty() {
+                    continue;
+                }
+                let cell = cells[(bind.cell_idx as usize).min(cells.len() - 1)];
+                let cell_l = local_x + cell.raw_rect.x;
+                let cell_r = local_x + cell.raw_rect.right();
+                let b = &mut row_bounds[ridx];
+                b.0 = b.0.min(cell_l);
+                b.1 = b.1.max(cell_r);
+                let dur = (u.end_sec - u.start_sec).max(0.001);
+                if now_sec >= u.end_sec {
+                    b.2 = if is_rtl { b.2.min(cell_l) } else { b.2.max(cell_r) };
+                    b.3 = true;
+                } else if now_sec > u.start_sec {
+                    let frac = ((now_sec - u.start_sec) / dur).clamp(0.0, 1.0) as f32;
+                    let e = if is_rtl {
+                        cell_r - (cell_r - cell_l) * frac
+                    } else {
+                        cell_l + (cell_r - cell_l) * frac
+                    };
+                    b.2 = if is_rtl { b.2.min(e) } else { b.2.max(e) };
+                    b.3 = true;
+                }
+            }
+        }
+
+        run_row_idx
+            .into_iter()
+            .map(|ridx| {
+                let (min_x, max_x, edge_x, has_edge) = row_bounds[ridx];
+                if !min_x.is_finite() || !max_x.is_finite() {
+                    return (local_x - feather_dip, local_x);
+                }
+                if is_rtl {
+                    let prog = if has_edge { (max_x - edge_x).max(0.0) } else { 0.0 };
+                    let x1 = max_x + 2.0 - prog;
+                    (x1 + feather_dip, x1)
+                } else {
+                    let prog = if has_edge { (edge_x - min_x).max(0.0) } else { 0.0 };
+                    let x1 = min_x - 2.0 + prog;
+                    (x1 - feather_dip, x1)
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bake_blossom_line_glyph_emission(
+        r: &D2DRenderer,
+        shaped: Option<&ShapedLyricLine>,
+        bindings: &[Vec<ClusterUnitBinding>],
+        font_sz: f32,
+        units: &[LyricCharUnit],
+        unit_cells: &[Vec<DisjointUnitCell>],
+        blossom_words: &[BlossomWordState],
+        local_x: f32,
+        local_y: f32,
+        now_sec: f64,
+        is_rtl: bool,
+        vis_mul: f32,
+        cfg: BlossomMotionConfig,
+    ) -> (f32, bool, f32) {
+        let lift_scale = (font_sz / 34.0).max(0.5);
+        let Some(shaped) = shaped else {
+            return (0.0, false, lift_scale);
+        };
+        if bindings.len() != shaped.runs.len() {
+            return (0.0, false, lift_scale);
+        }
+        let row_sweeps = Self::compute_blossom_row_sweeps(
+            shaped,
+            bindings,
+            units,
+            unit_cells,
+            now_sec,
+            local_x,
+            is_rtl,
+            BLOSSOM_FEATHER_DIP,
+        );
+        let boost = clamp_glow_boost(cfg.glow_boost);
+        let boost_norm = boost / 2.5;
+        let mut peak_g = 0.0f32;
+        let mut has_any_glow = false;
+
+        for (ri, run) in shaped.runs.iter().enumerate() {
+            let (row_x0, row_x1) = row_sweeps[ri];
+            let run_binds = &bindings[ri];
+            let base_y = local_y + run.baseline_origin.1;
+            for (ci, cl) in run.clusters.iter().enumerate() {
+                let Some(&bind) = run_binds.get(ci) else { continue; };
+                if bind.is_whitespace {
+                    continue;
+                }
+                let u_idx = bind.unit_idx as usize;
+                let (Some(u), Some(w), Some(cells)) = (
+                    units.get(u_idx),
+                    blossom_words.get(u_idx),
+                    unit_cells.get(u_idx),
+                ) else {
+                    continue;
+                };
+                if cells.is_empty() {
+                    continue;
+                }
+                let cell = cells[(bind.cell_idx as usize).min(cells.len() - 1)];
+                let g_norm = (w.glow_intensity / 0.35).clamp(0.0, 1.0);
+                let density = cjk_glow_density_scale(&u.ch_str);
+                let hdr_a = boost_norm * 0.36 * density;
+                let emph_a = g_norm * (0.55 + boost_norm * 0.35).clamp(0.0, 0.96);
+                let emission_a = emph_a.max(hdr_a).clamp(0.0, 1.0) * vis_mul;
+                if emission_a <= 0.004 {
+                    continue;
+                }
+                peak_g = peak_g.max(g_norm);
+                has_any_glow = true;
+
+                let (cx0, cx1) = run.cluster_x_bounds(cl);
+                let cx = local_x + 0.5 * (cx0 + cx1);
+
+                if !w.meta.is_animated {
+                    if w.meta.is_long_ascii {
+                        if (w.word_lift1_dp - w.word_lift2_dp).abs() > 0.15 {
+                            r.set_transform(&eval_blossom_glyph_matrix(
+                                0.0,
+                                0.0,
+                                1.0,
+                                cx,
+                                base_y,
+                                0.0,
+                                -w.word_lift1_dp * lift_scale,
+                                1.0,
+                            ));
+                            r.draw_glyph_span_lit_glow_linear(
+                                run,
+                                cl.glyph_range.clone(),
+                                local_x,
+                                local_y,
+                                row_x0,
+                                row_x1,
+                                emission_a * 0.55,
+                            );
+                        }
+                        r.set_transform(&eval_blossom_glyph_matrix(
+                            0.0,
+                            0.0,
+                            1.0,
+                            cx,
+                            base_y,
+                            0.0,
+                            -w.word_lift2_dp * lift_scale,
+                            1.0,
+                        ));
+                    } else {
+                        r.set_transform(&eval_blossom_glyph_matrix(
+                            0.0,
+                            0.0,
+                            1.0,
+                            cx,
+                            base_y,
+                            0.0,
+                            -w.normal_lift_dp * lift_scale,
+                            1.0,
+                        ));
+                    }
+                    r.draw_glyph_span_lit_glow_linear(
+                        run,
+                        cl.glyph_range.clone(),
+                        local_x,
+                        local_y,
+                        row_x0,
+                        row_x1,
+                        emission_a,
+                    );
+                } else {
+                    let char_idx = w.char_idx_for_rel_u16(cl.u16_start.saturating_sub(u.utf16_start));
+                    let Some(ch) = w.chars.get(char_idx) else { continue; };
+                    let avg_char_w = (cell.raw_rect.w / (w.chars.len().max(1) as f32)).max(font_sz * 0.45);
+                    if w.allow_echo(cfg.echo_mode) {
+                        if let Some(echo) = w.sample_char_echo(char_idx) {
+                            let dx = echo.x_spread_norm * avg_char_w;
+                            let dy = -echo.lift_dp * lift_scale;
+                            let s = echo.scale;
+                            r.set_transform(&eval_blossom_glyph_matrix(0.0, 0.0, 1.0, cx, base_y, dx, dy, s));
+                            let gx0 = inverse_map_sweep_x(row_x0, cx, dx, s);
+                            let gx1 = inverse_map_sweep_x(row_x1, cx, dx, s);
+                            r.draw_glyph_span_lit_glow_linear(
+                                run,
+                                cl.glyph_range.clone(),
+                                local_x,
+                                local_y,
+                                gx0,
+                                gx1,
+                                emission_a * 0.55,
+                            );
+                        }
+                    }
+                    let dx = ch.x_spread_norm * avg_char_w;
+                    let dy = -ch.lift_dp * lift_scale;
+                    let s = ch.scale;
+                    r.set_transform(&eval_blossom_glyph_matrix(0.0, 0.0, 1.0, cx, base_y, dx, dy, s));
+                    let gx0 = inverse_map_sweep_x(row_x0, cx, dx, s);
+                    let gx1 = inverse_map_sweep_x(row_x1, cx, dx, s);
+                    r.draw_glyph_span_lit_glow_linear(
+                        run,
+                        cl.glyph_range.clone(),
+                        local_x,
+                        local_y,
+                        gx0,
+                        gx1,
+                        emission_a,
+                    );
+                }
+            }
+        }
+        r.reset_transform();
+        (peak_g, has_any_glow, lift_scale)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_blossom_sequence(
+        r: &mut D2DRenderer,
+        layout: &windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+        shaped: Option<&ShapedLyricLine>,
+        bindings: &[Vec<ClusterUnitBinding>],
+        font_sz: f32,
+        units: &[LyricCharUnit],
+        unit_cells: &[Vec<DisjointUnitCell>],
+        blossom_words: &[BlossomWordState],
+        local_x: f32,
+        local_y: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+        combined_scale: f32,
+        now_sec: f64,
+        is_rtl: bool,
+        cfg: BlossomMotionConfig,
+        sung_col: Color,
+        up_col: Color,
+    ) {
+        let Some(shaped) = shaped else {
+            r.draw_text_layout_subpixel(layout, local_x, local_y, sung_col);
+            return;
+        };
+        if bindings.len() != shaped.runs.len() {
+            r.draw_text_layout_subpixel(layout, local_x, local_y, sung_col);
+            return;
+        }
+        let lift_scale = (font_sz / 34.0).max(0.5);
+        let row_sweeps = Self::compute_blossom_row_sweeps(
+            shaped,
+            bindings,
+            units,
+            unit_cells,
+            now_sec,
+            local_x,
+            is_rtl,
+            BLOSSOM_FEATHER_DIP,
+        );
+        let scale_col = |c: Color, f: f32| -> Color {
+            Color { r: c.r, g: c.g, b: c.b, a: c.a * f }
+        };
+
+        for (ri, run) in shaped.runs.iter().enumerate() {
+            let (row_x0, row_x1) = row_sweeps[ri];
+            let run_binds = &bindings[ri];
+            let base_y = local_y + run.baseline_origin.1;
+            for (ci, cl) in run.clusters.iter().enumerate() {
+                let Some(&bind) = run_binds.get(ci) else { continue; };
+                if bind.is_whitespace {
+                    continue;
+                }
+                let u_idx = bind.unit_idx as usize;
+                let (Some(u), Some(w), Some(cells)) = (
+                    units.get(u_idx),
+                    blossom_words.get(u_idx),
+                    unit_cells.get(u_idx),
+                ) else {
+                    continue;
+                };
+                if cells.is_empty() {
+                    continue;
+                }
+                let cell = cells[(bind.cell_idx as usize).min(cells.len() - 1)];
+                let (cx0, cx1) = run.cluster_x_bounds(cl);
+                let cx = local_x + 0.5 * (cx0 + cx1);
+
+                if !w.meta.is_animated {
+                    if w.meta.is_long_ascii {
+                        if (w.word_lift1_dp - w.word_lift2_dp).abs() > 0.15 {
+                            r.set_transform(&eval_blossom_glyph_matrix(
+                                pivot_x,
+                                pivot_y,
+                                combined_scale,
+                                cx,
+                                base_y,
+                                0.0,
+                                -w.word_lift1_dp * lift_scale,
+                                1.0,
+                            ));
+                            r.draw_glyph_span_linear_sweep(
+                                run,
+                                cl.glyph_range.clone(),
+                                local_x,
+                                local_y,
+                                row_x0,
+                                row_x1,
+                                scale_col(sung_col, 0.55),
+                                scale_col(up_col, 0.55),
+                            );
+                        }
+                        r.set_transform(&eval_blossom_glyph_matrix(
+                            pivot_x,
+                            pivot_y,
+                            combined_scale,
+                            cx,
+                            base_y,
+                            0.0,
+                            -w.word_lift2_dp * lift_scale,
+                            1.0,
+                        ));
+                    } else {
+                        r.set_transform(&eval_blossom_glyph_matrix(
+                            pivot_x,
+                            pivot_y,
+                            combined_scale,
+                            cx,
+                            base_y,
+                            0.0,
+                            -w.normal_lift_dp * lift_scale,
+                            1.0,
+                        ));
+                    }
+                    r.draw_glyph_span_linear_sweep(
+                        run,
+                        cl.glyph_range.clone(),
+                        local_x,
+                        local_y,
+                        row_x0,
+                        row_x1,
+                        sung_col,
+                        up_col,
+                    );
+                } else {
+                    let char_idx = w.char_idx_for_rel_u16(cl.u16_start.saturating_sub(u.utf16_start));
+                    let Some(ch) = w.chars.get(char_idx) else { continue; };
+                    let avg_char_w = (cell.raw_rect.w / (w.chars.len().max(1) as f32)).max(font_sz * 0.45);
+                    if w.allow_echo(cfg.echo_mode) {
+                        if let Some(echo) = w.sample_char_echo(char_idx) {
+                            let dx = echo.x_spread_norm * avg_char_w;
+                            let dy = -echo.lift_dp * lift_scale;
+                            let s = echo.scale;
+                            r.set_transform(&eval_blossom_glyph_matrix(
+                                pivot_x,
+                                pivot_y,
+                                combined_scale,
+                                cx,
+                                base_y,
+                                dx,
+                                dy,
+                                s,
+                            ));
+                            let gx0 = inverse_map_sweep_x(row_x0, cx, dx, s);
+                            let gx1 = inverse_map_sweep_x(row_x1, cx, dx, s);
+                            r.draw_glyph_span_linear_sweep(
+                                run,
+                                cl.glyph_range.clone(),
+                                local_x,
+                                local_y,
+                                gx0,
+                                gx1,
+                                scale_col(sung_col, 0.55),
+                                scale_col(up_col, 0.55),
+                            );
+                        }
+                    }
+                    let dx = ch.x_spread_norm * avg_char_w;
+                    let dy = -ch.lift_dp * lift_scale;
+                    let s = ch.scale;
+                    r.set_transform(&eval_blossom_glyph_matrix(
+                        pivot_x,
+                        pivot_y,
+                        combined_scale,
+                        cx,
+                        base_y,
+                        dx,
+                        dy,
+                        s,
+                    ));
+                    let gx0 = inverse_map_sweep_x(row_x0, cx, dx, s);
+                    let gx1 = inverse_map_sweep_x(row_x1, cx, dx, s);
+                    r.draw_glyph_span_linear_sweep(
+                        run,
+                        cl.glyph_range.clone(),
+                        local_x,
+                        local_y,
+                        gx0,
+                        gx1,
+                        sung_col,
+                        up_col,
+                    );
+                }
+            }
+        }
     }
 
     /// How far the kanji under a reading are sung (0 to 1), and how high they stand.

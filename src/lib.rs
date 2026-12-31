@@ -62,6 +62,8 @@ pub mod local_media;
 pub mod logger;
 #[cfg(feature = "full-app")]
 pub mod lyrics;
+#[cfg(feature = "full-app")]
+pub mod lyrics_blossom;
 #[cfg(target_os = "windows")]
 pub(crate) mod lyrics_backdrop_gpu;
 #[cfg(feature = "full-app")]
