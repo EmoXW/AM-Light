@@ -190,8 +190,10 @@ impl AppUi {
         }
         r.set_visual_render_tier(self.settings.visual_render_tier);
         self.lyrics_view.repeat_mode = self.repeat_mode;
-        self.lyrics_view.show_like_btn = self.can_like_current_netease_track();
+        self.lyrics_view.show_like_btn = self.can_like_current_netease_or_am_track();
         self.lyrics_view.is_track_liked = self.is_current_track_liked();
+        self.lyrics_view.use_star_like_icon =
+            self.effective_playing_backend().is_apple_music() || self.settings.use_star_like_icon;
 
         r.step_glass_animations(if self.settings.reduce_motion { 1.0 } else { dt });
         // P1-6: Update cache-cap flag directly WITHOUT triggering synchronous SetProcessWorkingSetSize /

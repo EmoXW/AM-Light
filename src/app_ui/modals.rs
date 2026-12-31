@@ -1440,7 +1440,11 @@ impl AppUi {
             false,
         );
         r.draw_text_raw(
-            &i18n::translate_ui_text(&format!("已更新至 {ver_tag}")),
+            &i18n::translate_ui_text(&if wn.show_history {
+                "历史更新记录（v0.4.1 之后）".to_string()
+            } else {
+                format!("已更新至 {ver_tag}")
+            }),
             RectF::new(px, modal.y + 50.0, pw - 160.0, 18.0),
             12.8,
             400,
@@ -1482,26 +1486,53 @@ impl AppUi {
         let top_pad = 16.0;
         let bottom_pad = 16.0;
 
-        let mut card_layouts: Vec<(usize, f32, Vec<(f32, f32)>)> =
-            Vec::with_capacity(wn.sections.len());
-        let mut total_h = top_pad;
-        for (si, sec) in wn.sections.iter().enumerate() {
-            let mut row_heights = Vec::with_capacity(sec.entries.len());
-            let mut entries_h = 0.0f32;
-            for entry in &sec.entries {
-                let txt_h = r
-                    .measure_wrapped_text_height_raw(&entry.text, text_w, 13.4, 400)
-                    .max(19.0);
-                let extra_contrib = if entry.contributor.is_some() { 26.0 } else { 0.0 };
-                let rh = (txt_h + extra_contrib + 16.0).max(36.0);
-                row_heights.push((rh, txt_h));
-                entries_h += rh;
+        let display_blocks: Vec<updater::ChangelogVersionBlock> = if wn.show_history {
+            if wn.version_blocks.is_empty() {
+                updater::embedded_changelog_history_after_041(&wn.version)
+            } else {
+                wn.version_blocks.clone()
             }
-            let card_h = 46.0 + entries_h + 6.0;
-            card_layouts.push((si, card_h, row_heights));
-            total_h += card_h + section_gap;
+        } else {
+            vec![updater::ChangelogVersionBlock {
+                version: wn.version.clone(),
+                sections: wn.sections.clone(),
+            }]
+        };
+        let multi_version = wn.show_history && !display_blocks.is_empty();
+        let ver_banner_h = 34.0f32;
+        let ver_gap = 26.0f32;
+        let mut block_layouts: Vec<(usize, f32, Vec<(usize, f32, Vec<(f32, f32)>)>)> =
+            Vec::with_capacity(display_blocks.len());
+        let mut total_h = top_pad;
+        for (bi, blk) in display_blocks.iter().enumerate() {
+            let mut card_layouts = Vec::with_capacity(blk.sections.len());
+            let mut blk_h = if multi_version { ver_banner_h + 10.0 } else { 0.0 };
+            for (si, sec) in blk.sections.iter().enumerate() {
+                let mut row_heights = Vec::with_capacity(sec.entries.len());
+                let mut entries_h = 0.0f32;
+                for entry in &sec.entries {
+                    let txt_h = r
+                        .measure_wrapped_text_height_raw(&entry.text, text_w, 13.4, 400)
+                        .max(19.0);
+                    let extra_contrib = if entry.contributor.is_some() { 26.0 } else { 0.0 };
+                    let rh = (txt_h + extra_contrib + 16.0).max(36.0);
+                    row_heights.push((rh, txt_h));
+                    entries_h += rh;
+                }
+                let card_h = 46.0 + entries_h + 6.0;
+                card_layouts.push((si, card_h, row_heights));
+                blk_h += card_h + section_gap;
+            }
+            if !blk.sections.is_empty() {
+                blk_h -= section_gap;
+            }
+            block_layouts.push((bi, blk_h, card_layouts));
+            total_h += blk_h + if multi_version { ver_gap } else { section_gap };
         }
-        total_h = (total_h - section_gap + bottom_pad).max(0.0);
+        if !block_layouts.is_empty() {
+            total_h -= if multi_version { ver_gap } else { section_gap };
+        }
+        total_h = (total_h + bottom_pad).max(0.0);
         wn.max_scroll_y = (total_h - body_r.h).max(0.0);
         wn.scroll_y = wn.scroll_y.clamp(0.0, wn.max_scroll_y);
 
@@ -1518,117 +1549,156 @@ impl AppUi {
 
         r.push_clip(body_r);
         let mut cy = body_r.y + top_pad - wn.scroll_y;
-        for (si, card_h, row_heights) in &card_layouts {
-            let sec = &wn.sections[*si];
-            if cy + card_h >= body_r.y && cy <= body_r.bottom() {
-                let card = RectF::new(body_r.x, cy, card_w, *card_h);
-                let (cat_icon, cat_col) = match sec.category {
-                    updater::ChangelogCategory::NewFeatures => (SfIcon::SparklesOutline, ios_blue),
-                    updater::ChangelogCategory::BugFixes => (SfIcon::Check, Theme::signal_green()),
-                    updater::ChangelogCategory::OtherChanges => (SfIcon::Layers, indigo),
-                    updater::ChangelogCategory::Experimental => (SfIcon::Bell, amber),
-                };
-                let badge = RectF::new(card.x + card_pad_x, card.y + 11.0, 26.0, 26.0);
-                r.fill_rounded_rect(
-                    badge,
-                    8.0,
-                    cat_col.with_alpha(if is_light { 0.14 } else { 0.22 }),
-                );
-                r.draw_icon(cat_icon, badge.inset(5.5, 5.5), cat_col);
-                r.draw_text(
-                    sec.category.title(),
-                    RectF::new(badge.right() + 10.0, card.y + 11.0, card_w - 130.0, 26.0),
-                    14.5,
-                    600,
-                    Theme::text_primary(),
-                    TextAlign::Left,
-                    true,
-                    false,
-                );
-                let cnt_lbl = i18n::translate_ui_text(&format!("{} 项", sec.entries.len())).into_owned();
-                let cnt_w = (r.measure_single_line_text_width(&cnt_lbl, 11.2, 600) + 18.0).max(46.0);
-                let cnt_pill = RectF::new(card.right() - card_pad_x - cnt_w, card.y + 13.0, cnt_w, 22.0);
-                r.fill_rounded_rect(cnt_pill, 11.0, Theme::ink(0.07));
-                r.draw_text_raw(
-                    &cnt_lbl,
-                    cnt_pill,
-                    11.2,
-                    600,
-                    Theme::text_secondary(),
-                    TextAlign::Center,
-                    true,
-                    false,
-                );
-                r.draw_line(
-                    card.x + card_pad_x,
-                    card.y + 45.0,
-                    card.right() - card_pad_x,
-                    card.y + 45.0,
-                    Theme::separator(),
-                    1.0,
-                );
-
-                let mut ey = card.y + 46.0;
-                for (ei, entry) in sec.entries.iter().enumerate() {
-                    let (rh, txt_h) = row_heights[ei];
-                    if ey + rh >= body_r.y && ey <= body_r.bottom() {
-                        if ei > 0 {
-                            r.draw_line(
-                                card.x + card_pad_x + 16.0,
-                                ey,
-                                card.right() - card_pad_x,
-                                ey,
-                                Theme::separator(),
-                                1.0,
-                            );
-                        }
-                        r.fill_circle(card.x + card_pad_x + 6.0, ey + 17.5, 2.8, cat_col);
-                        r.draw_text_raw(
-                            &entry.text,
-                            RectF::new(card.x + text_x_off + 2.0, ey + 8.0, text_w, txt_h + 2.0),
-                            13.4,
-                            400,
-                            Theme::text_primary(),
+        for (bi, blk_h, card_layouts) in &block_layouts {
+            let blk = &display_blocks[*bi];
+            let mut inner_y = cy;
+            if multi_version {
+                if inner_y + ver_banner_h >= body_r.y && inner_y <= body_r.bottom() {
+                    let vlabel = format!("v{}", updater::normalize_version(&blk.version));
+                    let pill_col = if *bi == 0 { Theme::signal_green() } else { ios_blue };
+                    let vpill = RectF::new(body_r.x, inner_y + 4.0, 74.0, 26.0);
+                    r.fill_rounded_rect(
+                        vpill,
+                        13.0,
+                        pill_col.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                    );
+                    r.draw_mono_text(&vlabel, vpill, 12.0, 700, pill_col, TextAlign::Center, true);
+                    if *bi == 0 {
+                        r.draw_text(
+                            "当前版本",
+                            RectF::new(vpill.right() + 10.0, inner_y + 4.0, 120.0, 26.0),
+                            13.0,
+                            600,
+                            Theme::text_secondary(),
                             TextAlign::Left,
-                            false,
                             true,
+                            false,
                         );
-                        if let Some(ref handle) = entry.contributor {
-                            let contrib_txt = i18n::translate_ui_text(&format!("贡献者 · {handle}")).into_owned();
-                            let cw = (r.measure_single_line_text_width(&contrib_txt, 11.0, 600) + 34.0)
-                                .clamp(88.0, text_w);
-                            let c_pill = RectF::new(
-                                card.x + text_x_off + 2.0,
-                                ey + 8.0 + txt_h + 5.0,
-                                cw,
-                                20.0,
-                            );
-                            r.fill_rounded_rect(
-                                c_pill,
-                                10.0,
-                                indigo.with_alpha(if is_light { 0.12 } else { 0.22 }),
-                            );
-                            r.draw_icon(
-                                SfIcon::PersonSquare,
-                                RectF::new(c_pill.x + 7.0, c_pill.center_y() - 5.5, 11.0, 11.0),
-                                indigo,
-                            );
-                            r.draw_text_raw(
-                                &contrib_txt,
-                                RectF::new(c_pill.x + 22.0, c_pill.y, c_pill.w - 28.0, c_pill.h),
-                                11.0,
-                                600,
-                                indigo,
-                                TextAlign::Left,
-                                true,
-                                false,
-                            );
-                        }
                     }
-                    ey += rh;
+                    r.draw_line(
+                        body_r.x,
+                        inner_y + ver_banner_h,
+                        body_r.x + card_w,
+                        inner_y + ver_banner_h,
+                        Theme::separator(),
+                        1.0,
+                    );
                 }
+                inner_y += ver_banner_h + 10.0;
             }
-            cy += card_h + section_gap;
+            for (si, card_h, row_heights) in card_layouts {
+                let sec = &blk.sections[*si];
+                if inner_y + card_h >= body_r.y && inner_y <= body_r.bottom() {
+                    let card = RectF::new(body_r.x, inner_y, card_w, *card_h);
+                    let (cat_icon, cat_col) = match sec.category {
+                        updater::ChangelogCategory::NewFeatures => (SfIcon::SparklesOutline, ios_blue),
+                        updater::ChangelogCategory::BugFixes => (SfIcon::Check, Theme::signal_green()),
+                        updater::ChangelogCategory::OtherChanges => (SfIcon::Layers, indigo),
+                        updater::ChangelogCategory::Experimental => (SfIcon::Bell, amber),
+                    };
+                    let badge = RectF::new(card.x + card_pad_x, card.y + 11.0, 26.0, 26.0);
+                    r.fill_rounded_rect(
+                        badge,
+                        8.0,
+                        cat_col.with_alpha(if is_light { 0.14 } else { 0.22 }),
+                    );
+                    r.draw_icon(cat_icon, badge.inset(5.5, 5.5), cat_col);
+                    r.draw_text(
+                        sec.category.title(),
+                        RectF::new(badge.right() + 10.0, card.y + 11.0, card_w - 130.0, 26.0),
+                        14.5,
+                        600,
+                        Theme::text_primary(),
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                    let cnt_lbl = i18n::translate_ui_text(&format!("{} 项", sec.entries.len())).into_owned();
+                    let cnt_w = (r.measure_single_line_text_width(&cnt_lbl, 11.2, 600) + 18.0).max(46.0);
+                    let cnt_pill = RectF::new(card.right() - card_pad_x - cnt_w, card.y + 13.0, cnt_w, 22.0);
+                    r.fill_rounded_rect(cnt_pill, 11.0, Theme::ink(0.07));
+                    r.draw_text_raw(
+                        &cnt_lbl,
+                        cnt_pill,
+                        11.2,
+                        600,
+                        Theme::text_secondary(),
+                        TextAlign::Center,
+                        true,
+                        false,
+                    );
+                    r.draw_line(
+                        card.x + card_pad_x,
+                        card.y + 45.0,
+                        card.right() - card_pad_x,
+                        card.y + 45.0,
+                        Theme::separator(),
+                        1.0,
+                    );
+
+                    let mut ey = card.y + 46.0;
+                    for (ei, entry) in sec.entries.iter().enumerate() {
+                        let (rh, txt_h) = row_heights[ei];
+                        if ey + rh >= body_r.y && ey <= body_r.bottom() {
+                            if ei > 0 {
+                                r.draw_line(
+                                    card.x + card_pad_x + 16.0,
+                                    ey,
+                                    card.right() - card_pad_x,
+                                    ey,
+                                    Theme::separator(),
+                                    1.0,
+                                );
+                            }
+                            r.fill_circle(card.x + card_pad_x + 6.0, ey + 17.5, 2.8, cat_col);
+                            r.draw_text_raw(
+                                &entry.text,
+                                RectF::new(card.x + text_x_off + 2.0, ey + 8.0, text_w, txt_h + 2.0),
+                                13.4,
+                                400,
+                                Theme::text_primary(),
+                                TextAlign::Left,
+                                false,
+                                true,
+                            );
+                            if let Some(ref handle) = entry.contributor {
+                                let contrib_txt = i18n::translate_ui_text(&format!("贡献者 · {handle}")).into_owned();
+                                let cw = (r.measure_single_line_text_width(&contrib_txt, 11.0, 600) + 34.0)
+                                    .clamp(88.0, text_w);
+                                let c_pill = RectF::new(
+                                    card.x + text_x_off + 2.0,
+                                    ey + 8.0 + txt_h + 5.0,
+                                    cw,
+                                    20.0,
+                                );
+                                r.fill_rounded_rect(
+                                    c_pill,
+                                    10.0,
+                                    indigo.with_alpha(if is_light { 0.12 } else { 0.22 }),
+                                );
+                                r.draw_icon(
+                                    SfIcon::PersonSquare,
+                                    RectF::new(c_pill.x + 7.0, c_pill.center_y() - 5.5, 11.0, 11.0),
+                                    indigo,
+                                );
+                                r.draw_text_raw(
+                                    &contrib_txt,
+                                    RectF::new(c_pill.x + 22.0, c_pill.y, c_pill.w - 28.0, c_pill.h),
+                                    11.0,
+                                    600,
+                                    indigo,
+                                    TextAlign::Left,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        ey += rh;
+                    }
+                }
+                inner_y += card_h + section_gap;
+            }
+            cy += blk_h + if multi_version { ver_gap } else { section_gap };
         }
         r.pop_clip();
 

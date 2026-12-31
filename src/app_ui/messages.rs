@@ -614,6 +614,10 @@ impl AppUi {
                             self.search_total_results = payload.total_results;
                             self.search_has_more = payload.has_more;
                             self.search_results_rev = self.search_results_rev.wrapping_add(1);
+                            if backend.is_apple_music() {
+                                let tracks = self.search_songs.clone();
+                                self.fetch_am_favorites_for_tracks(&tracks);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1876,6 +1880,10 @@ impl AppUi {
                         }
                         self.lib_songs = songs;
                         self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+                        if backend.is_apple_music() {
+                            let tracks = self.lib_songs.clone();
+                            self.fetch_am_favorites_for_tracks(&tracks);
+                        }
                         if !self.search_query.trim().is_empty() {
                             self.refresh_local_search_matches();
                         }
@@ -3477,6 +3485,23 @@ impl AppUi {
                         self.netease_liked_ids.insert(song_id);
                     } else {
                         self.netease_liked_ids.remove(&song_id);
+                    }
+                    self.set_banner(error, true);
+                }
+                AsyncMsg::AmFavoritedIdsLoaded(ids) => {
+                    self.am_favorited_ids.extend(ids);
+                }
+                AsyncMsg::AmFavoriteFailed {
+                    song_id,
+                    revert_to,
+                    error,
+                } => {
+                    if revert_to {
+                        self.am_favorited_ids.insert(song_id.clone());
+                        self.liked_track_ids_optimistic.insert(song_id);
+                    } else {
+                        self.am_favorited_ids.remove(&song_id);
+                        self.liked_track_ids_optimistic.remove(&song_id);
                     }
                     self.set_banner(error, true);
                 }

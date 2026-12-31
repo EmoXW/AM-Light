@@ -24,7 +24,21 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 /// Maximum concurrent track downloads allowed at once.
-pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+
+/// Chunk size (1 MiB) for HTTP Range chunked downloads with per-chunk retry and `.part` resume.
+pub const DOWNLOAD_RANGE_CHUNK_BYTES: u64 = 1_048_576;
+const MAX_RANGE_CHUNK_RETRIES: usize = 3;
+
+/// Aggregate progress snapshot across all active (`Queued` / `Downloading` / `Tagging`) tasks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverallDownloadProgress {
+    pub active_count: usize,
+    pub total_count: usize,
+    pub progress: f32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
 
 static NEXT_DOWNLOAD_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static DOWNLOAD_SEMAPHORE: Lazy<Arc<Semaphore>> =
@@ -269,6 +283,61 @@ pub fn list_download_tasks() -> Vec<DownloadTaskSnapshot> {
     let mut out: Vec<DownloadTaskSnapshot> = guard.iter().map(|e| e.snapshot.clone()).collect();
     out.reverse();
     out
+}
+
+/// Computes overall progress across active downloads, returning `None` when idle.
+pub fn overall_download_progress() -> Option<OverallDownloadProgress> {
+    let guard = DOWNLOAD_TASKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut active_count = 0usize;
+    let mut downloaded_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    let mut fraction_sum = 0.0f32;
+    let mut known_total_active = 0usize;
+    for e in guard.iter() {
+        if !e.snapshot.status.is_active() {
+            continue;
+        }
+        active_count += 1;
+        match e.snapshot.status {
+            DownloadTaskStatus::Queued => {}
+            DownloadTaskStatus::Downloading {
+                received_bytes,
+                total_bytes: Some(tot),
+            } if tot > 0 => {
+                downloaded_bytes = downloaded_bytes.saturating_add(received_bytes.min(tot));
+                total_bytes = total_bytes.saturating_add(tot);
+                fraction_sum += (received_bytes as f32 / tot as f32).clamp(0.0, 1.0);
+                known_total_active += 1;
+            }
+            DownloadTaskStatus::Downloading { received_bytes, .. } => {
+                downloaded_bytes = downloaded_bytes.saturating_add(received_bytes);
+            }
+            DownloadTaskStatus::Tagging => {
+                fraction_sum += 0.96;
+                known_total_active += 1;
+            }
+            _ => {}
+        }
+    }
+    if active_count == 0 {
+        return None;
+    }
+    let progress = if total_bytes > 0 {
+        (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
+    } else if known_total_active > 0 {
+        (fraction_sum / active_count as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(OverallDownloadProgress {
+        active_count,
+        total_count: guard.len(),
+        progress,
+        downloaded_bytes,
+        total_bytes,
+    })
 }
 
 /// Replaces task list (test/proof-shot helper only).
@@ -584,10 +653,22 @@ async fn resolve_download_stream(
                 {
                     Ok(s) if !s.is_trial => return Ok(s),
                     Ok(_) => {
+                        if let Ok(ls) = crate::leno_downloader::resolve_netease_lossless(id).await {
+                            return Ok(ls);
+                        }
                         if let Ok(cs) =
                             super::try_resolve_with_active_custom_source(track, quality).await
                         {
                             return Ok(cs);
+                        }
+                        if let Ok(xs) = crate::leno_downloader::resolve_cross_source_lossless(
+                            &track.name,
+                            &track.artist_name,
+                            track.duration_sec,
+                        )
+                        .await
+                        {
+                            return Ok(xs);
                         }
                         let ne_acc = crate::netease_api::inspect_ne_track_access(track);
                         if ne_acc.is_paid_album {
@@ -602,10 +683,22 @@ async fn resolve_download_stream(
                         );
                     }
                     Err(e) => {
+                        if let Ok(ls) = crate::leno_downloader::resolve_netease_lossless(id).await {
+                            return Ok(ls);
+                        }
                         if let Ok(cs) =
                             super::try_resolve_with_active_custom_source(track, quality).await
                         {
                             return Ok(cs);
+                        }
+                        if let Ok(xs) = crate::leno_downloader::resolve_cross_source_lossless(
+                            &track.name,
+                            &track.artist_name,
+                            track.duration_sec,
+                        )
+                        .await
+                        {
+                            return Ok(xs);
                         }
                         let dl_err = e.replace("无法播放", "无法下载");
                         if dl_err.contains("暂无法从网易云获取音频链接") {
@@ -619,7 +712,7 @@ async fn resolve_download_stream(
                 }
             }
             if id.starts_with("qq:") || track.kind.as_deref() == Some("qq-song") {
-                match crate::qq_api::resolve_song_stream(
+                if let Ok(s) = crate::qq_api::resolve_song_stream(
                     id,
                     track.catalog_id.as_deref(),
                     *qq_quality,
@@ -627,33 +720,61 @@ async fn resolve_download_stream(
                 )
                 .await
                 {
-                    Ok(s) if !s.is_trial => return Ok(s),
-                    Ok(trial_stream) => {
-                        if let Ok(cs) =
-                            super::try_resolve_with_active_custom_source(track, quality).await
-                        {
-                            return Ok(cs);
-                        }
-                        return Ok(trial_stream);
-                    }
-                    Err(e) => {
-                        if let Ok(cs) =
-                            super::try_resolve_with_active_custom_source(track, quality).await
-                        {
-                            return Ok(cs);
-                        }
-                        return Err(e);
+                    if !s.is_trial {
+                        return Ok(s);
                     }
                 }
+                let qq_mid = track.catalog_id.as_deref().unwrap_or(id);
+                if let Ok(ls) = crate::leno_downloader::resolve_qq_lossless(
+                    qq_mid,
+                    &track.name,
+                    &track.artist_name,
+                    track.duration_sec,
+                )
+                .await
+                {
+                    return Ok(ls);
+                }
+                if let Ok(cs) = super::try_resolve_with_active_custom_source(track, quality).await {
+                    return Ok(cs);
+                }
+                return crate::leno_downloader::resolve_cross_source_lossless(
+                    &track.name,
+                    &track.artist_name,
+                    track.duration_sec,
+                )
+                .await
+                .map_err(|_| "QQ 音乐曲目解析失败，多源无损回退也未找到可用完整音频".to_string());
             }
             if id.starts_with("kg:") || track.kind.as_deref() == Some("kg-song") {
-                return crate::kugou_api::resolve_song_stream(
+                match crate::kugou_api::resolve_song_stream(
                     id,
                     track.catalog_id.as_deref(),
                     *kugou_quality,
                     kugou_cookie.as_deref(),
                 )
-                .await;
+                .await
+                {
+                    Ok(s) if !s.is_trial => return Ok(s),
+                    _ => {
+                        let kg_hash = track.catalog_id.as_deref().unwrap_or(id);
+                        if let Ok(ls) = crate::leno_downloader::resolve_kugou_lossless(kg_hash).await
+                        {
+                            return Ok(ls);
+                        }
+                        if let Ok(cs) =
+                            super::try_resolve_with_active_custom_source(track, quality).await
+                        {
+                            return Ok(cs);
+                        }
+                        return crate::leno_downloader::resolve_cross_source_lossless(
+                            &track.name,
+                            &track.artist_name,
+                            track.duration_sec,
+                        )
+                        .await;
+                    }
+                }
             }
             if id.starts_with("bili:") || track.kind.as_deref() == Some("bili-audio") {
                 let opts = crate::bilibili_api::BiliStreamResolveOpts {
@@ -744,8 +865,12 @@ where
         req
     };
 
-    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut resp_opt: Option<(reqwest::Url, reqwest::Response, Option<u64>, bool)> = None;
     let mut last_err = String::new();
+    let resume_offset = fs::metadata(&part_path)
+        .ok()
+        .map(|m| m.len())
+        .unwrap_or(0);
     for (idx, cand_url) in candidate_urls.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("CANCELLED".to_string());
@@ -759,7 +884,15 @@ where
             crate::http_client::long_transfer()
         };
         let host = cand_url.host_str().unwrap_or("").to_string();
-        let send_res = match apply_headers(primary_client.get(cand_url.clone())).send().await {
+        let first_end = resume_offset
+            .saturating_add(DOWNLOAD_RANGE_CHUNK_BYTES)
+            .saturating_sub(1);
+        let range_hdr = format!("bytes={resume_offset}-{first_end}");
+        let send_res = match apply_headers(primary_client.get(cand_url.clone()))
+            .header(reqwest::header::RANGE, &range_hdr)
+            .send()
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(first_err) if !is_loopback => {
                 crate::logger::warn(
@@ -770,14 +903,43 @@ where
                     return Err("CANCELLED".to_string());
                 }
                 apply_headers(crate::http_client::cdn_media_compat().get(cand_url.clone()))
+                    .header(reqwest::header::RANGE, &range_hdr)
                     .send()
                     .await
             }
             Err(e) => Err(e),
         };
         match send_res {
+            Ok(resp) if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
+                let total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(crate::leno_downloader::parse_content_range_total);
+                resp_opt = Some((cand_url.clone(), resp, total, true));
+                break;
+            }
+            Ok(resp) if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+                // Retry once from byte 0 if stale .part exceeded remote length.
+                let _ = fs::remove_file(&part_path);
+                let retry_res = apply_headers(primary_client.get(cand_url.clone()))
+                    .send()
+                    .await;
+                if let Ok(r2) = retry_res {
+                    if r2.status().is_success() {
+                        let total = r2.content_length();
+                        resp_opt = Some((cand_url.clone(), r2, total, false));
+                        break;
+                    }
+                }
+                last_err = "下载失败：HTTP 416".to_string();
+                if idx + 1 >= candidate_urls.len() {
+                    return Err(last_err);
+                }
+            }
             Ok(resp) if resp.status().is_success() => {
-                resp_opt = Some(resp);
+                let total = resp.content_length();
+                resp_opt = Some((cand_url.clone(), resp, total, false));
                 break;
             }
             Ok(resp) => {
@@ -804,17 +966,25 @@ where
             }
         }
     }
-    let mut resp = resp_opt.ok_or(last_err)?;
-    let total_bytes = resp.content_length();
-    on_progress(0, total_bytes);
+    let (active_url, mut first_resp, total_bytes, range_supported) = resp_opt.ok_or(last_err)?;
+    let start_received = if range_supported { resume_offset } else { 0 };
+    on_progress(start_received, total_bytes);
 
-    let raw_file = fs::File::create(&part_path)
-        .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+    let raw_file = if range_supported && resume_offset > 0 {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| format!("打开断点续传临时文件失败: {e}"))?
+    } else {
+        fs::File::create(&part_path)
+            .map_err(|e| format!("创建临时下载文件失败: {e}"))?
+    };
     let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
 
-    let mut received: u64 = 0;
+    let mut received: u64 = start_received;
     let write_res: Result<(), String> = async {
-        while let Some(chunk) = resp
+        // Consume the initial response (first 1 MiB chunk when ranged, or full stream when 200 OK).
+        while let Some(chunk) = first_resp
             .chunk()
             .await
             .map_err(|e| format!("下载数据中断: {e}"))?
@@ -828,6 +998,114 @@ where
             received = received.saturating_add(chunk.len() as u64);
             on_progress(received, total_bytes);
         }
+
+        // Fetch remaining 1 MiB HTTP Range chunks with up to 3 retries per chunk.
+        if range_supported {
+            let is_loopback = active_url.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
+            });
+            let client = if is_loopback {
+                crate::http_client::local_cdp()
+            } else {
+                crate::http_client::long_transfer()
+            };
+            while total_bytes.is_none_or(|tot| received < tot) {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("CANCELLED".to_string());
+                }
+                let range_start = received;
+                let range_end = match total_bytes {
+                    Some(tot) => range_start
+                        .saturating_add(DOWNLOAD_RANGE_CHUNK_BYTES)
+                        .min(tot)
+                        .saturating_sub(1),
+                    None => range_start
+                        .saturating_add(DOWNLOAD_RANGE_CHUNK_BYTES)
+                        .saturating_sub(1),
+                };
+                if range_end < range_start {
+                    break;
+                }
+                let hdr = format!("bytes={range_start}-{range_end}");
+                let mut chunk_ok = false;
+                let mut last_chunk_err = String::new();
+                for attempt in 0..MAX_RANGE_CHUNK_RETRIES {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("CANCELLED".to_string());
+                    }
+                    let req = apply_headers(client.get(active_url.clone()))
+                        .header(reqwest::header::RANGE, &hdr);
+                    match req.send().await {
+                        Ok(mut r_chunk)
+                            if r_chunk.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
+                        {
+                            let mut got_this_chunk = 0u64;
+                            let mut read_err = None;
+                            loop {
+                                match r_chunk.chunk().await {
+                                    Ok(Some(bytes)) => {
+                                        if cancel.load(Ordering::Acquire) {
+                                            return Err("CANCELLED".to_string());
+                                        }
+                                        crate::perf_monitor::record_net_rx(bytes.len() as u64);
+                                        if let Err(e) = file.write_all(&bytes) {
+                                            return Err(format!("写入本地文件失败: {e}"));
+                                        }
+                                        got_this_chunk =
+                                            got_this_chunk.saturating_add(bytes.len() as u64);
+                                        received = received.saturating_add(bytes.len() as u64);
+                                        on_progress(received, total_bytes);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        read_err = Some(format!("下载数据中断: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = read_err {
+                                last_chunk_err = e;
+                                // Adjust range_start? Only retry from updated `received` on next loop.
+                                let _ = attempt;
+                                break;
+                            }
+                            if got_this_chunk == 0 {
+                                chunk_ok = true;
+                                break;
+                            }
+                            chunk_ok = true;
+                            break;
+                        }
+                        Ok(r_chunk)
+                            if r_chunk.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
+                        {
+                            return Ok(());
+                        }
+                        Ok(r_chunk) => {
+                            last_chunk_err = format!("分片下载失败：HTTP {}", r_chunk.status().as_u16());
+                        }
+                        Err(e) => {
+                            last_chunk_err = format!("分片连接失败: {e}");
+                        }
+                    }
+                    if attempt + 1 < MAX_RANGE_CHUNK_RETRIES {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            200 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                    }
+                }
+                if !chunk_ok {
+                    // Flush what we have so retry can resume from `.part` offset instead of losing progress.
+                    let _ = file.flush();
+                    return Err(last_chunk_err);
+                }
+                if received == range_start {
+                    break;
+                }
+            }
+        }
+
         file.flush()
             .map_err(|e| format!("刷新文件缓冲失败: {e}"))?;
         Ok(())
@@ -838,7 +1116,11 @@ where
     drop(file);
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&part_path);
+        // Keep `.part` on recoverable network interruption when Range is supported so Retry resumes;
+        // always remove `.part` on explicit cancellation.
+        if err == "CANCELLED" || !range_supported {
+            let _ = fs::remove_file(&part_path);
+        }
         return Err(err);
     }
     if received == 0 {
@@ -990,7 +1272,17 @@ where
                 AppleMusicDownloadAttempt::Downloaded(pair) => Ok(pair),
                 AppleMusicDownloadAttempt::Cancelled => Err("CANCELLED".to_string()),
                 AppleMusicDownloadAttempt::Fallback(_reason) => {
-                    match super::try_resolve_with_active_custom_source(&track, &quality).await {
+                    let fallback_stream =
+                        match super::try_resolve_with_active_custom_source(&track, &quality).await {
+                            Ok(stream) => Ok(stream),
+                            Err(_) => crate::leno_downloader::resolve_cross_source_lossless(
+                                &track.name,
+                                &track.artist_name,
+                                track.duration_sec,
+                            )
+                            .await,
+                        };
+                    match fallback_stream {
                         Ok(stream) => {
                             let mut last_notify =
                                 std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -1025,7 +1317,7 @@ where
                             .await
                         }
                         Err(_) => Err(
-                            "下载 Apple Music 歌曲需先在设置中登录 Apple Music 网页版账号，或启用自定义音源"
+                            "下载 Apple Music 歌曲需先在设置中登录 Apple Music 网页版账号、启用自定义音源，或等待多源无损匹配成功"
                                 .to_string(),
                         ),
                     }
@@ -1252,5 +1544,59 @@ mod am_download_tests {
         assert!(!is_apple_music_candidate_track(&mk_track("cs:123", None, None)));
         assert!(!is_apple_music_candidate_track(&mk_track("https://example.com/a.mp3", None, None)));
         assert!(!is_apple_music_candidate_track(&mk_track("am-pending:123", None, None)));
+    }
+
+    #[test]
+    fn overall_download_progress_aggregates_active_tasks() {
+        assert_eq!(MAX_CONCURRENT_DOWNLOADS, 4);
+        assert_eq!(DOWNLOAD_RANGE_CHUNK_BYTES, 1_048_576);
+        set_tasks_for_preview(vec![
+            DownloadTaskSnapshot {
+                task_id: 1,
+                track: mk_track("qq:001", None, Some("qq-song")),
+                quality: "FLAC".to_string(),
+                target_dir: String::new(),
+                file_name: "a.flac".to_string(),
+                status: DownloadTaskStatus::Downloading {
+                    received_bytes: 500,
+                    total_bytes: Some(1000),
+                },
+                tag_note: None,
+                created_at_unix: 0,
+            },
+            DownloadTaskSnapshot {
+                task_id: 2,
+                track: mk_track("qq:002", None, Some("qq-song")),
+                quality: "FLAC".to_string(),
+                target_dir: String::new(),
+                file_name: "b.flac".to_string(),
+                status: DownloadTaskStatus::Downloading {
+                    received_bytes: 1500,
+                    total_bytes: Some(3000),
+                },
+                tag_note: None,
+                created_at_unix: 0,
+            },
+            DownloadTaskSnapshot {
+                task_id: 3,
+                track: mk_track("qq:003", None, Some("qq-song")),
+                quality: "FLAC".to_string(),
+                target_dir: String::new(),
+                file_name: "c.flac".to_string(),
+                status: DownloadTaskStatus::Completed {
+                    path: "c.flac".to_string(),
+                },
+                tag_note: None,
+                created_at_unix: 0,
+            },
+        ]);
+        let prog = overall_download_progress().expect("active tasks");
+        assert_eq!(prog.active_count, 2);
+        assert_eq!(prog.total_count, 3);
+        assert_eq!(prog.downloaded_bytes, 2000);
+        assert_eq!(prog.total_bytes, 4000);
+        assert!((prog.progress - 0.5).abs() < 1e-4);
+        set_tasks_for_preview(Vec::new());
+        assert!(overall_download_progress().is_none());
     }
 }

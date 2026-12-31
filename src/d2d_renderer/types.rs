@@ -1463,6 +1463,7 @@ pub enum SfIcon {
     /// A kana: the readings above kanji.
     Ruby,
     Star,
+    StarOutline,
     Search,
     ChevronLeft,
     ChevronRight,

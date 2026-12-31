@@ -418,13 +418,38 @@ fn walk_music_dir(dir: &Path, root_dir: &Path, depth: usize, out: &mut Vec<Downl
 }
 
 pub fn list_downloads(library_hint: Option<&str>) -> Result<DownloadsOverview, String> {
+    list_downloads_with_extra_dir(library_hint, None)
+}
+
+/// Scans the Apple Music offline media folder and an optional track download directory
+/// (`settings.download_dir`), deduplicating by lowercased path for cross-restart listing.
+pub fn list_downloads_with_extra_dir(
+    library_hint: Option<&str>,
+    extra_dir: Option<&Path>,
+) -> Result<DownloadsOverview, String> {
     let media_dir = resolve_media_music_dir(library_hint);
-    let folder_exists = media_dir.exists();
+    let mut folder_exists = media_dir.exists();
     let mut items = Vec::new();
 
     if folder_exists {
         walk_music_dir(&media_dir, &media_dir, 0, &mut items);
     }
+
+    if let Some(extra) = extra_dir {
+        if extra.exists() && !extra.eq(&media_dir) {
+            let same_canon = fs::canonicalize(extra)
+                .ok()
+                .zip(fs::canonicalize(&media_dir).ok())
+                .is_some_and(|(a, b)| a == b);
+            if !same_canon {
+                folder_exists = true;
+                walk_music_dir(extra, extra, 0, &mut items);
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|it| seen.insert(it.path.to_ascii_lowercase()));
 
     items.sort_by(|a, b| {
         b.modified_unix
@@ -450,26 +475,55 @@ pub fn list_downloads(library_hint: Option<&str>) -> Result<DownloadsOverview, S
 
 /// Moves a downloaded item to the Recycle Bin. Nothing is ever deleted for good.
 pub fn delete_download_item(target_path: &str, library_hint: Option<&str>) -> Result<(), String> {
-    delete_download_item_with(target_path, library_hint, crate::recycle_bin::recycle)
+    delete_download_item_with_extra_dir(target_path, library_hint, None)
+}
+
+/// Moves a downloaded item inside either the Apple Music media folder or `extra_dir` to the Recycle Bin.
+pub fn delete_download_item_with_extra_dir(
+    target_path: &str,
+    library_hint: Option<&str>,
+    extra_dir: Option<&Path>,
+) -> Result<(), String> {
+    delete_download_item_with(
+        target_path,
+        library_hint,
+        extra_dir,
+        crate::recycle_bin::recycle,
+    )
 }
 
 fn delete_download_item_with(
     target_path: &str,
     library_hint: Option<&str>,
+    extra_dir: Option<&Path>,
     recycle: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let media_dir = resolve_media_music_dir(library_hint);
-    if !media_dir.exists() {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if media_dir.exists() {
+        if let Ok(canon) = fs::canonicalize(&media_dir) {
+            roots.push(canon);
+        }
+    }
+    if let Some(extra) = extra_dir {
+        if extra.exists() {
+            if let Ok(canon) = fs::canonicalize(extra) {
+                if !roots.iter().any(|r| r == &canon) {
+                    roots.push(canon);
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
         return Err("离线媒体目录不存在".to_string());
     }
-    let canon_root = fs::canonicalize(&media_dir)
-        .map_err(|e| format!("无法校验离线媒体根目录: {e}"))?;
     let canon_target = fs::canonicalize(target_path)
         .map_err(|e| format!("目标文件不存在或无法访问: {e}"))?;
 
-    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
-        return Err("无法删除此文件".to_string());
-    }
+    let matched_root = roots
+        .into_iter()
+        .find(|root| canon_target.starts_with(root) && canon_target != *root)
+        .ok_or_else(|| "无法删除此文件".to_string())?;
 
     let ext = canon_target
         .extension()
@@ -483,7 +537,7 @@ fn delete_download_item_with(
         }
     } else if !matches!(
         ext.as_str(),
-        "m4a" | "m4p" | "flac" | "mp3" | "wav" | "alac"
+        "m4a" | "m4p" | "flac" | "mp3" | "wav" | "alac" | "ogg" | "opus" | "aac" | "ape"
     ) {
         return Err("无法删除此文件".to_string());
     }
@@ -493,7 +547,7 @@ fn delete_download_item_with(
     let mut parent_opt = canon_target.parent().map(Path::to_path_buf);
     for _ in 0..2 {
         if let Some(parent) = parent_opt {
-            if parent != canon_root && parent.starts_with(&canon_root) {
+            if parent != matched_root && parent.starts_with(&matched_root) {
                 let is_empty = fs::read_dir(&parent)
                     .map(|mut it| it.next().is_none())
                     .unwrap_or(false);
@@ -573,7 +627,7 @@ mod tests {
         fs::write(&outside, b"x").unwrap();
         let hint = root.join("Media").to_string_lossy().to_string();
         let del = |p: &Path, recycle: &dyn Fn(&Path) -> Result<(), String>| {
-            delete_download_item_with(&p.to_string_lossy(), Some(&hint), recycle)
+            delete_download_item_with(&p.to_string_lossy(), Some(&hint), None, recycle)
         };
 
         let refuse = |_: &Path| Err("no bin".to_string());

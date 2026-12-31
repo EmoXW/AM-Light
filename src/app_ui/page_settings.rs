@@ -3149,7 +3149,9 @@ impl AppUi {
             UiAction::ToggleWebAmDolbyBinaural,
         );
         if on {
-            let mode = if self.settings.web_am_dolby_passthrough {
+            let mode = if self.settings.web_am_dolby_headphone_spatial {
+                3u8
+            } else if self.settings.web_am_dolby_passthrough {
                 2u8
             } else if self.settings.web_am_dolby_speaker_mode {
                 1u8
@@ -3161,11 +3163,12 @@ impl AppUi {
                 next(58.0),
                 RowKind::Dependent,
                 "输出模式",
-                430.0,
+                (cw - 140.0).clamp(360.0, 480.0),
                 [
                     ("双耳渲染", mode == 0, UiAction::SetDolbyOutputMode(0)),
                     ("7.1.4 扬声器", mode == 1, UiAction::SetDolbyOutputMode(1)),
                     ("杜比直通", mode == 2, UiAction::SetDolbyOutputMode(2)),
+                    ("耳机空间直通", mode == 3, UiAction::SetDolbyOutputMode(3)),
                 ],
             );
         }
@@ -4755,7 +4758,7 @@ impl AppUi {
         y += group_height(header, h, 0.0);
 
         let bar_header = "播放控制栏";
-        let bar_h = ROW_H + NOTE_H * 2.0;
+        let bar_h = ROW_H + NOTE_H * 3.0;
         if on_screen(y, group_height(bar_header, bar_h, 0.0), view_h) {
             let mut next = row_cursor(
                 cx,
@@ -4791,6 +4794,16 @@ impl AppUi {
                 "开启后，关闭的开关为灰色，开启的开关为白色并发光。",
                 self.settings.player_bar_toggle_glow,
                 UiAction::TogglePlayerBarToggleGlow,
+            );
+            self.draw_settings_toggle_row(
+                r,
+                next(NOTE_H),
+                RowKind::Next,
+                SettingsToggleId::AppearanceUseStarLikeIcon,
+                "使用星标替代红心收藏",
+                "开启后网易云音乐等平台统一使用 Apple Music 风格的星星图标",
+                self.settings.use_star_like_icon,
+                UiAction::ToggleUseStarLikeIcon,
             );
         }
         y + group_height(bar_header, bar_h, 0.0)

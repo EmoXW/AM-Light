@@ -504,10 +504,12 @@ pub struct BlossomCharState {
 
 impl BlossomCharState {
     fn new(clamped_dur: f64) -> Self {
+        let grow_resp = (clamped_dur * 0.42).clamp(0.24, 0.68);
+        let settle_resp = (clamped_dur * 0.55).clamp(0.32, 0.85);
         Self {
-            grow_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
-            lift_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
-            settle_spring: AnalyticSpring::new(1.0, clamped_dur, 0.0),
+            grow_spring: AnalyticSpring::new(1.0, grow_resp, 0.0),
+            lift_spring: AnalyticSpring::new(1.0, grow_resp, 0.0),
+            settle_spring: AnalyticSpring::new(1.0, settle_resp, 0.0),
             rise_triggered: false,
             fall_triggered: false,
             scale: 1.0,
@@ -526,9 +528,11 @@ impl BlossomCharState {
     }
 
     fn reset(&mut self, clamped_dur: f64, initial_lift_dp: f32) {
-        self.grow_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
-        self.lift_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
-        self.settle_spring = AnalyticSpring::new(1.0, clamped_dur, 0.0);
+        let grow_resp = (clamped_dur * 0.42).clamp(0.24, 0.68);
+        let settle_resp = (clamped_dur * 0.55).clamp(0.32, 0.85);
+        self.grow_spring = AnalyticSpring::new(1.0, grow_resp, 0.0);
+        self.lift_spring = AnalyticSpring::new(1.0, grow_resp, 0.0);
+        self.settle_spring = AnalyticSpring::new(1.0, settle_resp, 0.0);
         self.rise_triggered = false;
         self.fall_triggered = false;
         self.scale = 1.0;
@@ -650,9 +654,10 @@ impl BlossomWordState {
         let (char_step, hold_duration) = if split_hangul {
             ((0.12 * dur).min(0.08), (dur * 1.15).max(0.45))
         } else {
-            let cap: f64 = if meta.has_cj { 0.8 } else { 0.4 };
+            let cap: f64 = if meta.has_cj { 0.30 } else { 0.22 };
+            let factor: f64 = if meta.has_cj { 0.38 } else { 0.28 };
             let n = meta.char_count.max(1) as f64;
-            (cap.min((cap * dur) / n), (2.0 * dur) / n)
+            (cap.min((factor * dur) / n), (2.0 * dur) / n)
         };
         let total_wave_time = char_step * (meta.char_count as f64) + hold_duration;
 
@@ -687,10 +692,10 @@ impl BlossomWordState {
             total_wave_time,
             char_delay_sec: char_step * 1.5,
             char_u16_starts,
-            normal_lift_spring: AnalyticSpring::from_physics(14.0, 7.0, 0.0),
-            word_lift1_spring: AnalyticSpring::new(1.0, c_dur * 1.25, 0.0),
-            word_lift2_spring: AnalyticSpring::new(1.0, c_dur * 1.25, 0.0),
-            glow_spring: AnalyticSpring::new(1.0, c_dur, 0.0),
+            normal_lift_spring: AnalyticSpring::from_physics(56.0, 14.0, 0.0),
+            word_lift1_spring: AnalyticSpring::new(1.0, (c_dur * 0.45).clamp(0.26, 0.72), 0.0),
+            word_lift2_spring: AnalyticSpring::new(1.0, (c_dur * 0.45).clamp(0.26, 0.72), 0.0),
+            glow_spring: AnalyticSpring::new(1.0, (c_dur * 0.35).clamp(0.20, 0.55), 0.0),
             chars,
             activated: false,
             normal_lift_triggered: false,
@@ -913,7 +918,8 @@ impl BlossomWordState {
             self.word_lift1_triggered = true;
             self.word_lift1_spring.set_target(1.0, 0.0);
         }
-        let phase2_trigger = ((self.meta.char_count + 1) as f64) * self.char_step * 1.5;
+        let phase2_trigger =
+            ((self.meta.char_count as f64) * self.char_step * 0.65).min(self.dur * 0.45);
         if elapsed >= phase2_trigger && !self.word_lift2_triggered {
             self.word_lift2_triggered = true;
             self.word_lift2_spring.set_target(1.0, 0.0);
@@ -949,7 +955,7 @@ impl BlossomWordState {
             };
 
             for (i, ch) in self.chars.iter_mut().enumerate() {
-                let t_rise = ((i + 1) as f64) * self.char_step;
+                let t_rise = (i as f64) * self.char_step;
                 let t_fall = t_rise + self.hold_duration;
 
                 if elapsed >= t_rise && !ch.rise_triggered {
@@ -1259,6 +1265,36 @@ mod tests {
             ko_w.update(35.15, 1.0 / 60.0, true, cfg_v1);
         }
         assert!(!ko_w.is_animating(), "springs must settle when paused at fixed playhead");
+    }
+
+    #[test]
+    fn blossom_onset_and_normal_lift_respond_without_lag() {
+        let cfg = BlossomMotionConfig {
+            lift_level: 2, // 4.0 dp
+            ..Default::default()
+        };
+        let u_emph = unit("Glow", 10.0, 12.0, false);
+        let mut w_emph = BlossomWordState::from_unit(&u_emph, false);
+        w_emph.update(10.02, 0.02, true, cfg);
+        assert!(
+            w_emph.chars[0].lift_dp > 0.0,
+            "char 0 must begin lifting immediately at elapsed=0.02s, got {}",
+            w_emph.chars[0].lift_dp
+        );
+
+        let u_norm = unit("你", 5.0, 5.4, false);
+        let mut w_norm = BlossomWordState::from_unit(&u_norm, false);
+        let mut t = 5.0;
+        for _ in 0..15 {
+            t += 1.0 / 60.0;
+            w_norm.update(t, 1.0 / 60.0, true, cfg);
+        }
+        assert!(
+            w_norm.normal_lift_dp >= cfg.lift_dp() * 0.5,
+            "normal word must reach >=50% lift within 0.25s, got {} / {}",
+            w_norm.normal_lift_dp,
+            cfg.lift_dp()
+        );
     }
 
     #[test]

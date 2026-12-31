@@ -2232,13 +2232,27 @@ impl AppUi {
                         || tr.id.starts_with("subsonic:");
                     if !is_pending_sync && self.is_netease_track(&tr.id, tr.kind.as_deref(), false) {
                         let liked = self.is_netease_song_liked(&tr.id);
+                        let use_star = self.settings.use_star_like_icon;
                         items.push(CtxMenuItem::Action {
-                            label: if liked {
-                                "取消喜欢".to_string()
-                            } else {
-                                "喜欢".to_string()
-                            },
-                            action: UiAction::ToggleNetEaseTrackLike(tr.clone()),
+                            label: match (use_star, liked) {
+                                (true, true) => "取消收藏",
+                                (true, false) => "收藏",
+                                (false, true) => "取消喜欢",
+                                (false, false) => "喜欢",
+                            }
+                            .to_string(),
+                            action: UiAction::ToggleTrackFavorite(tr.clone()),
+                        });
+                    } else if !is_pending_sync
+                        && !is_local_track
+                        && self.settings.playback_backend.is_apple_music()
+                        && !Self::is_foreign_am_track_id(tr.id.trim())
+                        && !tr.id.trim().is_empty()
+                    {
+                        let liked = self.is_am_song_favorited(tr);
+                        items.push(CtxMenuItem::Action {
+                            label: if liked { "取消收藏" } else { "收藏" }.to_string(),
+                            action: UiAction::ToggleTrackFavorite(tr.clone()),
                         });
                     }
                     if self.can_queue(tr) {
@@ -2749,15 +2763,21 @@ impl AppUi {
                         && self.settings.playback_backend.is_apple_music()
                         && !is_non_am_track_id(aid)
                 });
-                if self.can_like_current_netease_track() {
+                if self.can_like_current_netease_or_am_track() {
+                    let be = self.effective_playing_backend();
                     let liked = self.is_current_track_liked();
+                    let use_star = be.is_apple_music() || self.settings.use_star_like_icon;
+                    let icon = self.favorite_icon_for_backend(be, liked);
+                    let label = match (use_star, liked) {
+                        (true, true) => "取消收藏",
+                        (true, false) => "收藏",
+                        (false, true) => "取消喜欢",
+                        (false, false) => "喜欢",
+                    }
+                    .to_string();
                     items.push(CtxMenuItem::IconAction {
-                        icon: if liked { SfIcon::HeartFilled } else { SfIcon::Heart },
-                        label: if liked {
-                            "取消喜欢".to_string()
-                        } else {
-                            "喜欢".to_string()
-                        },
+                        icon,
+                        label,
                         action: Some(UiAction::LikeCurrentTrack),
                         accent: liked,
                         toggle_state: None,

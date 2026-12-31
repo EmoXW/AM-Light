@@ -26,6 +26,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     AppearancePlayerBarShowProgressTime = 213,
     AppearancePlayerBarVolumeExpanded = 214,
     AppearancePlayerBarToggleGlow = 215,
+    AppearanceUseStarLikeIcon = 216,
     AppearanceSearchBarGlass = 208,
     AppearanceSearchBarRecessed = 209,
     AppearanceLiquidGlassButtonHover = 210,

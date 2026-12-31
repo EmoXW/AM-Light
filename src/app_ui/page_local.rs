@@ -847,7 +847,7 @@ impl AppUi {
 
     /// Cached grouped items (`歌手` / `专辑` / `文件夹`) for secondary split views.
     pub fn local_groups_for_tab_arc(&self, tab: LocalMusicTab) -> std::sync::Arc<[LocalMusicGroup]> {
-        if tab == LocalMusicTab::Default {
+        if matches!(tab, LocalMusicTab::Default | LocalMusicTab::Downloads) {
             return std::sync::Arc::from(Vec::<LocalMusicGroup>::new());
         }
         let sig = track_slice_o1_sig(&self.local_songs, self.local_lib_rev);
@@ -865,7 +865,7 @@ impl AppUi {
             LocalMusicTab::Folders => {
                 group_local_tracks_by_folder(&self.local_songs, &self.local_track_folder_paths, &q)
             }
-            LocalMusicTab::Default => Vec::new(),
+            LocalMusicTab::Default | LocalMusicTab::Downloads => Vec::new(),
         };
         let arc: std::sync::Arc<[LocalMusicGroup]> = std::sync::Arc::from(built);
         cache.groups_key = Some((tab, sig, fp_len, q));
@@ -887,7 +887,7 @@ impl AppUi {
             LocalMusicTab::Artists => self.local_selected_artist_key.as_deref(),
             LocalMusicTab::Albums => self.local_selected_album_key.as_deref(),
             LocalMusicTab::Folders => self.local_selected_folder_key.as_deref(),
-            LocalMusicTab::Default => None,
+            LocalMusicTab::Default | LocalMusicTab::Downloads => None,
         };
         desired
             .and_then(|k| groups.iter().position(|g| g.key == k))
@@ -907,7 +907,7 @@ impl AppUi {
         let sort_mode = self.local_sort_mode;
 
         let (group_key, selected_group_arc) = match tab {
-            LocalMusicTab::Default => (None, None),
+            LocalMusicTab::Default | LocalMusicTab::Downloads => (None, None),
             LocalMusicTab::Artists | LocalMusicTab::Albums | LocalMusicTab::Folders => {
                 let groups = self.local_groups_for_tab_arc(tab);
                 let sel_idx = self.selected_local_group_index(tab, &groups);
@@ -935,7 +935,7 @@ impl AppUi {
         }
 
         let built: std::sync::Arc<[AgentTrackInput]> = match tab {
-            LocalMusicTab::Default => {
+            LocalMusicTab::Default | LocalMusicTab::Downloads => {
                 if sort_mode == LocalMusicSortMode::Default || self.local_songs.len() <= 1 {
                     self.filtered_local_songs_arc()
                 } else {
@@ -2153,14 +2153,23 @@ impl AppUi {
             });
             let left_cluster_end = more_r.right();
 
-            // Measure 4-Tab Switcher (`默认` | `歌手` | `专辑` | `文件夹`)
-            let tab_specs: [(&str, LocalMusicTab); 4] = [
+            // Measure 5-Tab Switcher (`默认` | `艺人` | `专辑` | `文件夹` | `已下载`)
+            let active_dl_cnt = crate::custom_sources::downloader::overall_download_progress()
+                .map(|p| p.active_count)
+                .unwrap_or(0);
+            let dl_tab_lbl = if active_dl_cnt > 0 {
+                format!("已下载 ({active_dl_cnt})")
+            } else {
+                "已下载".to_string()
+            };
+            let tab_specs: [(&str, LocalMusicTab); 5] = [
                 ("默认", LocalMusicTab::Default),
                 ("艺人", LocalMusicTab::Artists),
                 ("专辑", LocalMusicTab::Albums),
                 ("文件夹", LocalMusicTab::Folders),
+                (dl_tab_lbl.as_str(), LocalMusicTab::Downloads),
             ];
-            let mut tab_widths = [0.0f32; 4];
+            let mut tab_widths = [0.0f32; 5];
             let mut tabs_total_w = 8.0f32;
             for (i, (lbl, _)) in tab_specs.iter().enumerate() {
                 let tr = i18n::translate_ui_text(lbl);
@@ -2168,7 +2177,7 @@ impl AppUi {
                     .measure_single_line_text_width(tr.as_ref(), 12.6, 600)
                     .ceil()
                     + 22.0)
-                    .clamp(48.0, 96.0);
+                    .clamp(48.0, 112.0);
                 tab_widths[i] = tw_i;
                 tabs_total_w += tw_i;
             }
@@ -2349,7 +2358,7 @@ impl AppUi {
             } else {
                 1.0
             };
-            let mut seg_rects = [RectF::default(); 4];
+            let mut seg_rects = [RectF::default(); 5];
             let mut active_seg_idx = 0usize;
             let mut tx_tab = tabs_r.x + 4.0;
             for (i, (_, tab_val)) in tab_specs.iter().enumerate() {
@@ -2426,8 +2435,22 @@ impl AppUi {
         }
 
         // ====================================================================
-        // 3. Body Content: Empty / Scanning / Default Table / Split Secondary Views
+        // 3. Body Content: Downloads (works even with no local folders!) / Empty / Scanning / Default / Split
         // ====================================================================
+        if active_tab == LocalMusicTab::Downloads {
+            let body_clip = RectF::new(
+                x0 - 8.0,
+                body_top,
+                w + 16.0,
+                (view_bottom - body_top).max(60.0),
+            );
+            r.push_clip(body_clip);
+            let mut dy = body_top - self.scroll_y;
+            dy = self.draw_downloads_section(r, x0, dy, w, view_bottom);
+            dy = self.draw_downloads_body(r, x0, dy, w);
+            r.pop_clip();
+            return dy;
+        }
         if !has_library {
             let body_clip = RectF::new(
                 x0 - 8.0,
@@ -2446,6 +2469,11 @@ impl AppUi {
         }
 
         match active_tab {
+            LocalMusicTab::Downloads => {
+                let mut dy = body_top - self.scroll_y;
+                dy = self.draw_downloads_section(r, x0, dy, w, view_bottom);
+                self.draw_downloads_body(r, x0, dy, w)
+            }
             LocalMusicTab::Default => {
                 let songs = self.current_local_visible_tracks_arc();
                 if songs.is_empty() {
@@ -2466,7 +2494,7 @@ impl AppUi {
                         LocalMusicTab::Artists => "没有匹配的艺人",
                         LocalMusicTab::Albums => "没有匹配的专辑",
                         LocalMusicTab::Folders => "没有匹配的文件夹",
-                        LocalMusicTab::Default => "没有匹配的歌曲",
+                        LocalMusicTab::Default | LocalMusicTab::Downloads => "没有匹配的歌曲",
                     };
                     return self.draw_local_filtered_empty(r, x0, body_top, w, msg);
                 }
@@ -2638,7 +2666,7 @@ impl AppUi {
                             );
                             ic_r.right() + 10.0
                         }
-                        LocalMusicTab::Default => item_r.x + 10.0,
+                        LocalMusicTab::Default | LocalMusicTab::Downloads => item_r.x + 10.0,
                     };
 
                     let text_w = (item_r.right() - text_x - 8.0).max(40.0);
@@ -3937,7 +3965,6 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_downloads_page(&mut self, r: &mut D2DRenderer, x0: f32, mut y: f32, w: f32) -> f32 {
-        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
         let pending_cnt = self.pending_am_sync_count();
         let mut buttons = vec![
             self.library_upload_button(),
@@ -3962,6 +3989,18 @@ impl AppUi {
         });
         y = self.draw_page_header(r, x0, y, w, "已下载", buttons) - 2.0;
 
+        self.draw_downloads_body(r, x0, y, w)
+    }
+
+    pub(in crate::app_ui) fn draw_downloads_body(
+        &mut self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        mut y: f32,
+        w: f32,
+    ) -> f32 {
+        let allow_hov = self.mouse_pos.1 >= TOP_BAR_GUARD_H;
+        let pending_cnt = self.pending_am_sync_count();
         let files = self.downloads_info.items.len();
         if files > 0 || pending_cnt > 0 {
             let mut summary = format!(

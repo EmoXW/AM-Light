@@ -313,10 +313,20 @@ impl AppUi {
             }
             LyricsHitAction::ToggleImmersiveMode => ("沉浸模式", ""),
             LyricsHitAction::OpenMoreMenu(_) => ("更多", ""),
-            LyricsHitAction::ToggleLikeCurrentTrack if self.is_current_track_liked() => {
-                ("取消喜欢", "")
+            LyricsHitAction::ToggleLikeCurrentTrack => {
+                let use_star = self.effective_playing_backend().is_apple_music()
+                    || self.settings.use_star_like_icon;
+                let liked = self.is_current_track_liked();
+                (
+                    match (use_star, liked) {
+                        (true, true) => "取消收藏",
+                        (true, false) => "收藏",
+                        (false, true) => "取消喜欢",
+                        (false, false) => "喜欢",
+                    },
+                    "",
+                )
             }
-            LyricsHitAction::ToggleLikeCurrentTrack => ("喜欢", ""),
             LyricsHitAction::OpenListenTogether => ("一起听", ""),
             LyricsHitAction::ToggleLyricsVisible if self.lyrics_view.show_lyrics => {
                 ("隐藏歌词", "")
@@ -347,8 +357,38 @@ impl AppUi {
             | UiAction::OpenLocalVisibleTrackContextMenu { .. }
             | UiAction::ToggleLocalMoreMenu => ("更多", ""),
             UiAction::ToggleDesktopLyrics => ("桌面悬浮歌词", ""),
-            UiAction::LikeCurrentTrack if self.is_current_track_liked() => ("取消喜欢", ""),
-            UiAction::LikeCurrentTrack => ("喜欢", ""),
+            UiAction::LikeCurrentTrack => {
+                let use_star = self.effective_playing_backend().is_apple_music()
+                    || self.settings.use_star_like_icon;
+                let liked = self.is_current_track_liked();
+                (
+                    match (use_star, liked) {
+                        (true, true) => "取消收藏",
+                        (true, false) => "收藏",
+                        (false, true) => "取消喜欢",
+                        (false, false) => "喜欢",
+                    },
+                    "",
+                )
+            }
+            UiAction::ToggleTrackFavorite(tr) => {
+                let is_am = !self.is_netease_track(&tr.id, tr.kind.as_deref(), false);
+                let use_star = is_am || self.settings.use_star_like_icon;
+                let liked = if is_am {
+                    self.is_am_song_favorited(tr)
+                } else {
+                    self.is_netease_song_liked(&tr.id)
+                };
+                (
+                    match (use_star, liked) {
+                        (true, true) => "取消收藏",
+                        (true, false) => "收藏",
+                        (false, true) => "取消喜欢",
+                        (false, false) => "喜欢",
+                    },
+                    "",
+                )
+            }
             UiAction::ToggleBiliMute => {
                 let keys = if self.bili_video_stage.open { "M" } else { "" };
                 (self.tip_mute().0, keys)

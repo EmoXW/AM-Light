@@ -153,6 +153,8 @@ mod tests {
             version: "1".into(),
             summary_lines: vec!["a".into()],
             sections: Vec::new(),
+            show_history: false,
+            version_blocks: Vec::new(),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
         });

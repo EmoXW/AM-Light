@@ -1608,6 +1608,7 @@ pub struct LyricsViewState {
     pub show_queue: bool,
     pub show_like_btn: bool,
     pub is_track_liked: bool,
+    pub use_star_like_icon: bool,
     pub repeat_mode: crate::backends::RepeatMode,
     pub queue_tracks: Vec<crate::am_agent::AgentTrackInput>,
     pub queue_scroll_y: f32,
@@ -1805,6 +1806,7 @@ impl Default for LyricsViewState {
             show_queue: false,
             show_like_btn: false,
             is_track_liked: false,
+            use_star_like_icon: false,
             repeat_mode: crate::backends::RepeatMode::Off,
             queue_tracks: Vec::new(),
             queue_scroll_y: 0.0,
@@ -3851,13 +3853,23 @@ impl LyricsViewState {
                     Color::rgba(255, 255, 255, like_plate),
                 );
             }
-            let (like_icon, like_col) = if self.is_track_liked {
-                (
+            let (like_icon, like_col) = match (self.use_star_like_icon, self.is_track_liked) {
+                (true, true) => (
+                    SfIcon::Star,
+                    Color::rgba(255, 55, 95, 0.92 + 0.08 * like_h),
+                ),
+                (true, false) => (
+                    SfIcon::StarOutline,
+                    Color::rgba(255, 255, 255, 0.68 + 0.32 * like_h),
+                ),
+                (false, true) => (
                     SfIcon::HeartFilled,
                     Color::rgba(255, 55, 95, 0.92 + 0.08 * like_h),
-                )
-            } else {
-                (SfIcon::Heart, Color::rgba(255, 255, 255, 0.68 + 0.32 * like_h))
+                ),
+                (false, false) => (
+                    SfIcon::Heart,
+                    Color::rgba(255, 255, 255, 0.68 + 0.32 * like_h),
+                ),
             };
             r.draw_icon(
                 like_icon,
@@ -4641,17 +4653,25 @@ impl LyricsViewState {
                 let fa = if mouse_down { 0.22 } else { 0.14 };
                 r.fill_circle(like_r.center_x(), like_r.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, fa));
             }
-            let (icon, ic_col) = if self.is_track_liked {
-                (SfIcon::HeartFilled, Color::rgba(255, 55, 95, 0.96))
-            } else {
-                (
+            let (icon, ic_col) = match (self.use_star_like_icon, self.is_track_liked) {
+                (true, true) => (SfIcon::Star, Color::rgba(255, 55, 95, 0.96)),
+                (true, false) => (
+                    SfIcon::StarOutline,
+                    if hov {
+                        Color::rgba(255, 255, 255, 0.96)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.68)
+                    },
+                ),
+                (false, true) => (SfIcon::HeartFilled, Color::rgba(255, 55, 95, 0.96)),
+                (false, false) => (
                     SfIcon::Heart,
                     if hov {
                         Color::rgba(255, 255, 255, 0.96)
                     } else {
                         Color::rgba(255, 255, 255, 0.68)
                     },
-                )
+                ),
             };
             r.draw_icon(icon, like_r.inset(6.8, 6.8), ic_col);
             self.hit_zones.push(LyricsHitZone {
@@ -6409,7 +6429,7 @@ impl LyricsViewState {
         if !min_x.is_finite() || !max_x.is_finite() {
             return (0.0, 0.0);
         }
-        let tail_extra = feather_dip + 6.0;
+        let tail_extra = feather_dip * 0.45 + 6.0;
         let tail_accel = match last_unit_times {
             Some((_, last_end)) if now_sec >= last_end => tail_extra,
             Some((last_start, last_end)) if now_sec >= last_start => {
@@ -6428,11 +6448,13 @@ impl LyricsViewState {
                     return (x0, x0 - feather_dip);
                 }
             }
-            let prog = if has_edge {
+            let base_prog = if has_edge {
                 (max_x - edge_x).max(0.0)
             } else {
                 0.0
-            } + tail_accel;
+            };
+            let lead_ramp = (base_prog / 14.0).clamp(0.0, 1.0);
+            let prog = base_prog + feather_dip * 0.55 * lead_ramp + tail_accel;
             let x1 = max_x + 2.0 - prog;
             (x1 + feather_dip, x1)
         } else {
@@ -6442,11 +6464,13 @@ impl LyricsViewState {
                     return (x0, x0 + feather_dip);
                 }
             }
-            let prog = if has_edge {
+            let base_prog = if has_edge {
                 (edge_x - min_x).max(0.0)
             } else {
                 0.0
-            } + tail_accel;
+            };
+            let lead_ramp = (base_prog / 14.0).clamp(0.0, 1.0);
+            let prog = base_prog + feather_dip * 0.55 * lead_ramp + tail_accel;
             let x1 = min_x - 2.0 + prog;
             (x1 - feather_dip, x1)
         }
@@ -6645,7 +6669,7 @@ impl LyricsViewState {
 
                 if !w.meta.is_animated {
                     let lift_dp = if w.meta.is_long_ascii {
-                        w.word_lift2_dp
+                        w.word_lift1_dp.max(w.word_lift2_dp)
                     } else {
                         w.normal_lift_dp
                     };
@@ -6820,7 +6844,7 @@ impl LyricsViewState {
 
                 if !w.meta.is_animated {
                     let lift_dp = if w.meta.is_long_ascii {
-                        w.word_lift2_dp
+                        w.word_lift1_dp.max(w.word_lift2_dp)
                     } else {
                         w.normal_lift_dp
                     };

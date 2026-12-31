@@ -1250,16 +1250,10 @@ pub fn parse_enhanced_hls_variants_with_endpoint(
 
     let has_atmos_variant = variants.iter().any(|v| v.is_atmos);
     let wants_atmos = atmos_setting == 20;
-    let atmos_fallback_reason = if wants_atmos && has_atmos_variant && !endpoint_spatial_ready {
-        Some(
-            "当前输出设备未开启空间音效，已使用立体声播放。"
-                .to_string(),
-        )
-    } else {
-        None
-    };
+    let _ = endpoint_spatial_ready;
+    let atmos_fallback_reason: Option<String> = None;
 
-    let chosen = if wants_atmos && endpoint_spatial_ready && has_atmos_variant {
+    let chosen = if wants_atmos && has_atmos_variant {
         variants
             .iter()
             .filter(|v| v.is_atmos)

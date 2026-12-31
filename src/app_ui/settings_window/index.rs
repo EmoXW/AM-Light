@@ -196,7 +196,7 @@ index! {
     Audio (SpatialAudio) => {
         "空间音频", "空间音频与声场选项 音效 环绕 耳机",
         "杜比双耳渲染", "Dolby Atmos 杜比全景声 双耳 HRTF 空间音频 网页版" => ToggleWebAmDolbyBinaural,
-        "杜比输出模式", "双耳渲染 扬声器 7.1.4 直通 HDMI 杜比全景声" [DOLBY_ON] => SetDolbyOutputMode(_),
+        "杜比输出模式", "双耳渲染 扬声器 7.1.4 直通 HDMI 杜比全景声 耳机 空间音频 AirPods" [DOLBY_ON] => SetDolbyOutputMode(_),
     }
     Library () => {
         "资料库", "曲库",
@@ -257,6 +257,7 @@ index! {
         "进度条两侧显示时间", "播放控制栏 进度条 时间 播放时间 剩余时间 progress time" => TogglePlayerBarShowProgressTime,
         "音量调节默认展开", "播放控制栏 音量 展开 折叠 浮窗 volume slider popover" => TogglePlayerBarVolumeExpanded,
         "发光", "播放控制栏 开关 样式 白色 发光 glow" => TogglePlayerBarToggleGlow,
+        "使用星标替代红心收藏", "收藏 喜欢 红心 星星 星标 star heart favorite like" => ToggleUseStarLikeIcon,
     }
     Lyrics () => {
         "歌词", "歌词与桌面歌词",

@@ -162,6 +162,8 @@ pub(in crate::app_ui) fn dolby_binaural_enabled() -> bool {
 pub(in crate::app_ui) fn sync_dolby_output_mode(s: &AppSettings) {
     let mode = if !s.web_am_dolby_binaural {
         crate::dolby_binaural::DolbyOutputMode::Binaural
+    } else if s.web_am_dolby_headphone_spatial {
+        crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial
     } else if s.web_am_dolby_passthrough {
         crate::dolby_binaural::DolbyOutputMode::Passthrough
     } else if s.web_am_dolby_speaker_mode {
@@ -593,6 +595,10 @@ mod tests {
         s.web_am_dolby_passthrough = true;
         sync_dolby_output_mode(&s);
         assert_eq!(crate::dolby_binaural::dolby_output_mode(), crate::dolby_binaural::DolbyOutputMode::Passthrough);
+        s.web_am_dolby_passthrough = false;
+        s.web_am_dolby_headphone_spatial = true;
+        sync_dolby_output_mode(&s);
+        assert_eq!(crate::dolby_binaural::dolby_output_mode(), crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial);
         s.web_am_dolby_binaural = false;
         sync_dolby_output_mode(&s);
         assert_eq!(crate::dolby_binaural::dolby_output_mode(), crate::dolby_binaural::DolbyOutputMode::Binaural);

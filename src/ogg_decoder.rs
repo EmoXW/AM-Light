@@ -362,7 +362,7 @@ impl LoopbackHttpRangeMediaSource {
         Ok(src)
     }
 
-    fn parse_http_headers(raw: &[u8]) -> io::Result<(u16, Option<u64>, Option<u64>)> {
+    fn parse_http_headers(raw: &[u8]) -> io::Result<(u16, Option<u64>, Option<u64>, bool)> {
         let text = std::str::from_utf8(raw)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP headers"))?;
         let mut lines = text.split("\r\n");
@@ -374,6 +374,7 @@ impl LoopbackHttpRangeMediaSource {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
         let mut content_len: Option<u64> = None;
         let mut total_from_range: Option<u64> = None;
+        let mut is_chunked = false;
         for line in lines {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
@@ -387,12 +388,77 @@ impl LoopbackHttpRangeMediaSource {
                         total_from_range = Some(n);
                     }
                 }
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
             }
         }
-        Ok((status, content_len, total_from_range))
+        Ok((status, content_len, total_from_range, is_chunked))
     }
 
-    fn fill_buffer(&mut self, start: u64) -> io::Result<()> {
+    fn read_chunked_bounded(
+        stream: &mut TcpStream,
+        initial: &[u8],
+        max_bytes: usize,
+    ) -> io::Result<Vec<u8>> {
+        let mut pending = initial.to_vec();
+        let mut out = Vec::with_capacity(max_bytes.min(Self::READ_AHEAD_BYTES as usize));
+        let mut tmp = [0u8; 8192];
+        let mut read_more = |buf: &mut Vec<u8>| -> io::Result<usize> {
+            let n = stream.read(&mut tmp)?;
+            if n > 0 {
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Ok(n)
+        };
+        let mut cursor = 0usize;
+        loop {
+            let size_end = loop {
+                if let Some(pos) = pending[cursor..].windows(2).position(|w| w == b"\r\n") {
+                    break cursor + pos;
+                }
+                if pending.len() - cursor > 1024 || read_more(&mut pending)? == 0 {
+                    return Ok(out);
+                }
+            };
+            let size_line = std::str::from_utf8(&pending[cursor..size_end]).unwrap_or("0");
+            let hex = size_line.split(';').next().unwrap_or("0").trim();
+            let chunk_len = usize::from_str_radix(hex, 16).unwrap_or(0);
+            cursor = size_end + 2;
+            if chunk_len == 0 {
+                break;
+            }
+            let need_end = cursor + chunk_len;
+            while pending.len() < need_end {
+                if read_more(&mut pending)? == 0 {
+                    break;
+                }
+            }
+            let avail_end = need_end.min(pending.len());
+            let take = (avail_end - cursor).min(max_bytes.saturating_sub(out.len()));
+            out.extend_from_slice(&pending[cursor..cursor + take]);
+            if out.len() >= max_bytes {
+                break;
+            }
+            cursor = avail_end;
+            while pending.len() < cursor + 2 {
+                if read_more(&mut pending)? == 0 {
+                    break;
+                }
+            }
+            if pending.len() >= cursor + 2 && &pending[cursor..cursor + 2] == b"\r\n" {
+                cursor += 2;
+            }
+            if cursor >= 32 * 1024 {
+                pending.drain(..cursor);
+                cursor = 0;
+            }
+        }
+        Ok(out)
+    }
+
+    fn fill_buffer_once(&mut self, start: u64) -> io::Result<()> {
         if let Some(tot) = self.total_len {
             if start >= tot {
                 self.buf.clear();
@@ -412,14 +478,32 @@ impl LoopbackHttpRangeMediaSource {
             self.path_and_query, self.host_port, start, end
         );
         io::Write::write_all(&mut stream, req.as_bytes())?;
-        let mut raw = Vec::with_capacity((Self::READ_AHEAD_BYTES as usize) + 512);
-        stream.read_to_end(&mut raw)?;
 
-        let hdr_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HTTP headers"))?;
-        let (status, content_len, total_from_range) = Self::parse_http_headers(&raw[..hdr_end])?;
+        // Header-first bounded read so keep-alive/chunked/full-200 responses never block or buffer
+        // an entire multi-hundred-megabyte FLAC file into RAM.
+        let mut raw = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 8192];
+        let hdr_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if raw.len() >= 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP headers exceeded 64 KiB",
+                ));
+            }
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP headers",
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        let (status, content_len, total_from_range, is_chunked) =
+            Self::parse_http_headers(&raw[..hdr_end])?;
         if status == 416 {
             self.buf.clear();
             self.buf_start = start;
@@ -431,22 +515,103 @@ impl LoopbackHttpRangeMediaSource {
                 format!("HTTP Range proxy returned status {status}"),
             ));
         }
-        let body = &raw[hdr_end + 4..];
         if let Some(tot) = total_from_range {
             self.total_len = Some(tot);
         } else if status == 200 {
-            self.total_len = Some(content_len.unwrap_or(body.len() as u64));
+            if let Some(cl) = content_len {
+                self.total_len = Some(cl);
+            }
         }
-        if status == 200 && start > 0 {
-            // Upstream ignored Range and returned full body from byte 0.
-            let s = (start as usize).min(body.len());
-            self.buf = body[s..].to_vec();
-            self.buf_start = start;
+        let body_start = hdr_end + 4;
+        let max_read = Self::READ_AHEAD_BYTES as usize;
+        let body = if is_chunked {
+            Self::read_chunked_bounded(&mut stream, &raw[body_start..], max_read)?
+        } else if status == 200 && start > 0 {
+            // Upstream ignored Range and returned the full body from byte 0: skip forward up to
+            // `start` (bounded) then read only one window.
+            let mut body = Vec::with_capacity(max_read);
+            let mut skip_left = start;
+            let initial = &raw[body_start..];
+            let init_skip = (initial.len() as u64).min(skip_left) as usize;
+            skip_left -= init_skip as u64;
+            let keep = &initial[init_skip..];
+            let init_keep = keep.len().min(max_read);
+            body.extend_from_slice(&keep[..init_keep]);
+            let want_total = content_len
+                .map(|cl| cl.saturating_sub(start).min(max_read as u64) as usize)
+                .unwrap_or(max_read);
+            while skip_left > 0 {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                let s = (n as u64).min(skip_left) as usize;
+                skip_left -= s as u64;
+                if s < n {
+                    let take = (n - s).min(want_total.saturating_sub(body.len()));
+                    body.extend_from_slice(&tmp[s..s + take]);
+                }
+            }
+            while body.len() < want_total {
+                let rem = want_total - body.len();
+                let want = tmp.len().min(rem);
+                let n = stream.read(&mut tmp[..want])?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body
         } else {
-            self.buf = body.to_vec();
-            self.buf_start = start;
+            let want_total = content_len
+                .map(|cl| cl.min(max_read as u64) as usize)
+                .unwrap_or(max_read);
+            let mut body = Vec::with_capacity(want_total);
+            let initial = &raw[body_start..];
+            let take = initial.len().min(want_total);
+            body.extend_from_slice(&initial[..take]);
+            while body.len() < want_total {
+                let rem = want_total - body.len();
+                let want = tmp.len().min(rem);
+                let n = stream.read(&mut tmp[..want])?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body
+        };
+        if status == 200 && self.total_len.is_none() && (body.len() as u64) < Self::READ_AHEAD_BYTES {
+            self.total_len = Some(start + body.len() as u64);
         }
+        self.buf = body;
+        self.buf_start = start;
         Ok(())
+    }
+
+    fn fill_buffer(&mut self, start: u64) -> io::Result<()> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match self.fill_buffer_once(start) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retryable = matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::UnexpectedEof
+                    );
+                    last_err = Some(e);
+                    if !retryable || attempt == 2 {
+                        break;
+                    }
+                    std::thread::sleep(StdDuration::from_millis(25 * (attempt + 1) as u64));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "range read failed")))
     }
 }
 

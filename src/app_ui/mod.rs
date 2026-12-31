@@ -1091,6 +1091,8 @@ pub struct AppUi {
     pub prev_lyr_open_visible: bool,
     pub liked_track_ids_optimistic: std::collections::HashSet<String>,
     pub(in crate::app_ui) netease_liked_ids: std::collections::HashSet<String>,
+    pub(in crate::app_ui) am_favorited_ids: std::collections::HashSet<String>,
+    pub(in crate::app_ui) am_favorite_queried_ids: std::collections::HashSet<String>,
     // NetEase Infinite Personal FM rolling deduplication & auto-refill state
     pub netease_personal_fm_active: bool,
     pub netease_personal_fm_seen_ids: std::collections::VecDeque<String>,

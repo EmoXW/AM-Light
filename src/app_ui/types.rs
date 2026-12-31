@@ -259,6 +259,8 @@ pub struct WhatsNewModalState {
     pub version: String,
     pub summary_lines: Vec<String>,
     pub sections: Vec<crate::updater::ChangelogSection>,
+    pub show_history: bool,
+    pub version_blocks: Vec<crate::updater::ChangelogVersionBlock>,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
 }
@@ -1143,6 +1145,12 @@ pub enum AsyncMsg {
         revert_to: bool,
         error: String,
     },
+    AmFavoritedIdsLoaded(std::collections::HashSet<String>),
+    AmFavoriteFailed {
+        song_id: String,
+        revert_to: bool,
+        error: String,
+    },
     AmAutoAddPendingCountUpdated(usize),
     AmPendingSyncUpserted(am_import::AmPendingSyncEntry),
     AmVirtualPlaylistCreated(am_import::VirtualPlaylist),
@@ -1886,6 +1894,7 @@ pub enum UiAction {
     PickLocalAudioFiles,
     SetLocalMusicSubTab(LocalMusicSubTab),
     SetLocalMusicTab(LocalMusicTab),
+    OpenLocalMusicDownloadsTab,
     SelectLocalMasterGroup {
         tab: LocalMusicTab,
         key: String,
@@ -2005,6 +2014,7 @@ pub enum UiAction {
     ToggleMute,
     LikeCurrentTrack,
     ToggleNetEaseTrackLike(AgentTrackInput),
+    ToggleTrackFavorite(AgentTrackInput),
     ToggleMainWindowVisibility,
     SelectGlobalHotkeySlot(GlobalHotkeySlot),
     SetGlobalHotkeyEditorLayer(u32),
@@ -2171,6 +2181,7 @@ pub enum UiAction {
     TogglePlayerBarShowProgressTime,
     TogglePlayerBarVolumeExpanded,
     TogglePlayerBarToggleGlow,
+    ToggleUseStarLikeIcon,
     ToggleLyricsAntialiasing,
     SetLyricsAntialiasingMode(d2d_renderer::LyricsAntialiasingMode),
     SetBrowseCategoryFilter(u8),
@@ -2489,6 +2500,7 @@ pub enum LocalMusicSubTab {
     Artists,
     Folders,
     Playlists,
+    Downloads,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
@@ -2498,6 +2510,7 @@ pub enum LocalMusicTab {
     Artists,
     Albums,
     Folders,
+    Downloads,
 }
 
 impl LocalMusicTab {
@@ -2508,6 +2521,7 @@ impl LocalMusicTab {
             LocalMusicSubTab::Artists => Self::Artists,
             LocalMusicSubTab::Albums => Self::Albums,
             LocalMusicSubTab::Folders => Self::Folders,
+            LocalMusicSubTab::Downloads => Self::Downloads,
         }
     }
 
@@ -2518,6 +2532,7 @@ impl LocalMusicTab {
             Self::Artists => LocalMusicSubTab::Artists,
             Self::Albums => LocalMusicSubTab::Albums,
             Self::Folders => LocalMusicSubTab::Folders,
+            Self::Downloads => LocalMusicSubTab::Downloads,
         }
     }
 }

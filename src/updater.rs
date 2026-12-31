@@ -1837,6 +1837,11 @@ pub fn embedded_changelog_summary(version: &str) -> String {
         "0.5.1" | _ => format!(
             "AM Light v{ver} 更新概要 / What's New:\n\
              【新增内容】\n\
+             • 新增杜比全景声「耳机空间直通」模式，支持系统空间音频与双耳渲染自动回退\n\
+             • 新增「使用星标替代红心收藏」外观开关（默认关闭）与 Apple Music 歌曲收藏状态同步\n\
+             • 新增多源无损下载解析与 1 MiB 分片断点续传，支持 4 并发下载\n\
+             • 新增侧边栏「本地音乐」下载动态箭头图标与右侧整体下载进度圆环\n\
+             • 新增「设置 > 关于」更新日志历史浏览（v0.4.1 之后按版本倒序展示）\n\
              • 新增歌词页 AudioLink 背景样式（丝绸流光、隐现像素）与音频律动开关\n\
              • 新增纯 Rust 流式 WAV/RF64 解码器，支持 600MB 以上及 4GB 以上大体积音频播放\n\
              • 新增高级设置「性能监视窗口」（独立置顶可拖动窗口），实时展示本进程帧耗时、CPU/GPU、内存/显存与磁盘/网络图表\n\
@@ -1844,8 +1849,10 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 新增设置关于页「更新通道」切换，与常规设置保持同步\n\
              • 新增歌词页弹簧上浮、重音波动、回声与已唱高光动效选项\n\
              • 合入纯 Rust Apple Music 网页后端、杜比全景声 / 7.1.4 / 直通输出及声场可视化\n\
-             • 新增 Apple Music 原生与网页后端下载按钮及网易云音乐软件内红心喜欢/取消喜欢\n\
              【Bug 修复】\n\
+             • 修复新版歌词逐字高光与上浮相对音频偏慢约 0.x 秒的问题\n\
+             • 修复杜比全景声与直通输出在部分设备上的强制检测拦截与兼容性问题\n\
+             • 修复网易云、QQ、酷狗、本地、B 站及自定义音源在 WASAPI 独占输出下的兼容与重采样问题\n\
              • 修复 144Hz 显示器垂直同步未阻塞时帧率突破 200 FPS 的问题\n\
              • 修复「本地与 NAS」后端将本地与 WebDAV 目录卡混入播放列表及搜索结果的问题\n\
              • 修复网易云音乐音频流偶发连接失败问题，新增兼容连接重试、HTTP 回退与链接重解析\n\
@@ -1856,6 +1863,9 @@ pub fn embedded_changelog_summary(version: &str) -> String {
              • 修复歌词页开启背景律动时未接入实时音频频谱的问题\n\
              • 修复纯黑封面加载帧导致背景闪烁的问题，优化歌词背景切换渐变与亮度\n\
              【其他改动】\n\
+             • 将侧栏「已下载」合并至「本地音乐」的「已下载」分页，并集中展示下载队列与文件列表\n\
+             • 将网易云与 Apple Music 曲目行快捷按钮调整为喜欢 / 收藏，下载入口保留在更多菜单中\n\
+             • 调整 dev 预发布构建自动提取 README 开发版更新要点，更新后弹窗仅展示当前版本\n\
              • 精简歌词页三点菜单：合并「添加到…」、折叠「歌词」子菜单（含歌词偏移）并支持展开具体歌词来源\n\
              • 移除歌词页「夏日波纹」背景、示例舞台条目及「前往艺人」菜单项\n\
              • 调整歌词页显示菜单为轮换切换背景样式"
@@ -1899,6 +1909,38 @@ pub struct ChangelogEntry {
 pub struct ChangelogSection {
     pub category: ChangelogCategory,
     pub entries: Vec<ChangelogEntry>,
+}
+
+/// One version's categorized changelog block used by the scrollable post-v0.4.1 history modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangelogVersionBlock {
+    pub version: String,
+    pub sections: Vec<ChangelogSection>,
+}
+
+/// Returns built-in changelog blocks strictly newer than `v0.4.1`, ordered newest first.
+pub fn embedded_changelog_history_after_041(current_version: &str) -> Vec<ChangelogVersionBlock> {
+    const FLOOR: (u32, u32, u32) = (0, 4, 1);
+    let mut versions: Vec<String> = vec!["0.5.1".to_string(), "0.5.0".to_string()];
+    let cur = normalize_version(current_version);
+    if let Some(cur_sv) = parse_semver(&cur) {
+        if cur_sv > FLOOR && !versions.iter().any(|v| parse_semver(v) == Some(cur_sv)) {
+            versions.push(cur);
+        }
+    }
+    versions.retain(|v| parse_semver(v).is_some_and(|sv| sv > FLOOR));
+    versions.sort_by(|a, b| parse_semver(b).cmp(&parse_semver(a)));
+    versions
+        .into_iter()
+        .filter_map(|ver| {
+            let notes = embedded_changelog_summary(&ver);
+            let sections = parse_structured_changelog(&notes);
+            (!sections.is_empty()).then_some(ChangelogVersionBlock {
+                version: ver,
+                sections,
+            })
+        })
+        .collect()
 }
 
 fn is_valid_github_handle(raw: &str) -> bool {
@@ -2371,6 +2413,21 @@ mod tests {
         assert!(s41.contains("独立无边框设置窗口"));
         assert!(s41.contains("翻译浮窗"));
         assert!(s41.contains("默认关闭"));
+    }
+
+    #[test]
+    fn embedded_changelog_history_after_041_excludes_041_and_orders_newest_first() {
+        let blocks = embedded_changelog_history_after_041("0.5.1");
+        let versions: Vec<&str> = blocks.iter().map(|b| b.version.as_str()).collect();
+        assert_eq!(versions, vec!["0.5.1", "0.5.0"]);
+        for b in &blocks {
+            assert!(parse_semver(&b.version).unwrap() > (0, 4, 1));
+            assert!(b.sections.len() >= 3, "expected 3 sections in {}", b.version);
+        }
+        let newer = embedded_changelog_history_after_041("0.5.2");
+        assert_eq!(newer[0].version, "0.5.2");
+        assert_eq!(newer[1].version, "0.5.1");
+        assert_eq!(newer[2].version, "0.5.0");
     }
 
     /// Answers each connection with the next script entry: the bytes to send for a request that

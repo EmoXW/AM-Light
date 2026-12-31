@@ -118,8 +118,23 @@ impl AppUi {
                 }
                 None
             });
+            let newly_completed = next.iter().any(|task| {
+                if matches!(task.status, DownloadTaskStatus::Completed { .. }) {
+                    let was_done = prev.iter().any(|old| {
+                        old.task_id == task.task_id
+                            && matches!(old.status, DownloadTaskStatus::Completed { .. })
+                    });
+                    let prev_saw = prev.iter().any(|old| old.task_id == task.task_id);
+                    prev_saw && !was_done
+                } else {
+                    false
+                }
+            });
             self.custom_source_ui.last_download_rev = rev;
             self.custom_source_ui.download_tasks = next;
+            if newly_completed {
+                self.fetch_library_route(&PageRoute::LibDownloads);
+            }
             if let Some((name, err)) = newly_failed {
                 self.set_banner(format!("下载「{name}」失败：{err}"), true);
             }

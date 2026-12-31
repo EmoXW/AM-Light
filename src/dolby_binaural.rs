@@ -74,6 +74,10 @@ pub enum DolbyOutputMode {
     /// Raw E-AC-3 bitstream passthrough over IEC 61937 (handled by the
     /// exclusive output path, not by this PCM reader).
     Passthrough,
+    /// Windows Spatial Audio (`ISpatialAudioClient`) 7.1.4 static bed output
+    /// for AirPods / Dolby Atmos for Headphones / Windows Sonic, falling back
+    /// automatically to built-in KU100 HRIR binaural when unavailable.
+    HeadphoneSpatial,
 }
 
 impl DolbyOutputMode {
@@ -81,6 +85,7 @@ impl DolbyOutputMode {
         match value {
             1 => Self::Speaker,
             2 => Self::Passthrough,
+            3 => Self::HeadphoneSpatial,
             _ => Self::Binaural,
         }
     }
@@ -89,17 +94,18 @@ impl DolbyOutputMode {
             Self::Binaural => 0,
             Self::Speaker => 1,
             Self::Passthrough => 2,
+            Self::HeadphoneSpatial => 3,
         }
     }
     pub fn channel_count(self) -> usize {
         match self {
-            Self::Speaker => SPEAKER_CHANNELS,
+            Self::Speaker | Self::HeadphoneSpatial => SPEAKER_CHANNELS,
             Self::Binaural | Self::Passthrough => BINAURAL_CHANNELS,
         }
     }
     pub fn channel_positions(self) -> Vec<u32> {
         match self {
-            Self::Speaker => SPEAKER_CHANNEL_POSITION.to_vec(),
+            Self::Speaker | Self::HeadphoneSpatial => SPEAKER_CHANNEL_POSITION.to_vec(),
             Self::Binaural | Self::Passthrough => BINAURAL_CHANNEL_POSITION.to_vec(),
         }
     }
@@ -1654,7 +1660,9 @@ impl DolbyBinauralReader {
         };
         let render_mode = match dolby_output_mode() {
             DolbyOutputMode::Speaker => RenderModeKind::Speaker,
-            DolbyOutputMode::Binaural | DolbyOutputMode::Passthrough => RenderModeKind::Binaural,
+            DolbyOutputMode::Binaural
+            | DolbyOutputMode::Passthrough
+            | DolbyOutputMode::HeadphoneSpatial => RenderModeKind::Binaural,
         };
         let out_ch = render_mode.channel_count();
         let ch_positions = match render_mode {

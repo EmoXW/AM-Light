@@ -44,14 +44,13 @@ pub const MAX_PLUGIN_BUTTONS_MINI: usize = 2;
 pub const SIDEBAR_SECTION_DEFAULTS: [&str; 4] =
     ["primary", "library", "playlists", "bili_seasons"];
 pub const SIDEBAR_PRIMARY_DEFAULTS: [&str; 4] = ["home", "browse", "radio", "viz"];
-pub const SIDEBAR_LIBRARY_DEFAULTS: [&str; 7] = [
+pub const SIDEBAR_LIBRARY_DEFAULTS: [&str; 6] = [
     "lib_recent",
     "lib_artists",
     "lib_albums",
     "lib_songs",
     "lib_foryou",
     "lib_local",
-    "lib_dl",
 ];
 pub const SIDEBAR_LIBRARY_BILI_DEFAULTS: [&str; 4] = [
     "bili_lib_history",

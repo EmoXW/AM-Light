@@ -1274,6 +1274,9 @@ pub struct AppSettings {
     /// Draw player-bar toggle icons with a white glow when on (default OFF).
     #[serde(default)]
     pub player_bar_toggle_glow: bool,
+    /// Use Apple Music-style star icon instead of heart icon for likes across platforms (default OFF).
+    #[serde(default)]
+    pub use_star_like_icon: bool,
     /// Persisted sort mode for Local Music (defaults to alphabetical `TitleAsc`).
     #[serde(default = "default_local_music_sort_mode")]
     pub local_music_sort_mode: LocalMusicSortMode,
@@ -1395,6 +1398,9 @@ pub struct AppSettings {
     /// Apple Music Web Dolby output: raw E-AC-3 bitstream passthrough over HDMI.
     #[serde(default)]
     pub web_am_dolby_passthrough: bool,
+    /// Apple Music Web Dolby output: Windows Spatial Audio 7.1.4 pass-through for AirPods / headphones.
+    #[serde(default)]
+    pub web_am_dolby_headphone_spatial: bool,
     /// Enable system-wide global media hotkeys independent of Windows SMTC focus (default OFF).
     #[serde(default)]
     pub global_hotkeys_enabled: bool,
@@ -1753,6 +1759,7 @@ impl Default for AppSettings {
             player_bar_show_progress_time: false,
             player_bar_volume_expanded: false,
             player_bar_toggle_glow: false,
+            use_star_like_icon: false,
             local_music_sort_mode: default_local_music_sort_mode(),
             recent_searches: Vec::new(),
             bili_ui_mode: BiliUiMode::Video,
@@ -1819,6 +1826,7 @@ impl Default for AppSettings {
             web_am_dolby_binaural: false,
             web_am_dolby_speaker_mode: false,
             web_am_dolby_passthrough: false,
+            web_am_dolby_headphone_spatial: false,
             global_hotkeys_enabled: false,
             global_hotkey_play_pause: default_global_hotkey_play_pause(),
             global_hotkey_next: default_global_hotkey_next(),

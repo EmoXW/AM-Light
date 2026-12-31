@@ -859,6 +859,9 @@ pub async fn resolve_stream(
                     crate::dolby_binaural::DolbyOutputMode::Binaural => {
                         "杜比全景声 · 双耳".to_owned()
                     }
+                    crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial => {
+                        "杜比全景声 · 空间直通".to_owned()
+                    }
                 }
             } else {
                 "杜比全景声".to_owned()

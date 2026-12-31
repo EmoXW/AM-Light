@@ -182,8 +182,47 @@ jobs:
             $utcNow = "${{ steps.meta.outputs.utc_now }}"
             $devVerDisplay = "v$pkgVer-dev ($cstNow)"
             $commitMsg = (git log -1 --pretty=%s "${{ github.sha }}")
+            $readmeDevSection = ""
+            if (Test-Path "README.md") {
+              $readmeLines = Get-Content -Path "README.md" -Encoding UTF8
+              $inDev = $false
+              $collected = New-Object System.Collections.Generic.List[string]
+              foreach ($ln in $readmeLines) {
+                if (-not $inDev) {
+                  if ($ln -match '^##\s+开发版（dev）更新要点\s*$') {
+                    $inDev = $true
+                  }
+                  continue
+                }
+                if ($ln -match '^##\s+') {
+                  break
+                }
+                $collected.Add($ln)
+              }
+              # Trim leading/trailing blanks and optional italic intro line
+              while ($collected.Count -gt 0 -and [string]::IsNullOrWhiteSpace($collected[0])) {
+                $collected.RemoveAt(0)
+              }
+              if ($collected.Count -gt 0 -and $collected[0].Trim() -match '^>|^_.*_$|^\*[^*].*[^*]\*$') {
+                $collected.RemoveAt(0)
+              }
+              while ($collected.Count -gt 0 -and [string]::IsNullOrWhiteSpace($collected[0])) {
+                $collected.RemoveAt(0)
+              }
+              while ($collected.Count -gt 0 -and [string]::IsNullOrWhiteSpace($collected[$collected.Count - 1])) {
+                $collected.RemoveAt($collected.Count - 1)
+              }
+              if ($collected.Count -gt 0) {
+                $readmeDevSection = ($collected -join "`n")
+              }
+            }
+            if ([string]::IsNullOrWhiteSpace($readmeDevSection)) {
+              $readmeDevSection = "自动构建的开发测试版（Rolling Pre-release），仅用于抢先体验与问题验证。"
+            }
             $devNotes = @(
-              "自动构建的开发测试版（Rolling Pre-release），仅用于抢先体验与问题验证。"
+              $readmeDevSection
+              ""
+              "---"
               "稳定版自动更新不会推送此版本，稳定版用户请下载标记为 **Latest** 的正式版。"
               ""
               "- Version: ``$devVerDisplay``"

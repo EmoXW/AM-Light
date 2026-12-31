@@ -1350,6 +1350,7 @@ impl AppUi {
         false
     }
 
+    #[cfg(test)]
     pub(in crate::app_ui) fn can_like_current_netease_track(&self) -> bool {
         let Some(aid) = self
             .smtc
@@ -1364,6 +1365,151 @@ impl AppUi {
             return false;
         }
         self.is_netease_track(aid, None, true)
+    }
+
+    pub(in crate::app_ui) fn can_like_current_netease_or_am_track(&self) -> bool {
+        let Some(aid) = self
+            .smtc
+            .adam_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
+            return false;
+        }
+        if self.is_netease_track(aid, None, true) {
+            return true;
+        }
+        self.effective_playing_backend().is_apple_music() && !Self::is_foreign_am_track_id(aid)
+    }
+
+    #[inline]
+    pub(in crate::app_ui) fn favorite_icon_for_backend(
+        &self,
+        be: PlaybackBackend,
+        liked: bool,
+    ) -> SfIcon {
+        let use_star = be.is_apple_music() || self.settings.use_star_like_icon;
+        match (use_star, liked) {
+            (true, true) => SfIcon::Star,
+            (true, false) => SfIcon::StarOutline,
+            (false, true) => SfIcon::HeartFilled,
+            (false, false) => SfIcon::Heart,
+        }
+    }
+
+    pub(in crate::app_ui) fn is_am_song_favorited(&self, tr: &AgentTrackInput) -> bool {
+        let raw = tr.id.trim();
+        let eff = tr.effective_adam_id_str();
+        (!raw.is_empty() && self.am_favorited_ids.contains(raw))
+            || (!eff.is_empty() && self.am_favorited_ids.contains(eff))
+    }
+
+    pub(in crate::app_ui) fn fetch_am_favorites_for_tracks(&mut self, tracks: &[AgentTrackInput]) {
+        if !self.settings.playback_backend.is_apple_music() || self.wake_hwnd == 0 {
+            return;
+        }
+        let Some(user_token) = non_empty_opt(&self.settings.user_token) else {
+            return;
+        };
+        let mut to_query: Vec<String> = Vec::new();
+        for tr in tracks {
+            for cand in [tr.effective_adam_id_str(), tr.id.trim()] {
+                if cand.is_empty()
+                    || Self::is_foreign_am_track_id(cand)
+                    || (!cand.starts_with("i.") && !cand.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    continue;
+                }
+                if self.am_favorite_queried_ids.insert(cand.to_string()) {
+                    to_query.push(cand.to_string());
+                }
+            }
+        }
+        if to_query.is_empty() {
+            return;
+        }
+        let storefront_hint = non_empty_opt(&self.settings.storefront);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            if let Ok(ids) =
+                am_api::fetch_song_favorite_ids(&to_query, Some(user_token), storefront_hint).await
+            {
+                if !ids.is_empty() {
+                    let _ = tx.send(AsyncMsg::AmFavoritedIdsLoaded(ids));
+                    Self::post_ui_wake(hwnd);
+                }
+            }
+        });
+    }
+
+    pub(in crate::app_ui) fn toggle_am_favorite_by_track(&mut self, tr: &AgentTrackInput) {
+        let eff = tr.effective_adam_id_str();
+        let raw = tr.id.trim();
+        let target_id = if !eff.is_empty() { eff } else { raw }.to_string();
+        if target_id.is_empty() || Self::is_foreign_am_track_id(&target_id) {
+            self.set_banner("当前曲目不支持 Apple Music 收藏".to_string(), false);
+            return;
+        }
+        let is_library_id = target_id.starts_with("i.");
+        self.toggle_am_favorite_by_id(&target_id, is_library_id);
+    }
+
+    pub(in crate::app_ui) fn toggle_am_favorite_by_id(
+        &mut self,
+        song_id: &str,
+        is_library_id: bool,
+    ) {
+        let Some(user_token) = non_empty_opt(&self.settings.user_token) else {
+            self.set_banner("请先在设置中配置个人资料库授权".to_string(), true);
+            return;
+        };
+        let clean = song_id.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let next_fav = !self.am_favorited_ids.contains(&clean);
+        if next_fav {
+            self.am_favorited_ids.insert(clean.clone());
+            self.liked_track_ids_optimistic.insert(clean.clone());
+        } else {
+            self.am_favorited_ids.remove(&clean);
+            self.liked_track_ids_optimistic.remove(&clean);
+        }
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let storefront_hint = non_empty_opt(&self.settings.storefront);
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            match am_api::set_song_favorite(
+                &clean,
+                is_library_id,
+                next_fav,
+                Some(user_token),
+                storefront_hint,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let msg = if next_fav { "已收藏" } else { "已取消收藏" };
+                    let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
+                }
+                Err(error) => {
+                    let _ = tx.send(AsyncMsg::AmFavoriteFailed {
+                        song_id: clean,
+                        revert_to: !next_fav,
+                        error,
+                    });
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
     }
 
     pub(in crate::app_ui) fn is_netease_song_liked(&self, raw_id: &str) -> bool {
@@ -1426,7 +1572,7 @@ impl AppUi {
         if self.is_netease_track(aid, None, true) {
             return self.is_netease_song_liked(aid);
         }
-        self.liked_track_ids_optimistic.contains(aid)
+        self.am_favorited_ids.contains(aid) || self.liked_track_ids_optimistic.contains(aid)
     }
 
     /// Toggles like/favorite for the currently playing track across Apple Music, NetEase, and Bilibili.
@@ -1444,12 +1590,8 @@ impl AppUi {
             return;
         }
         if !Self::is_foreign_am_track_id(&aid) {
-            if non_empty_opt(&self.settings.user_token).is_none() {
-                self.set_banner("请先在设置中配置个人资料库授权".to_string(), true);
-                return;
-            }
-            self.liked_track_ids_optimistic.insert(aid.clone());
-            self.add_to_library_async("songs".to_string(), aid);
+            let is_lib = aid.starts_with("i.");
+            self.toggle_am_favorite_by_id(&aid, is_lib);
             return;
         }
         self.set_banner("当前音源暂不支持一键喜欢".to_string(), false);
@@ -1811,11 +1953,16 @@ impl AppUi {
     pub(in crate::app_ui) fn recycle_download_async(&self, path: String) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let dl_dir = crate::custom_sources::downloader::resolve_download_dir(&self.settings.download_dir);
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 let hint = am_agent::get_cached_library_url();
-                downloads::delete_download_item(&path, hint.as_deref())?;
-                downloads::list_downloads(hint.as_deref())
+                downloads::delete_download_item_with_extra_dir(
+                    &path,
+                    hint.as_deref(),
+                    Some(&dl_dir),
+                )?;
+                downloads::list_downloads_with_extra_dir(hint.as_deref(), Some(&dl_dir))
             })
             .await
             .map_err(|e| e.to_string())

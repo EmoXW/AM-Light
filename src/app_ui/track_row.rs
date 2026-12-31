@@ -38,6 +38,19 @@ pub(in crate::app_ui) enum TrackLink {
     Album,
 }
 
+/// Right-side quick action button drawn left of `•••` on a track row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app_ui) enum TrackRowSideAction {
+    #[default]
+    None,
+    UploadToAm,
+    Download,
+    Favorite {
+        liked: bool,
+        use_star: bool,
+    },
+}
+
 /// State of a single row at the moment it is painted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::app_ui) struct TrackRowPaint<'a> {
@@ -50,7 +63,7 @@ pub(in crate::app_ui) struct TrackRowPaint<'a> {
     pub show_source_badge: bool,
     /// Keeps room for a second button on every row, so durations line up.
     pub reserve_button: bool,
-    pub show_download: bool,
+    pub side_action: TrackRowSideAction,
     pub button_hov_t: f32,
     pub dots_hov_t: f32,
     pub link: Option<TrackLink>,
@@ -219,7 +232,7 @@ impl AppUi {
         bars5: [f32; 5],
         show_source_badge: bool,
         reserve_upload_col: bool,
-        show_quick_download: bool,
+        side_action: TrackRowSideAction,
         upload_hov_t: f32,
         dots_hov_t: f32,
         mouse_down: bool,
@@ -235,7 +248,7 @@ impl AppUi {
             bars: bars5,
             show_source_badge,
             reserve_button: reserve_upload_col,
-            show_download: show_quick_download,
+            side_action,
             button_hov_t: upload_hov_t,
             dots_hov_t,
             link: None,
@@ -259,10 +272,12 @@ impl AppUi {
         let is_pending = tr.audio_traits.iter().any(|t| t == "am-pending-sync")
             || tr.id.starts_with(am_import::AM_PENDING_ID_PREFIX);
         let is_ne_inline = p.show_source_badge && ne.is_netease;
-        let show_upload = is_ne_inline && !is_pending;
+        let show_upload = (is_ne_inline && !is_pending)
+            || p.side_action == TrackRowSideAction::UploadToAm;
+        let has_side_btn = show_upload || p.side_action != TrackRowSideAction::None;
         let cols = p
             .style
-            .columns(w, p.reserve_button || show_upload || p.show_download);
+            .columns(w, p.reserve_button || has_side_btn);
         let row_h = cols.row_h;
         let active = p.is_cur || p.is_loading;
 
@@ -447,12 +462,34 @@ impl AppUi {
                 Theme::text_secondary().lerp(Theme::accent(), a)
             };
             r.draw_icon(SfIcon::UploadCloud, side_btn.inset(5.5, 5.5), color);
-        } else if p.show_download {
-            Self::paint_row_button_glass(r, side_btn, p.button_hov_t, p);
-            let color = Theme::text_muted()
-                .lerp(Theme::text_secondary(), p.hov_t.clamp(0.0, 1.0))
-                .lerp(Theme::accent(), p.button_hov_t.clamp(0.0, 1.0));
-            r.draw_icon(SfIcon::DownloadCircle, side_btn.inset(5.5, 5.5), color);
+        } else {
+            match p.side_action {
+                TrackRowSideAction::None | TrackRowSideAction::UploadToAm => {}
+                TrackRowSideAction::Download => {
+                    Self::paint_row_button_glass(r, side_btn, p.button_hov_t, p);
+                    let color = Theme::text_muted()
+                        .lerp(Theme::text_secondary(), p.hov_t.clamp(0.0, 1.0))
+                        .lerp(Theme::accent(), p.button_hov_t.clamp(0.0, 1.0));
+                    r.draw_icon(SfIcon::DownloadCircle, side_btn.inset(5.5, 5.5), color);
+                }
+                TrackRowSideAction::Favorite { liked, use_star } => {
+                    Self::paint_row_button_glass(r, side_btn, p.button_hov_t, p);
+                    let icon = match (use_star, liked) {
+                        (true, true) => SfIcon::Star,
+                        (true, false) => SfIcon::StarOutline,
+                        (false, true) => SfIcon::HeartFilled,
+                        (false, false) => SfIcon::Heart,
+                    };
+                    let color = if liked {
+                        Theme::accent()
+                    } else {
+                        Theme::text_muted()
+                            .lerp(Theme::text_secondary(), p.hov_t.clamp(0.0, 1.0))
+                            .lerp(Theme::accent(), p.button_hov_t.clamp(0.0, 1.0))
+                    };
+                    r.draw_icon(icon, side_btn.inset(6.0, 6.0), color);
+                }
+            }
         }
         let dots = RectF::new(x0 + w - 28.0, btn_y, 28.0, 28.0);
         Self::paint_row_button_glass(r, dots, p.dots_hov_t, p);

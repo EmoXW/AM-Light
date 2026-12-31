@@ -915,6 +915,8 @@ impl AppUi {
             prev_lyr_open_visible: false,
             liked_track_ids_optimistic: std::collections::HashSet::new(),
             netease_liked_ids: std::collections::HashSet::new(),
+            am_favorited_ids: std::collections::HashSet::new(),
+            am_favorite_queried_ids: std::collections::HashSet::new(),
             netease_personal_fm_active: false,
             netease_personal_fm_seen_ids: std::collections::VecDeque::new(),
             netease_personal_fm_refilling: false,
@@ -1623,6 +1625,26 @@ impl AppUi {
             version: ver,
             summary_lines: format_release_notes_preview(&notes_src, 64),
             sections,
+            show_history: false,
+            version_blocks: Vec::new(),
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+        });
+    }
+
+    pub fn open_whats_new_history_modal(&mut self) {
+        let blocks = updater::embedded_changelog_history_after_041(APP_VERSION);
+        let cur_notes = updater::embedded_changelog_summary(APP_VERSION);
+        let cur_sections = blocks
+            .first()
+            .map(|b| b.sections.clone())
+            .unwrap_or_else(|| updater::parse_structured_changelog(&cur_notes));
+        self.whats_new_modal = Some(WhatsNewModalState {
+            version: updater::normalize_version(APP_VERSION),
+            summary_lines: format_release_notes_preview(&cur_notes, 64),
+            sections: cur_sections,
+            show_history: true,
+            version_blocks: blocks,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
         });
@@ -3878,6 +3900,7 @@ impl AppUi {
                 self.settings.web_am_dolby_binaural.hash(&mut ch);
                 self.settings.web_am_dolby_speaker_mode.hash(&mut ch);
                 self.settings.web_am_dolby_passthrough.hash(&mut ch);
+                self.settings.web_am_dolby_headphone_spatial.hash(&mut ch);
                 crate::native_player::dolby_status_rev().hash(&mut ch);
                 self.settings.global_hotkeys_enabled.hash(&mut ch);
                 self.settings.global_hotkey_play_pause.hash(&mut ch);
@@ -5903,6 +5926,7 @@ impl AppUi {
             || self.am_sync_running
             || self.is_playlist_transfer_in_flight()
             || self.active_playlist_transfer_progress().is_some()
+            || crate::custom_sources::downloader::overall_download_progress().is_some()
             || self.update_modal.as_ref().is_some_and(|m| m.downloading)
         {
             return true;

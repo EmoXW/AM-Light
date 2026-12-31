@@ -56,6 +56,8 @@ mod i18n_literal_audit;
 #[cfg(feature = "full-app")]
 pub mod kugou_api;
 #[cfg(feature = "full-app")]
+pub mod leno_downloader;
+#[cfg(feature = "full-app")]
 pub mod listen_together;
 #[cfg(feature = "full-app")]
 pub mod local_media;

@@ -1096,20 +1096,45 @@ impl AppUi {
                     let is_ne_inline = show_source_badge
                         && !is_pending_sync
                         && (tr.id.starts_with("ne:") || tr.kind.as_deref() == Some("ne-song"));
-                    let show_quick_download = !is_ne_inline
-                        && matches!(
-                            self.settings.playback_backend,
-                            PlaybackBackend::AppleMusicNative
-                                | PlaybackBackend::AppleMusicWeb
-                                | PlaybackBackend::CustomSource
-                                | PlaybackBackend::NetEase
-                                | PlaybackBackend::QQMusic
-                                | PlaybackBackend::KuGou
-                                | PlaybackBackend::Bilibili
-                        )
-                        && self.is_track_downloadable(tr);
+                    let is_local_like = tr.id.starts_with("local:")
+                        || tr.id.starts_with("webdav:")
+                        || tr.id.starts_with("subsonic:");
+                    let be = self.settings.playback_backend;
+                    let side_action = if is_ne_inline {
+                        TrackRowSideAction::UploadToAm
+                    } else if !is_pending_sync
+                        && !is_local_like
+                        && self.is_netease_track(&tr.id, tr.kind.as_deref(), false)
+                    {
+                        TrackRowSideAction::Favorite {
+                            liked: self.is_netease_song_liked(&tr.id),
+                            use_star: self.settings.use_star_like_icon,
+                        }
+                    } else if !is_pending_sync
+                        && !is_local_like
+                        && be.is_apple_music()
+                        && !Self::is_foreign_am_track_id(tr.id.trim())
+                        && !tr.id.trim().is_empty()
+                    {
+                        TrackRowSideAction::Favorite {
+                            liked: self.is_am_song_favorited(tr),
+                            use_star: true,
+                        }
+                    } else if matches!(
+                        be,
+                        PlaybackBackend::CustomSource
+                            | PlaybackBackend::QQMusic
+                            | PlaybackBackend::KuGou
+                            | PlaybackBackend::Bilibili
+                    ) && self.is_track_downloadable(tr)
+                    {
+                        TrackRowSideAction::Download
+                    } else {
+                        TrackRowSideAction::None
+                    };
+                    let has_side_btn = side_action != TrackRowSideAction::None;
                     let up_btn = RectF::new(x0 + w - 60.0, ry + 14.0, 28.0, 28.0);
-                    let upload_hov = (is_ne_inline || show_quick_download)
+                    let upload_hov = has_side_btn
                         && allow_page_hov
                         && up_btn.contains(self.mouse_pos.0, self.mouse_pos.1);
                     let upload_hov_t = self.eval_hover_alpha(hov_key ^ 0x5550_4C44, upload_hov);
@@ -1128,8 +1153,8 @@ impl AppUi {
                         hov_t,
                         bars5,
                         show_source_badge,
-                        reserve_upload_col || show_quick_download,
-                        show_quick_download,
+                        reserve_upload_col || has_side_btn,
+                        side_action,
                         upload_hov_t,
                         dots_hov_t,
                         self.mouse_down,
@@ -1137,11 +1162,7 @@ impl AppUi {
                         glass_off,
                     );
 
-                    let right_controls_w = if is_ne_inline || show_quick_download {
-                        68.0
-                    } else {
-                        36.0
-                    };
+                    let right_controls_w = if has_side_btn { 68.0 } else { 36.0 };
                     let play_row_rect =
                         RectF::new(row.x, row.y, (row.w - right_controls_w).max(80.0), row.h);
                     self.hit_regions.push(HitRegion {
@@ -1158,19 +1179,29 @@ impl AppUi {
                             action: UiAction::TogglePlayPause,
                         });
                     }
-                    if is_ne_inline {
-                        self.hit_regions.push(HitRegion {
-                            rect: up_btn,
-                            action: UiAction::ImportTrackToAmLibrary {
-                                track: tr.clone(),
-                                target_playlist: None,
-                            },
-                        });
-                    } else if show_quick_download {
-                        self.hit_regions.push(HitRegion {
-                            rect: up_btn,
-                            action: UiAction::DownloadTrack(tr.clone()),
-                        });
+                    match side_action {
+                        TrackRowSideAction::None => {}
+                        TrackRowSideAction::UploadToAm => {
+                            self.hit_regions.push(HitRegion {
+                                rect: up_btn,
+                                action: UiAction::ImportTrackToAmLibrary {
+                                    track: tr.clone(),
+                                    target_playlist: None,
+                                },
+                            });
+                        }
+                        TrackRowSideAction::Download => {
+                            self.hit_regions.push(HitRegion {
+                                rect: up_btn,
+                                action: UiAction::DownloadTrack(tr.clone()),
+                            });
+                        }
+                        TrackRowSideAction::Favorite { .. } => {
+                            self.hit_regions.push(HitRegion {
+                                rect: up_btn,
+                                action: UiAction::ToggleTrackFavorite(tr.clone()),
+                            });
+                        }
                     }
                     self.hit_regions.push(HitRegion {
                         rect: dots,

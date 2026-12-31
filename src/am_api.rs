@@ -2292,6 +2292,36 @@ pub async fn fetch_library_container_tracks(
     Ok(items)
 }
 
+async fn send_amp_put_json(
+    url: &str,
+    dev_token: &str,
+    user_token: &str,
+    payload: &Value,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let mut req = HTTP_CLIENT
+        .request(reqwest::Method::PUT, url)
+        .header("Authorization", format!("Bearer {dev_token}"))
+        .header("Origin", WEB_ORIGIN)
+        .header("Referer", format!("{WEB_ORIGIN}/"))
+        .header("Content-Type", "application/json")
+        .json(payload);
+    if !user_token.trim().is_empty() {
+        req = req
+            .header("Media-User-Token", user_token.trim())
+            .header("Music-User-Token", user_token.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求 amp-api PUT 失败: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    Ok((status, body))
+}
+
 async fn send_amp_delete(
     url: &str,
     dev_token: &str,
@@ -3891,6 +3921,144 @@ pub async fn add_to_library(
     }
 
     Ok(())
+}
+
+/// Sets or clears Apple Music favorite rating (`value: 1`) on a catalog or library song.
+pub async fn set_song_favorite(
+    id: &str,
+    is_library_id: bool,
+    favorited: bool,
+    user_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Result<(), String> {
+    let normalized_user = user_token
+        .as_deref()
+        .map(normalize_user_token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "收藏 Apple Music 曲目需要有效的 Media-User-Token，请先在设置中登录绑定 Cookie"
+                .to_string()
+        })?;
+    let clean_id = id.trim();
+    if clean_id.is_empty()
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err("无效的曲目 ID".to_string());
+    }
+    let resource_type = if is_library_id || clean_id.starts_with("i.") {
+        "library-songs"
+    } else {
+        "songs"
+    };
+    let url = format!("{AMP_API_BASE}v1/me/ratings/{resource_type}/{clean_id}");
+    let payload = serde_json::json!({
+        "type": "rating",
+        "attributes": { "value": 1 }
+    });
+    let dev = get_public_dev_token(storefront_hint.as_deref()).await?;
+    let (mut status, mut body) = if favorited {
+        send_amp_put_json(&url, &dev.token, &normalized_user, &payload).await?
+    } else {
+        send_amp_delete(&url, &dev.token, &normalized_user).await?
+    };
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if let Some(fresh) =
+            replace_rejected_dev_token(&dev.token, storefront_hint.as_deref()).await
+        {
+            let retry = if favorited {
+                send_amp_put_json(&url, &fresh, &normalized_user, &payload).await?
+            } else {
+                send_amp_delete(&url, &fresh, &normalized_user).await?
+            };
+            status = retry.0;
+            body = retry.1;
+        }
+    }
+    if !status.is_success() {
+        return Err(format_apple_api_error(status, &body));
+    }
+    Ok(())
+}
+
+/// Fetches favorited song IDs (`attributes.value == 1`) from Apple Music ratings in batches of 100.
+pub async fn fetch_song_favorite_ids(
+    ids: &[String],
+    user_token: Option<String>,
+    storefront_hint: Option<String>,
+) -> Result<std::collections::HashSet<String>, String> {
+    let normalized_user = user_token
+        .as_deref()
+        .map(normalize_user_token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少有效的 Media-User-Token".to_string())?;
+    let mut catalog_ids: Vec<String> = Vec::new();
+    let mut library_ids: Vec<String> = Vec::new();
+    for raw in ids {
+        let s = raw.trim();
+        if s.is_empty()
+            || !s
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        {
+            continue;
+        }
+        if s.starts_with("i.") {
+            if !library_ids.iter().any(|x| x == s) {
+                library_ids.push(s.to_string());
+            }
+        } else if s.bytes().all(|b| b.is_ascii_digit()) {
+            if !catalog_ids.iter().any(|x| x == s) {
+                catalog_ids.push(s.to_string());
+            }
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    if catalog_ids.is_empty() && library_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut dev_token = get_public_dev_token(storefront_hint.as_deref()).await?.token;
+    for (resource_type, list) in [("songs", catalog_ids), ("library-songs", library_ids)] {
+        for chunk in list.chunks(100) {
+            let joined = chunk.join(",");
+            let url = format!("{AMP_API_BASE}v1/me/ratings/{resource_type}?ids={joined}");
+            let (mut status, mut body) =
+                send_amp_get(&url, &dev_token, Some(&normalized_user)).await?;
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                if let Some(fresh) =
+                    replace_rejected_dev_token(&dev_token, storefront_hint.as_deref()).await
+                {
+                    dev_token = fresh;
+                    let retry = send_amp_get(&url, &dev_token, Some(&normalized_user)).await?;
+                    status = retry.0;
+                    body = retry.1;
+                }
+            }
+            if !status.is_success() {
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let val = item
+                            .get("attributes")
+                            .and_then(|a| a.get("value"))
+                            .and_then(|v| v.as_i64());
+                        if val == Some(1) {
+                            if let Some(rid) = item.get("id").and_then(|v| v.as_str()) {
+                                let clean = rid.trim();
+                                if !clean.is_empty() {
+                                    out.insert(clean.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Removes a song, album, or playlist from the user's Apple Music cloud library via `DELETE v1/me/library/{type}/{id}`.

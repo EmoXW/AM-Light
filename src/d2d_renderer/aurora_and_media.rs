@@ -5117,6 +5117,52 @@ impl D2DRenderer {
         }
     }
 
+    /// Draws the folder outline with two phase-offset downward arrows scrolling smoothly inside
+    /// (or a single static downward arrow when `reduce_motion` is enabled).
+    pub fn draw_downloading_folder_icon(
+        &self,
+        rect: RectF,
+        color: Color,
+        phase: f32,
+        reduce_motion: bool,
+    ) {
+        self.draw_icon(SfIcon::Folder, rect, color);
+        let inner = RectF::new(
+            rect.x + rect.w * 0.24,
+            rect.y + rect.h * 0.34,
+            rect.w * 0.52,
+            rect.h * 0.42,
+        );
+        self.push_clip(inner);
+        let sw = (rect.w * 0.09).clamp(1.1, 1.8);
+        let cx = inner.center_x();
+        let half_w = inner.w * 0.28;
+        let shaft_h = inner.h * 0.52;
+        let draw_arrow = |cy: f32, alpha: f32| {
+            if alpha <= 0.01 {
+                return;
+            }
+            let c = color.with_alpha(color.a * alpha.clamp(0.0, 1.0));
+            let top_y = cy - shaft_h * 0.5;
+            let bot_y = cy + shaft_h * 0.5;
+            self.draw_line(cx, top_y, cx, bot_y, c, sw);
+            self.draw_line(cx - half_w, bot_y - half_w * 0.85, cx, bot_y, c, sw);
+            self.draw_line(cx + half_w, bot_y - half_w * 0.85, cx, bot_y, c, sw);
+        };
+        if reduce_motion {
+            draw_arrow(inner.center_y(), 1.0);
+        } else {
+            let p0 = phase.rem_euclid(1.0);
+            let p1 = (phase + 0.5).rem_euclid(1.0);
+            for p in [p0, p1] {
+                let cy = inner.y + p * inner.h;
+                let fade = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                draw_arrow(cy, fade);
+            }
+        }
+        self.pop_clip();
+    }
+
     /// Draws the split concentric Light/Dark contrast disc icon with true transparent cutouts:
     /// solid outer half with transparent inner cutout on one side, outlined outer ring with
     /// transparent gap and solid inner dot on the opposite side (mirrors cleanly between Light and Dark).

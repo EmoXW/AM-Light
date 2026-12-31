@@ -34,16 +34,20 @@ use windows::core::HRESULT;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_DEVICE_IN_USE,
     AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_SERVICE_NOT_RUNNING,
-    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE_0,
+    AUDCLNT_E_UNSUPPORTED_FORMAT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_NOPERSIST, WAVEFORMATEX, WAVEFORMATEXTENSIBLE_0,
 };
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (integer PCM).
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (32-bit float PCM — lossless for <= 24-bit integer audio).
+const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const WAVE_FORMAT_PCM_TAG: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+const MAX_ALIGNMENT_RETRIES: usize = 3;
 /// Some drivers answer `E_INVALIDARG` instead of `AUDCLNT_E_UNSUPPORTED_FORMAT` for a format
 /// they cannot take.
 const E_INVALIDARG_HR: HRESULT = HRESULT(0x8007_0057_u32 as i32);
-const HNS_PER_SEC: f64 = 10_000_000.0;
 /// Decoded frames kept ahead of the device (seconds).
 const QUEUE_AHEAD_SEC: f64 = 3.0;
 /// Consecutive undecodable packets tolerated before giving up on the file.
@@ -71,6 +75,7 @@ static STATUS: Lazy<RwLock<(u64, Option<Status>)>> = Lazy::new(|| RwLock::new((0
 enum Status {
     NotLossless,
     Unreadable(String),
+    Notice(String),
     Playing {
         scaled: bool,
     },
@@ -88,6 +93,7 @@ impl Status {
         match self {
             // A lossy track on the regular path is expected, not worth a line.
             Status::NotLossless => String::new(),
+            Status::Notice(s) => s.clone(),
             Status::Unreadable(e) => format!(
                 "{}{e}",
                 l10n(
@@ -278,31 +284,76 @@ pub(super) fn note_regular_path(gen: u64, probe: Probe) {
     set_status(gen, status);
 }
 
+/// Publishes a non-error status line from the decoded exclusive path in `native_player.rs`.
+pub(super) fn note_decoded_exclusive_status(gen: u64, message: String) {
+    if !is_enabled() {
+        return;
+    }
+    set_status(gen, Status::Notice(message));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sample packing
 // ---------------------------------------------------------------------------------------------
 
-/// Device sample container: bytes per sample and valid bits.
+/// Device sample container: bytes per sample, valid bits, and float flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OutFormat {
-    container_bytes: usize,
-    valid_bits: u16,
+pub(super) struct OutFormat {
+    pub(super) container_bytes: usize,
+    pub(super) valid_bits: u16,
+    pub(super) is_float: bool,
 }
 
 /// Exclusive formats to try for a source of `bits` bits, best first. Every candidate holds the
 /// source losslessly: the container and valid bits are never narrower than the source.
+/// 32-bit IEEE float has 24 bits of integer precision in its mantissa, so it represents 16/24-bit
+/// PCM bit-exact on DACs that only expose float in exclusive mode.
 fn format_candidates(bits: u32) -> Vec<OutFormat> {
-    let f = |container_bytes, valid_bits| OutFormat {
+    let f = |container_bytes, valid_bits, is_float| OutFormat {
         container_bytes,
         valid_bits,
+        is_float,
     };
     if bits <= 16 {
-        vec![f(2, 16), f(3, 24), f(4, 24), f(4, 32)]
+        vec![f(2, 16, false), f(3, 24, false), f(4, 24, false), f(4, 32, false), f(4, 32, true)]
     } else if bits <= 24 {
-        vec![f(3, 24), f(4, 24), f(4, 32)]
+        vec![f(3, 24, false), f(4, 24, false), f(4, 32, false), f(4, 32, true)]
     } else {
-        vec![f(4, 32)]
+        vec![f(4, 32, false), f(4, 32, true)]
     }
+}
+
+/// Selects candidate output sample rates matching `AMExclusive::ResamplingPolicy`:
+/// native `source_sr` first, then nearest higher rates (preserving full bandwidth),
+/// then descending lower rates.
+pub(super) fn select_output_sample_rates(source_sr: u32, device_hint_sr: u32) -> Vec<u32> {
+    const STANDARD: &[u32] = &[
+        192_000, 176_400, 96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000,
+    ];
+    let mut rates = vec![source_sr.max(8_000)];
+    let mut extras = Vec::new();
+    let mut push = |r: u32| {
+        if r >= 8_000 && r != rates[0] && !extras.contains(&r) {
+            extras.push(r);
+        }
+    };
+    push(device_hint_sr);
+    for &r in STANDARD {
+        push(r);
+    }
+    extras.sort_by(|&a, &b| {
+        let a_hi = a > source_sr;
+        let b_hi = b > source_sr;
+        if a_hi != b_hi {
+            b_hi.cmp(&a_hi)
+        } else if a_hi {
+            a.cmp(&b)
+        } else {
+            b.cmp(&a)
+        }
+    });
+    rates.extend(extras);
+    rates
 }
 
 /// Writes left-justified `i32` samples into a little-endian device buffer.
@@ -334,13 +385,24 @@ fn pack_samples(src: &[i32], container_bytes: usize, dst: &mut [u8]) {
 /// `(samples_beyond_declared_bits, packing_mismatches)`.
 fn pack_samples_checked(
     src: &[i32],
-    container_bytes: usize,
+    fmt: OutFormat,
     dst: &mut [u8],
     low_mask: i32,
 ) -> (u64, u64) {
     let mut beyond = 0u64;
     let mut mismatches = 0u64;
-    match container_bytes {
+    if fmt.is_float {
+        const FULL_SCALE: f32 = 2_147_483_648.0;
+        for (s, d) in src.iter().zip(dst.chunks_exact_mut(4)) {
+            let v = (*s as f32) / FULL_SCALE;
+            d.copy_from_slice(&v.to_le_bytes());
+            if *s & low_mask != 0 {
+                beyond += 1;
+            }
+        }
+        return (beyond, mismatches);
+    }
+    match fmt.container_bytes {
         2 => {
             for (s, d) in src.iter().zip(dst.chunks_exact_mut(2)) {
                 let v = (*s >> 16) as i16;
@@ -415,14 +477,38 @@ fn channel_mask(ch: usize) -> u32 {
     }
 }
 
-fn make_wave_format(sr: u32, ch: usize, fmt: OutFormat) -> WAVEFORMATEXTENSIBLE {
+fn make_wave_format_ex(sr: u32, ch: usize, fmt: OutFormat, decl: u8) -> WAVEFORMATEXTENSIBLE {
     let block_align = (ch * fmt.container_bytes) as u16;
+    if decl == 2 && ch <= 2 && usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+        let tag = if fmt.is_float {
+            WAVE_FORMAT_IEEE_FLOAT_TAG
+        } else {
+            WAVE_FORMAT_PCM_TAG
+        };
+        return WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: tag,
+                nChannels: ch as u16,
+                nSamplesPerSec: sr,
+                nAvgBytesPerSec: sr * u32::from(block_align),
+                nBlockAlign: block_align,
+                wBitsPerSample: (fmt.container_bytes * 8) as u16,
+                cbSize: 0,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 {
+                wValidBitsPerSample: 0,
+            },
+            dwChannelMask: 0,
+            SubFormat: windows::core::GUID::from_u128(0),
+        };
+    }
+    let mask = if decl == 1 { 0 } else { channel_mask(ch) };
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE_TAG as u16,
             nChannels: ch as u16,
             nSamplesPerSec: sr,
-            nAvgBytesPerSec: sr * block_align as u32,
+            nAvgBytesPerSec: sr * u32::from(block_align),
             nBlockAlign: block_align,
             wBitsPerSample: (fmt.container_bytes * 8) as u16,
             cbSize: 22,
@@ -430,9 +516,18 @@ fn make_wave_format(sr: u32, ch: usize, fmt: OutFormat) -> WAVEFORMATEXTENSIBLE 
         Samples: WAVEFORMATEXTENSIBLE_0 {
             wValidBitsPerSample: fmt.valid_bits,
         },
-        dwChannelMask: channel_mask(ch),
-        SubFormat: SUBTYPE_PCM,
+        dwChannelMask: mask,
+        SubFormat: if fmt.is_float {
+            FLOAT_SUBTYPE
+        } else {
+            SUBTYPE_PCM
+        },
     }
+}
+
+#[cfg(test)]
+fn make_wave_format(sr: u32, ch: usize, fmt: OutFormat) -> WAVEFORMATEXTENSIBLE {
+    make_wave_format_ex(sr, ch, fmt, 0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,11 +586,11 @@ fn is_lossy_only_extension(ext: &str) -> bool {
     )
 }
 
-/// Extensions of containers that hold lossless audio (or may, like MP4/M4A with ALAC).
+/// Extensions of containers that hold lossless audio (or may, like MP4/M4A/M4S with ALAC/FLAC).
 fn is_lossless_container_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "flac" | "fla" | "wav" | "wave" | "aif" | "aiff" | "aifc" | "caf" | "m4a" | "mp4" | "alac"
+        "flac" | "fla" | "wav" | "wave" | "aif" | "aiff" | "aifc" | "caf" | "m4a" | "m4s" | "mp4" | "alac"
     )
 }
 
@@ -844,6 +939,8 @@ fn try_open_lossless_source(
     } else {
         trimmed
     };
+    let codec_low = stream.codec.trim().to_ascii_lowercase();
+    let codec_is_lossless = matches!(codec_low.as_str(), "flac" | "alac" | "pcm");
     let ext = {
         let hint_ext = stream.file_ext.trim().trim_start_matches('.');
         if hint_ext.is_empty() {
@@ -856,13 +953,18 @@ fn try_open_lossless_source(
             hint_ext.to_string()
         }
     };
-    if is_lossy_only_extension(&ext) {
+    if !codec_is_lossless && is_lossy_only_extension(&ext) {
         return Ok(None);
     }
     let mut hint = Hint::new();
     if !ext.is_empty() {
         hint.with_extension(&ext);
+    } else if codec_low == "flac" {
+        hint.with_extension("flac");
+    } else if codec_low == "alac" {
+        hint.with_extension("m4a");
     }
+    let known_lossless = codec_is_lossless || is_lossless_container_extension(&ext);
 
     if is_http {
         // Online and NAS streams are served by AM-Light's own loopback Range proxy.
@@ -873,23 +975,15 @@ fn try_open_lossless_source(
             return Ok(None);
         }
         let src = crate::ogg_decoder::LoopbackHttpRangeMediaSource::open(trimmed)?;
-        LosslessSource::from_media_source(
-            Box::new(src),
-            &hint,
-            is_lossless_container_extension(&ext),
-        )
+        LosslessSource::from_media_source(Box::new(src), &hint, known_lossless)
     } else {
         if let Some(source) =
             crate::am_native::store_playback::growing_media_source_for(std::path::Path::new(trimmed))
         {
-            return LosslessSource::from_media_source(
-                source,
-                &hint,
-                is_lossless_container_extension(&ext),
-            );
+            return LosslessSource::from_media_source(source, &hint, known_lossless);
         }
         let f = File::open(trimmed).map_err(|e| format!("无法打开音频文件: {e}"))?;
-        LosslessSource::from_media_source(Box::new(f), &hint, is_lossless_container_extension(&ext))
+        LosslessSource::from_media_source(Box::new(f), &hint, known_lossless)
     }
 }
 
@@ -902,10 +996,12 @@ struct ExclusiveSink {
     client: IAudioClient,
     render: IAudioRenderClient,
     clock: (IAudioClock, u64),
-    evt: EventHandleGuard,
+    evt: Option<EventHandleGuard>,
     buf_frames: u32,
     fmt: OutFormat,
+    out_sr: u32,
     block_align: usize,
+    _viz_lease: audio_viz::SyntheticModeLease,
 }
 
 impl ExclusiveSink {
@@ -916,6 +1012,16 @@ impl ExclusiveSink {
             return 0.0;
         }
         pos as f64 / self.clock.1 as f64
+    }
+
+    fn wait_for_period(&self, timeout_ms: u32) {
+        if let Some(ref ev) = self.evt {
+            unsafe {
+                let _ = WaitForSingleObject(ev.handle, timeout_ms);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(8));
+        }
     }
 }
 
@@ -1034,7 +1140,7 @@ fn describe_init_error(e: &windows::core::Error) -> BpError {
 
 
 enum InitOutcome {
-    Ready(IAudioClient),
+    Ready(IAudioClient, Option<EventHandleGuard>),
     /// The device refuses this exact format in exclusive mode.
     Unsupported,
     /// Another stream (often the previous track's worker that is still shutting down) holds it.
@@ -1052,67 +1158,228 @@ fn classify_init_error(e: &windows::core::Error) -> InitOutcome {
     }
 }
 
-/// Initializes `dev` in exclusive event mode for `wfx`.
+/// Exact integer half-divisor rounding from aligned frame count to 100-ns period.
+#[inline]
+fn aligned_period_hns(frames: u32, sr: u32) -> i64 {
+    let rate = u64::from(sr.max(1));
+    ((10_000_000u64 * u64::from(frames) + rate / 2) / rate) as i64
+}
+
+/// Initializes `dev` in exclusive mode for `wfx`:
+/// 1. Event-driven (`EVENTCALLBACK | NOPERSIST`) across `[default, 20ms, min]` with up to 3
+///    exact-rounded `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED` retries.
+/// 2. Timer-driven (`NOPERSIST`, `hnsPeriodicity = 0`, `40ms` buffer) fallback when drivers
+///    refuse event callbacks in exclusive mode.
 unsafe fn init_exclusive_client(
     dev: &IMMDevice,
     wfx: &WAVEFORMATEXTENSIBLE,
     sr: u32,
+    gen: u64,
 ) -> InitOutcome {
     let wfx_ptr = wfx as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
-    let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+    let probe_client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
         Ok(c) => c,
         Err(e) => return InitOutcome::Failed(format!("激活输出设备失败: {e}").into()),
     };
-    let hr = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, wfx_ptr, None);
-    if hr.0 > 0 {
-        // S_FALSE: "close match only", which exclusive mode cannot use.
-        return InitOutcome::Unsupported;
+    let hr = probe_client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, wfx_ptr, None);
+    if hr == AUDCLNT_E_DEVICE_IN_USE {
+        return InitOutcome::Busy;
     }
-    if hr != HRESULT(0) {
-        // Only a format refusal moves on to the next candidate; anything else (policy,
-        // vanished device, busy) is reported as what it is.
-        return classify_init_error(&windows::core::Error::from(hr));
+    if hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        return InitOutcome::Failed(BpError::ExclusiveNotAllowed);
+    }
+    if hr == AUDCLNT_E_DEVICE_INVALIDATED {
+        return InitOutcome::Failed(BpError::DeviceLost(String::new()));
     }
     let mut default_period = 0i64;
     let mut min_period = 0i64;
-    if let Err(e) = client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period)) {
-        return InitOutcome::Failed(format!("读取设备周期失败: {e}").into());
+    let _ = probe_client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period));
+    let mut periods = Vec::with_capacity(3);
+    for p in [default_period.max(min_period), 200_000i64, min_period] {
+        if p > 0 && !periods.contains(&p) {
+            periods.push(p);
+        }
     }
-    let period = default_period.max(min_period).max(1);
-    match client.Initialize(
-        AUDCLNT_SHAREMODE_EXCLUSIVE,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        period,
-        period,
-        wfx_ptr,
-        None,
-    ) {
-        Ok(()) => InitOutcome::Ready(client),
-        Err(e) if hr_eq(&e, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) => {
-            // Documented recovery: align the period to the frame count the driver asked for.
-            let frames = match client.GetBufferSize() {
-                Ok(f) => f,
-                Err(e2) => return InitOutcome::Failed(format!("读取对齐缓冲区失败: {e2}").into()),
-            };
-            let aligned = ((HNS_PER_SEC * frames as f64 / sr as f64) + 0.5) as i64;
+    if periods.is_empty() {
+        periods.push(200_000);
+    }
+
+    let mut last_err: Option<InitOutcome> = None;
+    for base_period in periods {
+        let mut period = base_period;
+        for attempt in 0..=MAX_ALIGNMENT_RETRIES {
             let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
                 Ok(c) => c,
-                Err(e2) => return InitOutcome::Failed(format!("激活输出设备失败: {e2}").into()),
+                Err(e) => return InitOutcome::Failed(format!("激活输出设备失败: {e}").into()),
             };
             match client.Initialize(
                 AUDCLNT_SHAREMODE_EXCLUSIVE,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                aligned,
-                aligned,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                period,
+                period,
                 wfx_ptr,
                 None,
             ) {
-                Ok(()) => InitOutcome::Ready(client),
-                Err(e2) => classify_init_error(&e2),
+                Ok(()) => {
+                    if let Ok(handle) = CreateEventW(None, false, false, PCWSTR::null()) {
+                        let evt = EventHandleGuard { handle };
+                        if client.SetEventHandle(evt.handle).is_ok() {
+                            let _ = register_player_wake_event_for_gen(gen, evt.handle.0 as usize);
+                            return InitOutcome::Ready(client, Some(evt));
+                        }
+                    }
+                    break;
+                }
+                Err(e) if hr_eq(&e, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) => {
+                    let frames = client.GetBufferSize().unwrap_or(0);
+                    if frames == 0 || attempt >= MAX_ALIGNMENT_RETRIES {
+                        last_err = Some(InitOutcome::Unsupported);
+                        break;
+                    }
+                    period = aligned_period_hns(frames, sr);
+                }
+                Err(e) if hr_eq(&e, AUDCLNT_E_DEVICE_IN_USE) => return InitOutcome::Busy,
+                Err(e) if hr_eq(&e, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) => {
+                    return InitOutcome::Failed(BpError::ExclusiveNotAllowed);
+                }
+                Err(e) => {
+                    last_err = Some(classify_init_error(&e));
+                    break;
+                }
             }
         }
-        Err(e) => classify_init_error(&e),
     }
+
+    // Timer-driven exclusive fallback (`hnsPeriodicity = 0`).
+    let timer_client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+        Ok(c) => c,
+        Err(e) => return InitOutcome::Failed(format!("激活输出设备失败: {e}").into()),
+    };
+    match timer_client.Initialize(
+        AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_STREAMFLAGS_NOPERSIST,
+        400_000,
+        0,
+        wfx_ptr,
+        None,
+    ) {
+        Ok(()) => InitOutcome::Ready(timer_client, None),
+        Err(e) if hr_eq(&e, AUDCLNT_E_DEVICE_IN_USE) => InitOutcome::Busy,
+        Err(e) if hr_eq(&e, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) => {
+            InitOutcome::Failed(BpError::ExclusiveNotAllowed)
+        }
+        Err(e) => last_err.unwrap_or_else(|| classify_init_error(&e)),
+    }
+}
+
+/// Opens a stereo WASAPI exclusive client for the general decoded playback path in `native_player.rs`.
+/// Tries native `src_sr` first, then falls back through `select_output_sample_rates`, and returns
+/// `(device_id, client, buf_frames, render, clock, evt_opt, fmt, out_sr, viz_lease)`.
+pub(super) unsafe fn open_stereo_exclusive_client(
+    enumerator: &IMMDeviceEnumerator,
+    chosen_device_id: Option<&str>,
+    src_sr: u32,
+    gen: u64,
+) -> Result<
+    (
+        String,
+        IAudioClient,
+        u32,
+        IAudioRenderClient,
+        Option<(IAudioClock, u64)>,
+        Option<EventHandleGuard>,
+        OutFormat,
+        u32,
+        audio_viz::SyntheticModeLease,
+    ),
+    BpError,
+> {
+    let dev = pick_output_endpoint(enumerator, chosen_device_id)?;
+    let device_id = read_immdevice_id(&dev);
+    let was_synth = audio_viz::is_synthetic_mode_active();
+    let viz_lease = audio_viz::acquire_synthetic_mode_lease();
+    if !was_synth {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let hint_sr = dev
+        .Activate::<IAudioClient>(CLSCTX_ALL, None)
+        .ok()
+        .and_then(|c| c.GetMixFormat().ok())
+        .map(|ptr| {
+            let sr = std::ptr::read_unaligned(ptr).nSamplesPerSec;
+            CoTaskMemFree(Some(ptr as *const _));
+            sr
+        })
+        .unwrap_or(48_000);
+    let rates = select_output_sample_rates(src_sr, hint_sr);
+    let fmts = [
+        OutFormat { container_bytes: 4, valid_bits: 32, is_float: true },
+        OutFormat { container_bytes: 4, valid_bits: 24, is_float: false },
+        OutFormat { container_bytes: 4, valid_bits: 32, is_float: false },
+        OutFormat { container_bytes: 3, valid_bits: 24, is_float: false },
+        OutFormat { container_bytes: 2, valid_bits: 16, is_float: false },
+    ];
+    let started = Instant::now();
+    let (client, evt, fmt, out_sr) = loop {
+        let mut busy = false;
+        let mut chosen = None;
+        'probe: for &rate in &rates {
+            for &fmt in &fmts {
+                let decls: &[u8] = if usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+                    &[0, 1, 2]
+                } else {
+                    &[0, 1]
+                };
+                for &decl in decls {
+                    let wfx = make_wave_format_ex(rate, 2, fmt, decl);
+                    match init_exclusive_client(&dev, &wfx, rate, gen) {
+                        InitOutcome::Ready(c, ev) => {
+                            chosen = Some((c, ev, fmt, rate));
+                            break 'probe;
+                        }
+                        InitOutcome::Busy => {
+                            busy = true;
+                            break 'probe;
+                        }
+                        InitOutcome::Failed(BpError::ExclusiveNotAllowed) => {
+                            return Err(BpError::ExclusiveNotAllowed);
+                        }
+                        InitOutcome::Failed(BpError::DeviceLost(d)) => {
+                            return Err(BpError::DeviceLost(d));
+                        }
+                        InitOutcome::Unsupported | InitOutcome::Failed(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(c) = chosen {
+            break c;
+        }
+        if !busy {
+            return Err(BpError::FormatUnsupported {
+                sr: src_sr,
+                bits: 32,
+                ch: 2,
+            });
+        }
+        if started.elapsed() >= DEVICE_BUSY_RETRY || PLAY_SESSION_GEN.load(Ordering::Acquire) != gen {
+            return Err(BpError::DeviceBusy);
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let buf_frames = client
+        .GetBufferSize()
+        .map_err(|e| format!("GetBufferSize: {e}"))?;
+    let render: IAudioRenderClient = client
+        .GetService()
+        .map_err(|e| format!("IAudioRenderClient: {e}"))?;
+    let clock = client.GetService::<IAudioClock>().ok().and_then(|clk| {
+        clk.GetFrequency()
+            .ok()
+            .filter(|&f| f > 0)
+            .map(|freq| (clk, freq))
+    });
+    Ok((device_id, client, buf_frames, render, clock, evt, fmt, out_sr, viz_lease))
 }
 
 /// How long to wait for the previous track's worker to release the device.
@@ -1126,23 +1393,53 @@ unsafe fn open_exclusive_sink(
 ) -> Result<ExclusiveSink, BpError> {
     let dev = pick_output_endpoint(enumerator, chosen_device_id)?;
     let device_id = read_immdevice_id(&dev);
-    let mut chosen: Option<(IAudioClient, OutFormat)> = None;
+    // Pause audio_viz loopback capture BEFORE opening the exclusive stream so it never triggers
+    // spurious `AUDCLNT_E_DEVICE_IN_USE` on strict USB/HDMI/Bluetooth drivers.
+    let was_synth = audio_viz::is_synthetic_mode_active();
+    let viz_lease = audio_viz::acquire_synthetic_mode_lease();
+    if !was_synth {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let hint_sr = dev
+        .Activate::<IAudioClient>(CLSCTX_ALL, None)
+        .ok()
+        .and_then(|c| c.GetMixFormat().ok())
+        .map(|ptr| {
+            let sr = std::ptr::read_unaligned(ptr).nSamplesPerSec;
+            CoTaskMemFree(Some(ptr as *const _));
+            sr
+        })
+        .unwrap_or(48_000);
+    let rates = select_output_sample_rates(src.sr, hint_sr);
+    let candidates = format_candidates(src.bits);
+
+    let mut chosen: Option<(IAudioClient, Option<EventHandleGuard>, OutFormat, u32)> = None;
     let started = Instant::now();
     'attempt: loop {
         let mut busy = false;
-        for fmt in format_candidates(src.bits) {
-            let wfx = make_wave_format(src.sr, src.ch, fmt);
-            match init_exclusive_client(&dev, &wfx, src.sr) {
-                InitOutcome::Ready(client) => {
-                    chosen = Some((client, fmt));
-                    break 'attempt;
+        'probe: for &rate in &rates {
+            for &fmt in &candidates {
+                let decls: &[u8] =
+                    if src.ch <= 2 && usize::from(fmt.valid_bits) == fmt.container_bytes * 8 {
+                        &[0, 1, 2]
+                    } else {
+                        &[0, 1]
+                    };
+                for &decl in decls {
+                    let wfx = make_wave_format_ex(rate, src.ch, fmt, decl);
+                    match init_exclusive_client(&dev, &wfx, rate, gen) {
+                        InitOutcome::Ready(client, evt) => {
+                            chosen = Some((client, evt, fmt, rate));
+                            break 'attempt;
+                        }
+                        InitOutcome::Unsupported => {}
+                        InitOutcome::Busy => {
+                            busy = true;
+                            break 'probe;
+                        }
+                        InitOutcome::Failed(msg) => return Err(msg),
+                    }
                 }
-                InitOutcome::Unsupported => {}
-                InitOutcome::Busy => {
-                    busy = true;
-                    break;
-                }
-                InitOutcome::Failed(msg) => return Err(msg),
             }
         }
         if !busy {
@@ -1154,20 +1451,13 @@ unsafe fn open_exclusive_sink(
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let Some((client, fmt)) = chosen else {
+    let Some((client, evt, fmt, out_sr)) = chosen else {
         return Err(BpError::FormatUnsupported {
             sr: src.sr,
             bits: src.bits,
             ch: src.ch,
         });
     };
-    let handle = CreateEventW(None, false, false, PCWSTR::null())
-        .map_err(|e| format!("创建音频事件失败: {e}"))?;
-    let evt = EventHandleGuard { handle };
-    client
-        .SetEventHandle(evt.handle)
-        .map_err(|e| format!("设置音频事件失败: {e}"))?;
-    let _ = register_player_wake_event_for_gen(gen, evt.handle.0 as usize);
     let buf_frames = client
         .GetBufferSize()
         .map_err(|e| format!("GetBufferSize: {e}"))?;
@@ -1190,7 +1480,9 @@ unsafe fn open_exclusive_sink(
         evt,
         buf_frames,
         fmt,
+        out_sr,
         block_align: src.ch * fmt.container_bytes,
+        _viz_lease: viz_lease,
     })
 }
 
@@ -1627,9 +1919,143 @@ struct Fed {
     drained: bool,
 }
 
-/// Fills `frames` device frames from the decoder queue. A short queue before the end of the
-/// track is covered with digital silence (counted as an underrun); past the end the rest of the
-/// buffer is silence padding.
+struct CompatResampler {
+    src_sr: u32,
+    out_sr: u32,
+    ch: usize,
+    sinc: Option<PolyphaseSincResampler>,
+    stereo_q: VecDeque<[f32; 2]>,
+    mc_q: Vec<VecDeque<f32>>,
+    mc_phase: f64,
+}
+
+impl CompatResampler {
+    fn new(src_sr: u32, out_sr: u32, ch: usize) -> Self {
+        let sinc = (ch == 2).then(|| PolyphaseSincResampler::new(src_sr, out_sr));
+        let mc_q = if ch == 2 {
+            Vec::new()
+        } else {
+            (0..ch).map(|_| VecDeque::new()).collect()
+        };
+        Self {
+            src_sr,
+            out_sr,
+            ch,
+            sinc,
+            stereo_q: VecDeque::new(),
+            mc_q,
+            mc_phase: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(ref mut s) = self.sinc {
+            s.reset();
+        }
+        self.stereo_q.clear();
+        for q in &mut self.mc_q {
+            q.clear();
+        }
+        self.mc_phase = 0.0;
+    }
+
+    /// Pulls up to `out_frames` resampled frames from `dec` into `dst` (interleaved left-justified `i32`).
+    fn render(
+        &mut self,
+        dec: &DecShared,
+        out_frames: usize,
+        dst: &mut Vec<i32>,
+    ) -> Result<(u32, bool), WriteError> {
+        const FULL_SCALE: f32 = 2_147_483_648.0;
+        let ch = self.ch;
+        let want_src = ((out_frames as f64 * self.src_sr as f64 / self.out_sr.max(1) as f64).ceil()
+            as usize)
+            + 64;
+        let queued_frames = if self.ch == 2 {
+            self.stereo_q.len()
+        } else {
+            self.mc_q.first().map_or(0, VecDeque::len)
+        };
+        let dec_eof;
+        if queued_frames < want_src {
+            let need_samples = (want_src - queued_frames) * ch;
+            let mut raw = Vec::new();
+            let mut g = lock_dec(dec);
+            if g.queue.is_empty() {
+                if let Some(e) = g.error.clone() {
+                    return Err(WriteError::Decoder(e));
+                }
+            }
+            g.queue.drain_into(&mut raw, need_samples);
+            dec_eof = g.eof && g.queue.is_empty();
+            if g.queue.len() < g.refill_below {
+                dec.1.notify_all();
+            }
+            drop(g);
+            if self.ch == 2 {
+                for f in raw.chunks_exact(2) {
+                    self.stereo_q
+                        .push_back([f[0] as f32 / FULL_SCALE, f[1] as f32 / FULL_SCALE]);
+                }
+            } else {
+                for f in raw.chunks_exact(ch) {
+                    for c in 0..ch {
+                        self.mc_q[c].push_back(f[c] as f32 / FULL_SCALE);
+                    }
+                }
+            }
+        } else {
+            let g = lock_dec(dec);
+            dec_eof = g.eof && g.queue.is_empty();
+        }
+
+        dst.clear();
+        let mut real = 0u32;
+        if let Some(ref mut sinc) = self.sinc {
+            let mut consumed = 0.0f64;
+            for _ in 0..out_frames {
+                if self.stereo_q.is_empty() {
+                    break;
+                }
+                let lr = sinc.next_output(&mut self.stereo_q, &mut consumed);
+                dst.push((lr[0].clamp(-1.0, 1.0) * (FULL_SCALE - 1.0)).round() as i32);
+                dst.push((lr[1].clamp(-1.0, 1.0) * (FULL_SCALE - 1.0)).round() as i32);
+                real += 1;
+            }
+            let drained = dec_eof && self.stereo_q.is_empty();
+            Ok((real, drained))
+        } else {
+            let step = self.src_sr as f64 / self.out_sr.max(1) as f64;
+            for _ in 0..out_frames {
+                if self.mc_q.first().is_none_or(VecDeque::is_empty) {
+                    break;
+                }
+                let frac = self.mc_phase.clamp(0.0, 1.0) as f32;
+                for c in 0..ch {
+                    let q = &self.mc_q[c];
+                    let a = q[0];
+                    let b = if q.len() > 1 { q[1] } else { a };
+                    let v = a + (b - a) * frac;
+                    dst.push((v.clamp(-1.0, 1.0) * (FULL_SCALE - 1.0)).round() as i32);
+                }
+                real += 1;
+                self.mc_phase += step;
+                while self.mc_phase >= 1.0 && !self.mc_q[0].is_empty() {
+                    self.mc_phase -= 1.0;
+                    for q in &mut self.mc_q {
+                        q.pop_front();
+                    }
+                }
+            }
+            let drained = dec_eof && self.mc_q.first().is_none_or(VecDeque::is_empty);
+            Ok((real, drained))
+        }
+    }
+}
+
+/// Fills `frames` device frames from the decoder queue. When `resampler` is `Some`, converts
+/// cleanly to the compatible exclusive device rate (`sink.out_sr != info.sr`).
+#[allow(clippy::too_many_arguments)]
 unsafe fn write_frames(
     sink: &ExclusiveSink,
     dec: &DecShared,
@@ -1639,6 +2065,7 @@ unsafe fn write_frames(
     check: &mut OutputCheck,
     scratch: &mut Vec<i32>,
     staging: &mut Vec<u8>,
+    resampler: Option<&mut CompatResampler>,
 ) -> Result<Fed, WriteError> {
     if frames == 0 {
         return Ok(Fed {
@@ -1649,7 +2076,10 @@ unsafe fn write_frames(
     }
     let ch = info.ch;
     scratch.clear();
-    let (real, drained) = {
+    let (real, drained) = if let Some(rs) = resampler {
+        let (n, dr) = rs.render(dec, frames as usize, scratch)?;
+        (n as usize, dr)
+    } else {
         let mut g = lock_dec(dec);
         let n = (g.queue.len() / ch).min(frames as usize);
         if n == 0 {
@@ -1673,7 +2103,6 @@ unsafe fn write_frames(
         check.scaled += scratch.len() as u64;
     }
 
-    let cb = sink.fmt.container_bytes;
     let total_bytes = frames as usize * sink.block_align;
     let real_bytes = real * sink.block_align;
     staging.clear();
@@ -1693,7 +2122,7 @@ unsafe fn write_frames(
         low_bits_mask(info.bits)
     };
     let (beyond, mismatches) =
-        pack_samples_checked(scratch, cb, &mut staging[..real_bytes], low_mask);
+        pack_samples_checked(scratch, sink.fmt, &mut staging[..real_bytes], low_mask);
     check.beyond_declared_bits += beyond;
     check.mismatches += mismatches;
     check.samples += scratch.len() as u64;
@@ -1817,7 +2246,9 @@ fn src_desc(info: &SrcInfo) -> String {
 }
 
 fn out_desc(fmt: OutFormat) -> String {
-    if fmt.container_bytes * 8 == fmt.valid_bits as usize {
+    if fmt.is_float {
+        "32-bit float".to_string()
+    } else if fmt.container_bytes * 8 == fmt.valid_bits as usize {
         format!("{}-bit", fmt.valid_bits)
     } else {
         let c = fmt.container_bytes * 8;
@@ -2316,6 +2747,22 @@ unsafe fn render_bitperfect_inner(
         return Ok(Exit::Paused(initial_pos));
     }
     let mut sink = open_exclusive_sink(&enumerator, chosen_output_id().as_deref(), &info, gen)?;
+    let mut compat_resampler: Option<CompatResampler> = (sink.out_sr != info.sr)
+        .then(|| CompatResampler::new(info.sr, sink.out_sr, ch));
+    let publish_active_status = |gen: u64, sink: &ExclusiveSink, info: &SrcInfo, scaled: bool| {
+        if sink.out_sr != info.sr {
+            set_status(
+                gen,
+                Status::Notice(format!(
+                    "独占输出 · 兼容采样率 {} → {}",
+                    format_rate(info.sr),
+                    format_rate(sink.out_sr)
+                )),
+            );
+        } else {
+            set_status(gen, Status::Playing { scaled });
+        }
+    };
 
     // Decoding runs on its own thread; the render thread only ever takes from its queue.
     let ahead_samples = ((sr_f * QUEUE_AHEAD_SEC) as usize).max(sink.buf_frames as usize * 4) * ch;
@@ -2351,12 +2798,7 @@ unsafe fn render_bitperfect_inner(
 
     let read_gain = || gain_for_volume(f64::from_bits(SAVED_VOLUME_BITS.load(Ordering::Acquire)));
     let mut gain = read_gain();
-    set_status(
-        gen,
-        Status::Playing {
-            scaled: gain.is_some(),
-        },
-    );
+    publish_active_status(gen, &sink, &info, gain.is_some());
 
     let mut scratch: Vec<i32> = Vec::new();
     // Packed bytes are built and checked here, then copied into the device buffer in one go:
@@ -2381,12 +2823,13 @@ unsafe fn render_bitperfect_inner(
     // Set on pause: the device is released and the track resumes from here.
     let mut pause_out: Option<f64> = None;
     let switch_seen = switch_epoch();
-    let mut viz = VizFeed::new(info.sr, info.bits);
+    let mut viz = VizFeed::new(sink.out_sr, info.bits);
 
     // Audible position: device clock minus the late-decoder silence it has played.
     let audible = |sink: &ExclusiveSink, base: f64, tl: &mut DeviceTimeline| -> f64 {
-        let played = (sink.played_sec() * sr_f).max(0.0) as u64;
-        base + played.saturating_sub(tl.silence_within(played)) as f64 / sr_f
+        let out_sr_f = sink.out_sr.max(1) as f64;
+        let played = (sink.played_sec() * out_sr_f).max(0.0) as u64;
+        base + played.saturating_sub(tl.silence_within(played)) as f64 / out_sr_f
     };
 
     let _ = sync_audible_clock_to_player_ex(gen, seek_base_sec, false, true, true, false);
@@ -2406,6 +2849,8 @@ unsafe fn render_bitperfect_inner(
                 break;
             }
             sink = reopen_output(sink, &enumerator, &info, gen, stop)?;
+            compat_resampler = (sink.out_sr != info.sr)
+                .then(|| CompatResampler::new(info.sr, sink.out_sr, ch));
             seek_base_sec = clamp_to_duration(last_pos, info.dur_sec);
             pending_seek = Some(begin_seek(&dec, seek_base_sec, seek_base_sec));
             last_pos = seek_base_sec;
@@ -2414,12 +2859,7 @@ unsafe fn render_bitperfect_inner(
             drained = false;
             awaiting_onset = true;
             last_dev_epoch = audio_viz::output_device_epoch();
-            set_status(
-                gen,
-                Status::Playing {
-                    scaled: gain.is_some(),
-                },
-            );
+            publish_active_status(gen, &sink, &info, gain.is_some());
             continue;
         }};
     }
@@ -2448,12 +2888,7 @@ unsafe fn render_bitperfect_inner(
         };
         let new_gain = read_gain();
         if new_gain.is_some() != gain.is_some() {
-            set_status(
-                gen,
-                Status::Playing {
-                    scaled: new_gain.is_some(),
-                },
-            );
+            publish_active_status(gen, &sink, &info, new_gain.is_some());
         }
         gain = new_gain;
 
@@ -2469,6 +2904,9 @@ unsafe fn render_bitperfect_inner(
             };
             let _ = sink.client.Stop();
             let _ = sink.client.Reset();
+            if let Some(ref mut rs) = compat_resampler {
+                rs.reset();
+            }
             running = false;
             tl = DeviceTimeline::default();
             drained = false;
@@ -2585,6 +3023,7 @@ unsafe fn render_bitperfect_inner(
                 &mut check,
                 &mut scratch,
                 &mut staging,
+                compat_resampler.as_mut(),
             ) {
                 Ok(fed) => {
                     tl.record(free, &fed);
@@ -2606,7 +3045,7 @@ unsafe fn render_bitperfect_inner(
         }
 
         // 4. Wait for the device to ask for the next buffer.
-        let _ = WaitForSingleObject(sink.evt.handle, 200);
+        sink.wait_for_period(200);
         if is_session_over(stop, gen) {
             break;
         }
@@ -2632,6 +3071,7 @@ unsafe fn render_bitperfect_inner(
                 &mut check,
                 &mut scratch,
                 &mut staging,
+                compat_resampler.as_mut(),
             ) {
                 Ok(fed) => {
                     tl.record(avail, &fed);
@@ -2680,7 +3120,7 @@ unsafe fn render_bitperfect_inner(
         }
 
         // 6. The track ends once the device has played every frame handed to it before the end.
-        if drained && played * sr_f + 0.5 >= tl.content_end() as f64 {
+        if drained && played * sink.out_sr.max(1) as f64 + 0.5 >= tl.content_end() as f64 {
             natural_finished = true;
             break;
         }
@@ -3048,14 +3488,16 @@ mod tests {
             format_candidates(16)[0],
             OutFormat {
                 container_bytes: 2,
-                valid_bits: 16
+                valid_bits: 16,
+                is_float: false,
             }
         );
         assert_eq!(
             format_candidates(24)[0],
             OutFormat {
                 container_bytes: 3,
-                valid_bits: 24
+                valid_bits: 24,
+                is_float: false,
             }
         );
     }
@@ -3093,7 +3535,12 @@ mod tests {
             let mut got = vec![0u8; src.len() * cb];
             let mut want = vec![0u8; src.len() * cb];
             let (beyond, mismatches) =
-                pack_samples_checked(&src, cb, &mut got, low_bits_mask(bits));
+                pack_samples_checked(
+                    &src,
+                    OutFormat { container_bytes: cb, valid_bits: bits as u16, is_float: false },
+                    &mut got,
+                    low_bits_mask(bits),
+                );
             pack_samples(&src, cb, &mut want);
             assert_eq!(got, want);
             assert_eq!((beyond, mismatches), (0, 0));
@@ -3101,7 +3548,12 @@ mod tests {
             noisy[0] |= 1;
             let mut out = vec![0u8; noisy.len() * cb];
             let (beyond, mismatches) =
-                pack_samples_checked(&noisy, cb, &mut out, low_bits_mask(bits));
+                pack_samples_checked(
+                    &noisy,
+                    OutFormat { container_bytes: cb, valid_bits: bits as u16, is_float: false },
+                    &mut out,
+                    low_bits_mask(bits),
+                );
             assert_eq!(beyond, 1);
             if cb < 4 {
                 assert_eq!(mismatches, 1);
@@ -3133,6 +3585,7 @@ mod tests {
             OutFormat {
                 container_bytes: 4,
                 valid_bits: 24,
+                is_float: false,
             },
         );
         let f = w.Format;

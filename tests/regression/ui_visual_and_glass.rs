@@ -3814,6 +3814,8 @@ fn test_liquid_glass_rework_v2_ruthless_visual_and_pixel_qa() {
                 "支持自定义纯色、位图、矢量与动态 SVG 背景".to_string(),
             ],
             sections: Vec::new(),
+            show_history: false,
+            version_blocks: Vec::new(),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
         });

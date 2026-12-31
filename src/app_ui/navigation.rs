@@ -19,10 +19,11 @@ impl AppUi {
         if matches!(route, PageRoute::LibDownloads) {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
+            let dl_dir = crate::custom_sources::downloader::resolve_download_dir(&self.settings.download_dir);
             self.rt.spawn(async move {
-                let res = tokio::task::spawn_blocking(|| {
+                let res = tokio::task::spawn_blocking(move || {
                     let hint = am_agent::get_cached_library_url();
-                    downloads::list_downloads(hint.as_deref())
+                    downloads::list_downloads_with_extra_dir(hint.as_deref(), Some(&dl_dir))
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -1421,6 +1422,9 @@ impl AppUi {
     }
 
     pub fn apply_loaded_container_detail(&mut self, mut data: ContainerDetailData) {
+        if self.settings.playback_backend.is_apple_music() {
+            self.fetch_am_favorites_for_tracks(&data.tracks);
+        }
         if self.settings.playback_backend.is_apple_music()
             && data.kind.contains("playlist")
             && !am_import::is_virtual_playlist_id(&data.id)
@@ -3012,9 +3016,17 @@ impl AppUi {
         self.navigate_to_internal(next, true);
     }
 
-    pub(in crate::app_ui) fn navigate_to_internal(&mut self, next: PageRoute, record_history: bool) {
+    pub(in crate::app_ui) fn navigate_to_internal(&mut self, mut next: PageRoute, record_history: bool) {
         self.narrow_sidebar_overlay_open = false;
         self.show_sidebar_footer_popover = false;
+        if next == PageRoute::LibDownloads {
+            next = PageRoute::LocalMusic;
+            self.local_music_subtab = LocalMusicSubTab::Downloads;
+            self.local_more_menu_open = false;
+            self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+            self.fetch_library_route(&PageRoute::LibDownloads);
+            self.refresh_am_auto_add_pending_count_async();
+        }
         if next == PageRoute::Settings && self.request_settings_window(None) {
             return;
         }

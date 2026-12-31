@@ -99,6 +99,11 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add a "Disable Lyrics Blur" option in Lyrics settings and the Display menu to remove inactive-line blur and lower GPU usage.
 - Add Dolby Atmos channel gain presets (Balanced, Vocal Focus, Surround, Overhead, Cinema) with one-click Reset View and Reset Mix buttons.
 - Add a "Use Legacy Lyrics Motion" toggle (default off); New Lyrics is now enabled by default after updating.
+- Add Dolby Atmos "Headphone Spatial" mode with automatic fallback to binaural rendering.
+- Add "Use Star Instead of Heart" appearance toggle (default off) and Apple Music favorite sync.
+- Add multi-source lossless download resolution, 1 MiB ranged resume, and 4 concurrent downloads.
+- Add animated downward arrows and an overall progress ring on the sidebar Local Music row while downloading.
+- Add scrollable version history after v0.4.1 in Settings → About → Changelog.
 - And many more improvements.
 
 ### Bug Fixes
@@ -122,6 +127,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix QQ Music romanization entering the translation field and remove leftover Chinese homophone transliteration from Desktop Lyrics.
 - Fix overlapping multi-vocal Desktop Lyrics twitching and support 2–3 simultaneously highlighted lines.
 - Fix square artist loading placeholders and speed up artist page navigation and first-page loading.
+- Fix New Lyrics highlight sweep and lift lagging roughly 0.x seconds behind audio.
+- Remove forced device Dolby checks blocking Atmos speaker and passthrough output on capable devices.
+- Fix WASAPI exclusive output compatibility and resampling across non-AM-Native backends.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.
@@ -133,6 +141,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Reposition the Apple Music Web Dolby 3D camera behind and above the listener with upgraded head and headphone visuals.
 - Use a fixed width for the Lyrics `•••` popover so long album names do not stretch the menu.
 - Optimize New Lyrics glow resolution, bake gating, and solid-glyph batching to reduce GPU usage.
+- Merge sidebar "Downloaded" into Local Music as a dedicated "Downloaded" tab showing queue and files.
+- Replace quick-download buttons on NetEase and Apple Music track rows with Like/Favorite (keeping Download in More menus).
+- Extract dev pre-release notes from README automatically and keep the post-update popup single-version.
 
 ## What's new in v0.5.0
 

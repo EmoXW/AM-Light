@@ -250,6 +250,15 @@ pub(super) fn icon_art(icon: SfIcon) -> Option<IconArt> {
              .186 C -.368 .175 -.371 .165 -.379 .157 L -.688 -.121 C -.723 -.153 -.704 -.211 \
              -.657 -.216 L -.244 -.26 C -.233 -.261 -.224 -.268 -.219 -.277 Z",
         ),
+        SfIcon::StarOutline => stroke(
+            "M -.05 -.657 C -.031 -.701 .031 -.701 .05 -.657 L .219 -.277 C .224 -.268 .233 -.261 \
+             .244 -.26 L .657 -.216 C .704 -.211 .723 -.153 .688 -.121 L .379 .157 C .371 .165 \
+             .368 .175 .37 .186 L .456 .593 C .466 .639 .416 .675 .375 .652 L .015 .444 C .006 \
+             .438 -.006 .438 -.015 .444 L -.375 .652 C -.416 .675 -.466 .639 -.456 .593 L -.37 \
+             .186 C -.368 .175 -.371 .165 -.379 .157 L -.688 -.121 C -.723 -.153 -.704 -.211 \
+             -.657 -.216 L -.244 -.26 C -.233 -.261 -.224 -.268 -.219 -.277 Z",
+            0.95,
+        ),
         SfIcon::Speaker => Some(IconArt {
             stroke: "M .30 -.26 C .44 -.10 .44 .10 .30 .26 M .53 -.47 C .82 -.19 .82 .19 .53 .47",
             fill: "M -.76 -.16 C -.76 -.21 -.72 -.25 -.67 -.25 L -.473 -.25 C -.458 -.25 -.444 \
@@ -339,7 +348,7 @@ mod tests {
         for icon in [
             Play, Next, Prev, Shuffle, Refresh, Trash, Gear, Flame, LyricsBubble, Comment, Bell,
             House, Search, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Clock, Mic, Albums,
-            DownloadCircle, UploadCloud, Star, Speaker, Folder, Sparkles, Plus, Check, Repeat,
+            DownloadCircle, UploadCloud, Star, StarOutline, Speaker, Folder, Sparkles, Plus, Check, Repeat,
             RepeatOne, ThumbUp, ThumbUpFilled, SidebarLeft, WinClose, QueueList, PlaylistNote,
             Share, Phonetic, Ruby, MinimalMode, ExpandWindow,
         ] {

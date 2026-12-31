@@ -1912,8 +1912,27 @@ impl AppUi {
                     self.local_master_scroll_y = 0.0;
                     self.local_master_scroll_target_y = 0.0;
                     self.local_master_scroll_vel_y = 0.0;
+                    if tab == LocalMusicTab::Downloads {
+                        self.fetch_library_route(&PageRoute::LibDownloads);
+                        self.refresh_am_auto_add_pending_count_async();
+                    }
                     self.reveal_local_rows();
                 }
+            }
+            UiAction::OpenLocalMusicDownloadsTab => {
+                self.local_music_subtab = LocalMusicSubTab::Downloads;
+                self.local_more_menu_open = false;
+                self.local_lib_rev = self.local_lib_rev.wrapping_add(1);
+                if self.route != PageRoute::LocalMusic {
+                    self.navigate_to(PageRoute::LocalMusic);
+                }
+                self.local_music_subtab = LocalMusicSubTab::Downloads;
+                self.scroll_y = 0.0;
+                self.scroll_target_y = 0.0;
+                self.scroll_vel_y = 0.0;
+                self.fetch_library_route(&PageRoute::LibDownloads);
+                self.refresh_am_auto_add_pending_count_async();
+                self.reveal_local_rows();
             }
             UiAction::SelectLocalMasterGroup { tab, key } => {
                 self.local_more_menu_open = false;
@@ -1921,7 +1940,7 @@ impl AppUi {
                     LocalMusicTab::Artists => Some(&mut self.local_selected_artist_key),
                     LocalMusicTab::Albums => Some(&mut self.local_selected_album_key),
                     LocalMusicTab::Folders => Some(&mut self.local_selected_folder_key),
-                    LocalMusicTab::Default => None,
+                    LocalMusicTab::Default | LocalMusicTab::Downloads => None,
                 };
                 if let Some(s) = slot {
                     if s.as_deref() != Some(key.as_str()) {
@@ -2947,6 +2966,13 @@ impl AppUi {
             }
             UiAction::ToggleNetEaseTrackLike(tr) => {
                 self.toggle_netease_like_by_id(&tr.id);
+            }
+            UiAction::ToggleTrackFavorite(tr) => {
+                if self.is_netease_track(&tr.id, tr.kind.as_deref(), false) {
+                    self.toggle_netease_like_by_id(&tr.id);
+                } else {
+                    self.toggle_am_favorite_by_track(&tr);
+                }
             }
             UiAction::ToggleMainWindowVisibility => {
                 if self.wake_hwnd != 0 {
@@ -4329,11 +4355,7 @@ impl AppUi {
                 self.save_settings();
             }
             UiAction::OpenWhatsNewModal => {
-                self.open_whats_new_modal(PostUpdateSummary {
-                    version: APP_VERSION.to_string(),
-                    notes: updater::embedded_changelog_summary(APP_VERSION),
-                    installed_at: String::new(),
-                });
+                self.open_whats_new_history_modal();
             }
             UiAction::DismissWhatsNewModal => {
                 if let Some(wn) = self.whats_new_modal.take() {
@@ -4681,6 +4703,12 @@ impl AppUi {
             UiAction::TogglePlayerBarToggleGlow => {
                 self.settings.player_bar_toggle_glow = !self.settings.player_bar_toggle_glow;
                 self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleUseStarLikeIcon => {
+                self.settings.use_star_like_icon = !self.settings.use_star_like_icon;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -7047,6 +7075,7 @@ impl AppUi {
             UiAction::SetDolbyOutputMode(mode) => {
                 self.settings.web_am_dolby_speaker_mode = mode == 1;
                 self.settings.web_am_dolby_passthrough = mode == 2;
+                self.settings.web_am_dolby_headphone_spatial = mode == 3;
                 runtime_ctx::sync_dolby_output_mode(&self.settings);
                 crate::native_player::clear_dolby_status_now();
                 if self.wake_hwnd != 0 {
@@ -7055,6 +7084,7 @@ impl AppUi {
                 let message = match mode {
                     1 => "已切换为杜比扬声器模式（7.1.4），下一首起生效",
                     2 => "已切换为杜比直通（HDMI），下一首起生效",
+                    3 => "已切换为耳机空间音频直通（AirPods / Windows 空间音效），下一首起生效",
                     _ => "已切换为杜比双耳渲染，下一首起生效",
                 };
                 self.set_banner(message.to_string(), false);

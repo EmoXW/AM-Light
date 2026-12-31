@@ -1,27 +1,43 @@
-//! WASAPI exclusive output for Apple Music Web Dolby modes that do not fit the
-//! shared-mode stereo path:
+//! Output paths for Apple Music Web Dolby Atmos (`E-AC-3` / JOC):
 //!
-//! - Speaker mode: direct 7.1.4 PCM (12 channels, 48 kHz, 64 ms exclusive buffer).
-//! - Passthrough mode: raw E-AC-3 access units encapsulated in IEC 61937 bursts
-//!   over a 192 kHz / 16-bit / 2-channel Dolby Digital Plus link.
-//!
-//! All open failures are classified into clear user-facing messages (busy,
-//! exclusive not allowed, unsupported format/sample rate, lost device, ...).
+//! - Speaker mode: 3-tier fallback so capable devices always play:
+//!   1. WASAPI Exclusive multichannel PCM (`7.1.4` -> `7.1` -> `5.1`),
+//!   2. Windows Spatial Audio (`ISpatialAudioClient`) static bed (`7.1.4` -> `7.1` -> `5.1` -> stereo),
+//!   3. WASAPI Shared-mode output at the endpoint mix format (direct multichannel or 7.1.4->stereo fold-down).
+//! - HeadphoneSpatial mode (AirPods / Dolby Atmos for Headphones / Windows Sonic):
+//!   `ISpatialAudioClient` static bed pass-through, automatically falling back to built-in
+//!   OpenJOC KU100 HRIR binaural rendering when Windows Spatial Sound is disabled on the endpoint.
+//! - Passthrough mode: raw E-AC-3 access units encapsulated in IEC 61937 bursts over a
+//!   192 kHz / 16-bit / 2-channel link (both `WAVEFORMATEXTENSIBLE_IEC61937` and raw PCM fallback).
 
 use super::*;
 use crate::ogg_decoder::{BuiltinAudioReader, OggReadChunk};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use windows::core::{HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::{
+    AudioCategory_Media, AudioObjectType, AudioObjectType_BackLeft, AudioObjectType_BackRight,
+    AudioObjectType_FrontCenter, AudioObjectType_FrontLeft, AudioObjectType_FrontRight,
+    AudioObjectType_LowFrequency, AudioObjectType_SideLeft, AudioObjectType_SideRight,
+    AudioObjectType_TopBackLeft, AudioObjectType_TopBackRight, AudioObjectType_TopFrontLeft,
+    AudioObjectType_TopFrontRight, ISpatialAudioClient, ISpatialAudioObject,
+    ISpatialAudioObjectRenderStream, SpatialAudioObjectRenderStreamActivationParams,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
-    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT,
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioRenderClient,
+    AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, IAudioRenderClient,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE_0,
 };
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
+use windows::Win32::System::Com::BLOB;
 use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::System::Variant::VT_BLOB;
 
 const HNS_PER_MS: i64 = 10_000;
 const SPEAKER_MASK_7_1_4: u32 = 0x2D63F;
+const SPEAKER_MASK_7_1: u32 = 0x63F;
+const SPEAKER_MASK_5_1: u32 = 0x3F;
 const SPEAKER_SAMPLE_RATE: u32 = 48_000;
 const SPEAKER_CHANNELS: usize = 12;
 const SPEAKER_BUFFER_MS: u32 = 64;
@@ -29,17 +45,20 @@ const PASSTHROUGH_RATE: u32 = 192_000;
 const PASSTHROUGH_CHANNELS: usize = 2;
 const PASSTHROUGH_BURST_FRAMES: u32 = 6144; // 32 ms at 192 kHz = one 1536-sample E-AC-3 AU
 const PASSTHROUGH_BURST_BYTES: usize = 24_576;
-const PASSTHROUGH_BUFFER_MS: u32 = 64; // exactly two 32 ms bursts
+const PASSTHROUGH_BUFFER_MS: u32 = 64; // two 32 ms bursts
 const PCM_SUBTYPE: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const SUBTYPE_DD_PLUS: GUID = GUID::from_u128(0x0000000a_0cea_0010_8000_00aa00389b71);
 const SUBTYPE_DD_PLUS_ATMOS: GUID = GUID::from_u128(0x0000010a_0cea_0010_8000_00aa00389b71);
 const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-const E_INVALIDARG_HR: HRESULT = HRESULT(0x8007_0057_u32 as i32);
+const WAVE_FORMAT_PCM_TAG: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+const MAX_ALIGNMENT_RETRIES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DolbyExclusiveKind {
     Speaker,
     Passthrough,
+    HeadphoneSpatial,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,35 +68,156 @@ struct DeviceFormat {
     is_float: bool,
 }
 
+enum SpeakerTier {
+    Exclusive,
+    Shared,
+}
+
 struct DolbySink {
     device_id: String,
     client: IAudioClient,
     render: IAudioRenderClient,
-    clock: (IAudioClock, u64),
-    event: EventHandleGuard,
+    clock: Option<(IAudioClock, u64)>,
+    event: Option<EventHandleGuard>,
     buf_frames: u32,
     bytes_per_frame: usize,
     format: DeviceFormat,
     link_rate: u32,
     out_channels: usize,
+    tier: SpeakerTier,
+    _viz_lease: Option<audio_viz::SyntheticModeLease>,
 }
 
 impl DolbySink {
     unsafe fn played_frames(&self) -> u64 {
+        let Some((ref clk, freq)) = self.clock else {
+            return 0;
+        };
         let mut pos = 0u64;
-        if self.clock.0.GetPosition(&mut pos, None).is_err() {
+        if clk.GetPosition(&mut pos, None).is_err() || freq == 0 {
             return 0;
         }
-        pos
+        // `IAudioClock::GetPosition` ticks at `freq` (usually frames/sec in exclusive mode,
+        // bytes/sec in shared mode); normalize to frames at `link_rate`.
+        let sec = pos as f64 / freq as f64;
+        (sec * self.link_rate.max(1) as f64).round() as u64
     }
 
     unsafe fn played_sec(&self) -> f64 {
-        self.played_frames() as f64 / self.link_rate.max(1) as f64
+        let Some((ref clk, freq)) = self.clock else {
+            return 0.0;
+        };
+        let mut pos = 0u64;
+        if clk.GetPosition(&mut pos, None).is_err() || freq == 0 {
+            return 0.0;
+        }
+        pos as f64 / freq as f64
+    }
+
+    fn wait_for_tick(&self, timeout_ms: u32) {
+        if let Some(ref ev) = self.event {
+            unsafe {
+                let _ = WaitForSingleObject(ev.handle, timeout_ms);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+/// Static bed mapping between canonical OpenJOC 7.1.4 channel indices and Windows `AudioObjectType`.
+const SPATIAL_BED_7_1_4: [(usize, AudioObjectType); 12] = [
+    (0, AudioObjectType_FrontLeft),
+    (1, AudioObjectType_FrontRight),
+    (2, AudioObjectType_FrontCenter),
+    (3, AudioObjectType_LowFrequency),
+    (4, AudioObjectType_BackLeft),
+    (5, AudioObjectType_BackRight),
+    (6, AudioObjectType_SideLeft),
+    (7, AudioObjectType_SideRight),
+    (8, AudioObjectType_TopFrontLeft),
+    (9, AudioObjectType_TopFrontRight),
+    (10, AudioObjectType_TopBackLeft),
+    (11, AudioObjectType_TopBackRight),
+];
+
+struct SpatialAudioSink {
+    device_id: String,
+    stream: ISpatialAudioObjectRenderStream,
+    objects: Vec<(usize, ISpatialAudioObject)>,
+    event: EventHandleGuard,
+    bed_label: &'static str,
+    frames_submitted: u64,
+    _viz_lease: Option<audio_viz::SyntheticModeLease>,
+}
+
+/// Lightweight visualizer feed for multichannel / spatial Dolby playback (exclusive & spatial paths
+/// cannot rely on loopback capture once the synthetic lease is held).
+struct DolbyVizFeed {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<[f32; 2]>>>,
+    lease: Option<audio_viz::SyntheticModeLease>,
+}
+
+impl DolbyVizFeed {
+    fn new(sr: u32, bits: u16) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<[f32; 2]>>(16);
+        let spawned = thread::Builder::new()
+            .name("am-dolby-viz".to_string())
+            .spawn(move || {
+                let mut reset = true;
+                while let Ok(batch) = rx.recv() {
+                    audio_viz::push_playback_audio_batch("Dolby Atmos", sr, bits, &batch, reset);
+                    reset = false;
+                }
+            })
+            .is_ok();
+        Self {
+            tx: spawned.then_some(tx),
+            lease: None,
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if self.tx.is_none() {
+            return;
+        }
+        if active && self.lease.is_none() {
+            self.lease = Some(audio_viz::acquire_synthetic_mode_lease());
+        } else if !active {
+            self.lease = None;
+        }
+    }
+
+    fn push_12ch(&self, samples: &[f32]) {
+        let (Some(tx), true) = (&self.tx, self.lease.is_some()) else {
+            return;
+        };
+        if samples.is_empty() || !audio_viz::is_viz_subscribed() {
+            return;
+        }
+        const Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        let batch: Vec<[f32; 2]> = samples
+            .chunks_exact(SPEAKER_CHANNELS)
+            .map(|f| {
+                let c = Q * f[2];
+                let lfe = 0.5 * f[3];
+                let l = (f[0] + c + lfe + Q * (f[4] + f[6]) + 0.5 * (f[8] + f[10])).clamp(-1.0, 1.0);
+                let r = (f[1] + c + lfe + Q * (f[5] + f[7]) + 0.5 * (f[9] + f[11])).clamp(-1.0, 1.0);
+                [l, r]
+            })
+            .collect();
+        let _ = tx.try_send(batch);
     }
 }
 
 fn hns(ms: u32) -> i64 {
     i64::from(ms) * HNS_PER_MS
+}
+
+/// Exact integer half-divisor rounding from frame count to 100-ns reference time.
+fn aligned_period_hns(frames: u32, link_rate: u32) -> i64 {
+    let rate = u64::from(link_rate.max(1));
+    ((10_000_000u64 * u64::from(frames) + rate / 2) / rate) as i64
 }
 
 fn over(stop: &AtomicBool, gen: u64) -> bool {
@@ -88,43 +228,54 @@ fn device_error(text: String) -> WorkerError {
     WorkerError::device(text)
 }
 
+fn acquire_exclusive_viz_lease() -> audio_viz::SyntheticModeLease {
+    let was_active = audio_viz::is_synthetic_mode_active();
+    let lease = audio_viz::acquire_synthetic_mode_lease();
+    if !was_active {
+        thread::sleep(Duration::from_millis(25));
+    }
+    lease
+}
+
 fn format_unsupported_text(kind: DolbyExclusiveKind, required: &str) -> String {
     let zh = match kind {
-        DolbyExclusiveKind::Speaker => {
-            format!("扬声器模式输出失败：当前输出设备不支持 {required} 独占播放。请确认已在 Windows 声音设置中将该设备配置为 7.1.4 扬声器，并允许独占控制。")
+        DolbyExclusiveKind::Speaker | DolbyExclusiveKind::HeadphoneSpatial => {
+            format!("扬声器模式输出失败：当前输出设备不支持 {required}。")
         }
         DolbyExclusiveKind::Passthrough => {
-            format!("杜比直通输出失败：当前输出设备不支持 {required} 独占播放。请确认通过 HDMI/DisplayPort 连接支持 Dolby Digital Plus / Atmos 的解码器，并允许独占控制。")
+            format!("杜比直通输出失败：当前输出设备不支持 {required} 独占播放。请确认通过 HDMI/eARC/DisplayPort 连接支持 Dolby Digital Plus / Atmos 的解码器，并允许独占控制。")
         }
     };
     let other = match kind {
-        DolbyExclusiveKind::Speaker => [
-            format!("揚聲器模式輸出失敗：目前輸出裝置不支援 {required} 獨佔播放。請確認已在 Windows 音效設定中將該裝置設定為 7.1.4 揚聲器，並允許獨佔控制。"),
-            format!("Speaker mode failed: this output device does not support {required} in exclusive mode. Configure it as 7.1.4 speakers in Windows Sound settings and allow exclusive control."),
-            format!("スピーカーモード出力エラー：この出力デバイスは {required} の排他再生に対応していません。Windows のサウンド設定で 7.1.4 スピーカーに設定し、排他制御を許可してください。"),
-            format!("스피커 모드 출력 실패: 이 출력 장치는 {required} 단독 재생을 지원하지 않습니다. Windows 소리 설정에서 7.1.4 스피커로 구성하고 단독 제어를 허용하십시오."),
+        DolbyExclusiveKind::Speaker | DolbyExclusiveKind::HeadphoneSpatial => [
+            format!("揚聲器模式輸出失敗：目前輸出裝置不支援 {required}。"),
+            format!("Speaker mode failed: this output device does not support {required}."),
+            format!("スピーカーモード出力エラー：この出力デバイスは {required} に対応していません。"),
+            format!("스피커 모드 출력 실패: 이 출력 장치는 {required}을(를) 지원하지 않습니다."),
         ],
         DolbyExclusiveKind::Passthrough => [
-            format!("杜比直通輸出失敗：目前輸出裝置不支援 {required} 獨佔播放。請確認透過 HDMI/DisplayPort 連接支援 Dolby Digital Plus / Atmos 的解碼器，並允許獨佔控制。"),
-            format!("Dolby passthrough failed: this output device does not support {required} in exclusive mode. Connect a Dolby Digital Plus / Atmos receiver over HDMI/DisplayPort and allow exclusive control."),
-            format!("Dolby パススルー出力エラー：この出力デバイスは {required} の排他再生に対応していません。HDMI/DisplayPort で Dolby Digital Plus / Atmos 対応レシーバーを接続し、排他制御を許可してください。"),
-            format!("Dolby 패스스루 출력 실패: 이 출력 장치는 {required} 단독 재생을 지원하지 않습니다. HDMI/DisplayPort로 Dolby Digital Plus / Atmos 리시버를 연결하고 단독 제어를 허용하십시오."),
+            format!("杜比直通輸出失敗：目前輸出裝置不支援 {required} 獨佔播放。請確認透過 HDMI/eARC/DisplayPort 連接支援 Dolby Digital Plus / Atmos 的解碼器，並允許獨佔控制。"),
+            format!("Dolby passthrough failed: this output device does not support {required} in exclusive mode. Connect a Dolby Digital Plus / Atmos receiver over HDMI/eARC/DisplayPort and allow exclusive control."),
+            format!("Dolby パススルー出力エラー：この出力デバイスは {required} の排他再生に対応していません。HDMI/eARC/DisplayPort で Dolby Digital Plus / Atmos 対応レシーバーを接続し、排他制御を許可してください。"),
+            format!("Dolby 패스스루 출력 실패: 이 출력 장치는 {required} 단독 재생을 지원하지 않습니다. HDMI/eARC/DisplayPort로 Dolby Digital Plus / Atmos 리시버를 연결하고 단독 제어를 허용하십시오."),
         ],
     };
-    super::bitperfect::l10n(&zh, [
-        other[0].as_str(),
-        other[1].as_str(),
-        other[2].as_str(),
-        other[3].as_str(),
-    ])
+    super::bitperfect::l10n(
+        &zh,
+        [
+            other[0].as_str(),
+            other[1].as_str(),
+            other[2].as_str(),
+            other[3].as_str(),
+        ],
+    )
 }
 
 fn unsupported_text(kind: DolbyExclusiveKind) -> String {
     match kind {
-        DolbyExclusiveKind::Speaker => format_unsupported_text(
-            kind,
-            "7.1.4 / 7.1 扬声器 PCM（48 kHz / 12 或 8 声道）",
-        ),
+        DolbyExclusiveKind::Speaker | DolbyExclusiveKind::HeadphoneSpatial => {
+            format_unsupported_text(kind, "7.1.4 / 7.1 / 5.1 或共享立体声输出")
+        }
         DolbyExclusiveKind::Passthrough => format_unsupported_text(
             kind,
             "Dolby Digital Plus IEC 61937 直通（192 kHz / 16-bit / 2 声道）",
@@ -132,34 +283,31 @@ fn unsupported_text(kind: DolbyExclusiveKind) -> String {
     }
 }
 
-fn classify_open_error(_kind: DolbyExclusiveKind, hr: HRESULT, fallback: &str) -> String {
+fn classify_open_error(hr: HRESULT, fallback: &str) -> String {
     if hr == AUDCLNT_E_DEVICE_IN_USE {
         super::bitperfect::msg_device_busy()
     } else if hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
         super::bitperfect::msg_exclusive_not_allowed()
     } else {
-        super::bitperfect::describe_hresult(
-            hr,
-            fallback,
-            [
-                fallback,
-                fallback,
-                fallback,
-                fallback,
-            ],
-        )
+        super::bitperfect::describe_hresult(hr, fallback, [fallback, fallback, fallback, fallback])
     }
 }
 
-fn speaker_wave_format(channels: usize, fmt: DeviceFormat) -> WAVEFORMATEXTENSIBLE {
+fn speaker_wave_format(channels: usize, fmt: DeviceFormat, mask_override: Option<u32>) -> WAVEFORMATEXTENSIBLE {
     let block_align = (channels * fmt.container_bytes) as u16;
-    let mask = if channels == 12 { SPEAKER_MASK_7_1_4 } else { 0x63F };
+    let mask = mask_override.unwrap_or(match channels {
+        12 => SPEAKER_MASK_7_1_4,
+        8 => SPEAKER_MASK_7_1,
+        6 => SPEAKER_MASK_5_1,
+        2 => 0x3,
+        _ => 0,
+    });
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: super::WAVE_FORMAT_EXTENSIBLE_TAG as u16,
             nChannels: channels as u16,
             nSamplesPerSec: SPEAKER_SAMPLE_RATE,
-            nAvgBytesPerSec: SPEAKER_SAMPLE_RATE * block_align as u32,
+            nAvgBytesPerSec: SPEAKER_SAMPLE_RATE * u32::from(block_align),
             nBlockAlign: block_align,
             wBitsPerSample: (fmt.container_bytes * 8) as u16,
             cbSize: 22,
@@ -185,7 +333,7 @@ struct WfxIec61937 {
     dw_average_bytes_per_sec: u32,
 }
 
-fn passthrough_wave_format(atmos_guid: bool, encoded_channels: u32) -> WfxIec61937 {
+fn passthrough_wave_format(atmos_guid: bool, encoded_channels: u32, channel_mask: u32) -> WfxIec61937 {
     let block_align = (PASSTHROUGH_CHANNELS * 2) as u16;
     WfxIec61937 {
         format_ext: WAVEFORMATEXTENSIBLE {
@@ -193,7 +341,7 @@ fn passthrough_wave_format(atmos_guid: bool, encoded_channels: u32) -> WfxIec619
                 wFormatTag: super::WAVE_FORMAT_EXTENSIBLE_TAG as u16,
                 nChannels: PASSTHROUGH_CHANNELS as u16,
                 nSamplesPerSec: PASSTHROUGH_RATE,
-                nAvgBytesPerSec: PASSTHROUGH_RATE * block_align as u32,
+                nAvgBytesPerSec: PASSTHROUGH_RATE * u32::from(block_align),
                 nBlockAlign: block_align,
                 wBitsPerSample: 16,
                 cbSize: 34,
@@ -201,7 +349,7 @@ fn passthrough_wave_format(atmos_guid: bool, encoded_channels: u32) -> WfxIec619
             Samples: WAVEFORMATEXTENSIBLE_0 {
                 wValidBitsPerSample: 16,
             },
-            dwChannelMask: 0x3F, // KSAUDIO_SPEAKER_5POINT1
+            dwChannelMask: channel_mask,
             SubFormat: if atmos_guid {
                 SUBTYPE_DD_PLUS_ATMOS
             } else {
@@ -214,88 +362,383 @@ fn passthrough_wave_format(atmos_guid: bool, encoded_channels: u32) -> WfxIec619
     }
 }
 
-unsafe fn try_open_client(
+fn passthrough_legacy_pcm_format() -> WAVEFORMATEX {
+    let block_align = (PASSTHROUGH_CHANNELS * 2) as u16;
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM_TAG,
+        nChannels: PASSTHROUGH_CHANNELS as u16,
+        nSamplesPerSec: PASSTHROUGH_RATE,
+        nAvgBytesPerSec: PASSTHROUGH_RATE * u32::from(block_align),
+        nBlockAlign: block_align,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    }
+}
+
+fn candidate_periods_hns(default_period: i64, min_period: i64, preferred_ms: u32) -> Vec<i64> {
+    let mut out = Vec::with_capacity(5);
+    let mut push_unique = |v: i64| {
+        if v > 0 && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push_unique(default_period.max(min_period));
+    push_unique(min_period);
+    push_unique(hns(20));
+    push_unique(hns(32));
+    push_unique(hns(preferred_ms));
+    out
+}
+
+/// Relaxed exclusive-client opener:
+/// - Never aborts solely because `IsFormatSupported` reports `S_FALSE` / unsupported / `E_INVALIDARG`.
+/// - Only aborts immediately on `AUDCLNT_E_DEVICE_IN_USE` or `AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED`.
+/// - Tries event-driven mode across multiple periods with exact alignment retries, then falls back
+///   to timer-driven exclusive mode (`flags = AUDCLNT_STREAMFLAGS_NOPERSIST`, `hnsPeriodicity = 0`).
+unsafe fn try_open_exclusive_client(
     dev: &IMMDevice,
     wfx: *const WAVEFORMATEX,
     link_rate: u32,
-    buffer_ms: u32,
-    bytes_per_frame: usize,
-) -> Result<(IAudioClient, u32), (bool, String)> {
+    preferred_buffer_ms: u32,
+    gen: u64,
+) -> Result<(IAudioClient, u32, Option<EventHandleGuard>), (bool, String)> {
     let client: IAudioClient = dev
         .Activate(CLSCTX_ALL, None)
-        .map_err(|e| (e.code() == AUDCLNT_E_DEVICE_IN_USE, classify_open_error(DolbyExclusiveKind::Speaker, e.code(), "激活输出设备失败")))?;
+        .map_err(|e| (e.code() == AUDCLNT_E_DEVICE_IN_USE, classify_open_error(e.code(), "激活输出设备失败")))?;
+
+    // Fast policy/busy probe only; ignore format complaints so drivers with quirks still reach `Initialize`.
     let supported = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, wfx, None);
-    if supported.0 > 0 {
-        return Err((false, String::new()));
+    if supported == AUDCLNT_E_DEVICE_IN_USE {
+        return Err((true, super::bitperfect::msg_device_busy()));
     }
-    if supported != HRESULT(0) {
-        return Err((
-            supported == AUDCLNT_E_DEVICE_IN_USE,
-            if supported == AUDCLNT_E_UNSUPPORTED_FORMAT || supported == E_INVALIDARG_HR {
-                String::new()
-            } else {
-                classify_open_error(DolbyExclusiveKind::Speaker, supported, "输出设备不支持该独占格式")
-            },
-        ));
+    if supported == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED {
+        return Err((false, super::bitperfect::msg_exclusive_not_allowed()));
     }
-    let period_hns = hns(buffer_ms);
-    let mut result = client.Initialize(
-        AUDCLNT_SHAREMODE_EXCLUSIVE,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        period_hns,
-        period_hns,
-        wfx,
-        None,
-    );
-    if let Err(e) = result {
-        if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
-            let frames = client.GetBufferSize().unwrap_or(0);
-            if frames > 0 {
-                let aligned_hns = ((10_000_000u64 * frames as u64) / link_rate.max(1) as u64 + 500) as i64;
-                let client: IAudioClient = dev
-                    .Activate(CLSCTX_ALL, None)
-                    .map_err(|e2| (false, classify_open_error(DolbyExclusiveKind::Speaker, e2.code(), "激活输出设备失败")))?;
-                result = client.Initialize(
-                    AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    aligned_hns,
-                    aligned_hns,
-                    wfx,
-                    None,
-                );
-                let buf = client.GetBufferSize().map_err(|e2| {
-                    (false, classify_open_error(DolbyExclusiveKind::Speaker, e2.code(), "读取对齐缓冲区失败"))
-                })?;
-                result.map_err(|e2| {
-                    if e2.code() == AUDCLNT_E_UNSUPPORTED_FORMAT || e2.code() == E_INVALIDARG_HR {
-                        (false, String::new())
-                    } else {
-                        (
-                            e2.code() == AUDCLNT_E_DEVICE_IN_USE,
-                            classify_open_error(
-                                DolbyExclusiveKind::Speaker,
-                                e2.code(),
-                                "独占模式初始化失败",
-                            ),
-                        )
+
+    let mut default_period = 0i64;
+    let mut min_period = 0i64;
+    let _ = client.GetDevicePeriod(Some(&mut default_period), Some(&mut min_period));
+    let periods = candidate_periods_hns(default_period, min_period, preferred_buffer_ms);
+    let mut last_msg = String::new();
+
+    // 1. Event-driven exclusive mode (with up to 3 exact-rounded alignment retries).
+    for base_period in periods {
+        let mut period = base_period;
+        for attempt in 0..=MAX_ALIGNMENT_RETRIES {
+            let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+                Ok(c) => c,
+                Err(e) => {
+                    return Err((
+                        e.code() == AUDCLNT_E_DEVICE_IN_USE,
+                        classify_open_error(e.code(), "激活输出设备失败"),
+                    ));
+                }
+            };
+            match client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                period,
+                period,
+                wfx,
+                None,
+            ) {
+                Ok(()) => {
+                    if let Ok(handle) = CreateEventW(None, false, false, PCWSTR::null()) {
+                        let ev = EventHandleGuard { handle };
+                        if client.SetEventHandle(ev.handle).is_ok() {
+                            if let Ok(buf) = client.GetBufferSize() {
+                                if buf > 0 {
+                                    let _ = super::register_player_wake_event_for_gen(
+                                        gen,
+                                        ev.handle.0 as usize,
+                                    );
+                                    return Ok((client, buf, Some(ev)));
+                                }
+                            }
+                        }
                     }
-                })?;
-                let _ = bytes_per_frame;
-                return Ok((client, buf));
+                    break;
+                }
+                Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                    let frames = client.GetBufferSize().unwrap_or(0);
+                    if frames == 0 || attempt >= MAX_ALIGNMENT_RETRIES {
+                        break;
+                    }
+                    period = aligned_period_hns(frames, link_rate);
+                }
+                Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => {
+                    return Err((true, super::bitperfect::msg_device_busy()));
+                }
+                Err(e) if e.code() == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => {
+                    return Err((false, super::bitperfect::msg_exclusive_not_allowed()));
+                }
+                Err(e) => {
+                    if e.code() != windows::core::HRESULT(0x8889_0008_u32 as i32)
+                        && e.code() != windows::core::HRESULT(0x8007_0057_u32 as i32)
+                    {
+                        last_msg = classify_open_error(e.code(), "独占模式初始化失败");
+                    }
+                    break;
+                }
             }
         }
-        if e.code() == AUDCLNT_E_UNSUPPORTED_FORMAT || e.code() == E_INVALIDARG_HR {
-            return Err((false, String::new()));
-        }
-        return Err((
-            e.code() == AUDCLNT_E_DEVICE_IN_USE,
-            classify_open_error(DolbyExclusiveKind::Speaker, e.code(), "独占模式初始化失败"),
-        ));
     }
-    let buf = client
+
+    // 2. Timer-driven exclusive fallback (`hnsPeriodicity = 0`).
+    for buf_ms in [preferred_buffer_ms, 40u32, 32u32] {
+        let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+            Ok(c) => c,
+            Err(e) => {
+                return Err((
+                    e.code() == AUDCLNT_E_DEVICE_IN_USE,
+                    classify_open_error(e.code(), "激活输出设备失败"),
+                ));
+            }
+        };
+        match client.Initialize(
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            AUDCLNT_STREAMFLAGS_NOPERSIST,
+            hns(buf_ms),
+            0,
+            wfx,
+            None,
+        ) {
+            Ok(()) => {
+                if let Ok(buf) = client.GetBufferSize() {
+                    if buf > 0 {
+                        return Ok((client, buf, None));
+                    }
+                }
+            }
+            Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => {
+                return Err((true, super::bitperfect::msg_device_busy()));
+            }
+            Err(e) if e.code() == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => {
+                return Err((false, super::bitperfect::msg_exclusive_not_allowed()));
+            }
+            Err(e) => {
+                if e.code() != windows::core::HRESULT(0x8889_0008_u32 as i32)
+                    && e.code() != windows::core::HRESULT(0x8007_0057_u32 as i32)
+                {
+                    last_msg = classify_open_error(e.code(), "独占模式初始化失败");
+                }
+            }
+        }
+    }
+
+    Err((false, last_msg))
+}
+
+/// Opens a WASAPI shared-mode fallback sink for Speaker mode so audio always plays even when
+/// exclusive multichannel is disallowed or unavailable on the endpoint.
+unsafe fn open_shared_speaker_sink(
+    dev: &IMMDevice,
+    device_id: String,
+    gen: u64,
+) -> Result<DolbySink, String> {
+    let client: IAudioClient = dev
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| classify_open_error(e.code(), "激活共享输出设备失败"))?;
+    let wfx_ptr = client
+        .GetMixFormat()
+        .map_err(|e| classify_open_error(e.code(), "读取共享混合格式失败"))?;
+    struct WfxGuard(*mut WAVEFORMATEX);
+    impl Drop for WfxGuard {
+        fn drop(&mut self) {
+            unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
+        }
+    }
+    let _wfx_g = WfxGuard(wfx_ptr);
+    let wfx = std::ptr::read_unaligned(wfx_ptr);
+    let mix_sr = wfx.nSamplesPerSec.max(8000);
+    let mix_ch = usize::from(wfx.nChannels.max(1));
+    let is_float = if u32::from(wfx.wFormatTag) == u32::from(WAVE_FORMAT_IEEE_FLOAT_TAG) {
+        true
+    } else if u32::from(wfx.wFormatTag) == super::WAVE_FORMAT_EXTENSIBLE_TAG {
+        let ext = std::ptr::read_unaligned(wfx_ptr as *const WAVEFORMATEXTENSIBLE);
+        let sf = ext.SubFormat;
+        sf == FLOAT_SUBTYPE
+    } else {
+        false
+    };
+    let container_bytes = usize::from((wfx.wBitsPerSample / 8).max(2));
+    let fmt = DeviceFormat {
+        container_bytes,
+        valid_bits: wfx.wBitsPerSample,
+        is_float,
+    };
+
+    let ev_opt = CreateEventW(None, false, false, PCWSTR::null())
+        .ok()
+        .map(|handle| EventHandleGuard { handle });
+    let mut attached_ev = None;
+    let init_client = if let Some(ev) = ev_opt {
+        if client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                hns(100),
+                0,
+                wfx_ptr,
+                None,
+            )
+            .is_ok()
+            && client.SetEventHandle(ev.handle).is_ok()
+        {
+            let _ = super::register_player_wake_event_for_gen(gen, ev.handle.0 as usize);
+            attached_ev = Some(ev);
+            client
+        } else {
+            let c2: IAudioClient = dev
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| classify_open_error(e.code(), "激活共享输出设备失败"))?;
+            c2.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns(100), 0, wfx_ptr, None)
+                .map_err(|e| classify_open_error(e.code(), "初始化共享输出失败"))?;
+            c2
+        }
+    } else {
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns(100), 0, wfx_ptr, None)
+            .map_err(|e| classify_open_error(e.code(), "初始化共享输出失败"))?;
+        client
+    };
+
+    let buf_frames = init_client
         .GetBufferSize()
-        .map_err(|e| (false, classify_open_error(DolbyExclusiveKind::Speaker, e.code(), "读取设备缓冲区大小失败")))?;
-    Ok((client, buf))
+        .map_err(|e| classify_open_error(e.code(), "读取共享缓冲区失败"))?;
+    let render: IAudioRenderClient = init_client
+        .GetService()
+        .map_err(|e| classify_open_error(e.code(), "获取共享渲染接口失败"))?;
+    let clock = init_client.GetService::<IAudioClock>().ok().and_then(|clk| {
+        clk.GetFrequency()
+            .ok()
+            .filter(|&f| f > 0)
+            .map(|freq| (clk, freq))
+    });
+    Ok(DolbySink {
+        device_id,
+        client: init_client,
+        render,
+        clock,
+        event: attached_ev,
+        buf_frames,
+        bytes_per_frame: mix_ch * container_bytes,
+        format: fmt,
+        link_rate: mix_sr,
+        out_channels: mix_ch,
+        tier: SpeakerTier::Shared,
+        _viz_lease: None,
+    })
+}
+
+/// Attempts to open a Windows Spatial Audio (`ISpatialAudioClient`) static bed stream on `dev`.
+/// Works with Dolby Atmos for Headphones, Dolby Atmos for Home Theater, DTS Headphone:X,
+/// Windows Sonic, and Bluetooth spatial endpoints (e.g. AirPods with Windows Spatial Sound on).
+unsafe fn try_open_spatial_sink(dev: &IMMDevice, gen: u64) -> Result<SpatialAudioSink, String> {
+    let device_id = super::read_immdevice_id(dev);
+    let sa_client: ISpatialAudioClient = dev
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("ISpatialAudioClient 不可用: {e}"))?;
+
+    let native_mask = sa_client
+        .GetNativeStaticObjectTypeMask()
+        .map_err(|e| format!("读取空间静态声道掩码失败: {e}"))?;
+
+    let mask_7_1_4 = AudioObjectType(
+        SPATIAL_BED_7_1_4
+            .iter()
+            .fold(0i32, |acc, &(_, ty)| acc | ty.0),
+    );
+    let mask_7_1 = AudioObjectType(
+        SPATIAL_BED_7_1_4[..8]
+            .iter()
+            .fold(0i32, |acc, &(_, ty)| acc | ty.0),
+    );
+    let mask_5_1 = AudioObjectType(
+        SPATIAL_BED_7_1_4[..6]
+            .iter()
+            .fold(0i32, |acc, &(_, ty)| acc | ty.0),
+    );
+    let mask_stereo = AudioObjectType(AudioObjectType_FrontLeft.0 | AudioObjectType_FrontRight.0);
+
+    let (bed_mask, bed_label, bed_count) = if native_mask.contains(mask_7_1_4) {
+        (mask_7_1_4, "7.1.4", 12usize)
+    } else if native_mask.contains(mask_7_1) {
+        (mask_7_1, "7.1", 8usize)
+    } else if native_mask.contains(mask_5_1) {
+        (mask_5_1, "5.1", 6usize)
+    } else if native_mask.contains(mask_stereo) {
+        (mask_stereo, "立体声", 2usize)
+    } else {
+        return Err("当前输出设备未暴露可用的 Windows 空间声道床".to_string());
+    };
+
+    let obj_fmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+        nChannels: 1,
+        nSamplesPerSec: SPEAKER_SAMPLE_RATE,
+        nAvgBytesPerSec: SPEAKER_SAMPLE_RATE * 4,
+        nBlockAlign: 4,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+    sa_client
+        .IsAudioObjectFormatSupported(&obj_fmt)
+        .map_err(|e| format!("空间音频不支持 48 kHz 浮点对象格式: {e}"))?;
+
+    let handle = CreateEventW(None, false, false, PCWSTR::null())
+        .map_err(|e| format!("创建空间音频事件失败: {e}"))?;
+    let event = EventHandleGuard { handle };
+    let _ = super::register_player_wake_event_for_gen(gen, event.handle.0 as usize);
+
+    let mut params = SpatialAudioObjectRenderStreamActivationParams {
+        ObjectFormat: &obj_fmt,
+        StaticObjectTypeMask: bed_mask,
+        MinDynamicObjectCount: 0,
+        MaxDynamicObjectCount: 0,
+        Category: AudioCategory_Media,
+        EventHandle: event.handle,
+        NotifyObject: core::mem::ManuallyDrop::new(None),
+    };
+    let pv = PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: core::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: core::mem::size_of::<SpatialAudioObjectRenderStreamActivationParams>()
+                            as u32,
+                        pBlobData: (&mut params as *mut SpatialAudioObjectRenderStreamActivationParams)
+                            as *mut u8,
+                    },
+                },
+            }),
+        },
+    };
+    let stream: ISpatialAudioObjectRenderStream = sa_client
+        .ActivateSpatialAudioStream(&pv)
+        .map_err(|e| format!("激活空间音频流失败: {e}"))?;
+
+    let mut objects = Vec::with_capacity(bed_count);
+    for &(ch_idx, obj_type) in &SPATIAL_BED_7_1_4[..bed_count] {
+        let obj: ISpatialAudioObject = stream
+            .ActivateSpatialAudioObject(obj_type)
+            .map_err(|e| format!("激活空间声道对象失败 ({ch_idx}): {e}"))?;
+        objects.push((ch_idx, obj));
+    }
+
+    Ok(SpatialAudioSink {
+        device_id,
+        stream,
+        objects,
+        event,
+        bed_label,
+        frames_submitted: 0,
+        _viz_lease: None,
+    })
 }
 
 unsafe fn open_dolby_sink(
@@ -307,20 +750,17 @@ unsafe fn open_dolby_sink(
     let dev = super::pick_output_endpoint(enumerator, super::chosen_output_id().as_deref())
         .map_err(|e| device_error(format!("无法选择输出设备：{e}")))?;
     let device_id = super::read_immdevice_id(&dev);
+    let viz_lease = acquire_exclusive_viz_lease();
     let started = Instant::now();
     let mut speaker_channels = SPEAKER_CHANNELS;
-    let (client, buf_frames, format, link_rate) = loop {
+    let (client, buf_frames, ev_opt, format, link_rate) = loop {
         let mut busy = false;
         let mut last_open_error: Option<String> = None;
-        let mut chosen: Option<(IAudioClient, u32, DeviceFormat, u32)> = None;
+        let mut chosen: Option<(IAudioClient, u32, Option<EventHandleGuard>, DeviceFormat, u32)> =
+            None;
         match kind {
             DolbyExclusiveKind::Speaker => {
                 let formats = [
-                    DeviceFormat {
-                        container_bytes: 3,
-                        valid_bits: 24,
-                        is_float: false,
-                    },
                     DeviceFormat {
                         container_bytes: 4,
                         valid_bits: 32,
@@ -328,23 +768,32 @@ unsafe fn open_dolby_sink(
                     },
                     DeviceFormat {
                         container_bytes: 4,
+                        valid_bits: 24,
+                        is_float: false,
+                    },
+                    DeviceFormat {
+                        container_bytes: 4,
                         valid_bits: 32,
                         is_float: false,
                     },
+                    DeviceFormat {
+                        container_bytes: 3,
+                        valid_bits: 24,
+                        is_float: false,
+                    },
+                    DeviceFormat {
+                        container_bytes: 2,
+                        valid_bits: 16,
+                        is_float: false,
+                    },
                 ];
-                'layout: for channels in [12usize, 8usize] {
+                'layout: for channels in [12usize, 8usize, 6usize] {
                     for fmt in formats {
-                        let wfx = speaker_wave_format(channels, fmt);
+                        let wfx = speaker_wave_format(channels, fmt, None);
                         let ptr = &wfx as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX;
-                        match try_open_client(
-                            &dev,
-                            ptr,
-                            SPEAKER_SAMPLE_RATE,
-                            SPEAKER_BUFFER_MS,
-                            channels * fmt.container_bytes,
-                        ) {
-                            Ok((client, buf)) => {
-                                chosen = Some((client, buf, fmt, SPEAKER_SAMPLE_RATE));
+                        match try_open_exclusive_client(&dev, ptr, SPEAKER_SAMPLE_RATE, SPEAKER_BUFFER_MS, gen) {
+                            Ok((client, buf, ev)) => {
+                                chosen = Some((client, buf, ev, fmt, SPEAKER_SAMPLE_RATE));
                                 speaker_channels = channels;
                                 break 'layout;
                             }
@@ -362,40 +811,77 @@ unsafe fn open_dolby_sink(
                 }
             }
             DolbyExclusiveKind::Passthrough => {
-                let candidates = [
-                    (false, 8u32),
-                    (false, 6u32),
-                    (true, 8u32),
-                    (true, 6u32),
-                ];
-                for (atmos, encoded_channels) in candidates {
-                    let wfx = passthrough_wave_format(atmos, encoded_channels);
-                    let ptr = &wfx as *const WfxIec61937 as *const WAVEFORMATEX;
-                    match try_open_client(&dev, ptr, PASSTHROUGH_RATE, PASSTHROUGH_BUFFER_MS, 4) {
-                        Ok((client, buf)) => {
+                'pt: for atmos in [true, false] {
+                    for encoded_channels in [8u32, 6u32] {
+                        for mask in [0x3Fu32, 0x03u32, 0x63Fu32, 0x00u32] {
+                            let wfx = passthrough_wave_format(atmos, encoded_channels, mask);
+                            let ptr = &wfx as *const WfxIec61937 as *const WAVEFORMATEX;
+                            match try_open_exclusive_client(
+                                &dev,
+                                ptr,
+                                PASSTHROUGH_RATE,
+                                PASSTHROUGH_BUFFER_MS,
+                                gen,
+                            ) {
+                                Ok((client, buf, ev)) => {
+                                    let fmt = DeviceFormat {
+                                        container_bytes: 2,
+                                        valid_bits: 16,
+                                        is_float: false,
+                                    };
+                                    chosen = Some((client, buf, ev, fmt, PASSTHROUGH_RATE));
+                                    break 'pt;
+                                }
+                                Err((is_busy, message)) => {
+                                    if is_busy {
+                                        busy = true;
+                                        break 'pt;
+                                    }
+                                    if !message.is_empty() {
+                                        last_open_error = Some(message);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Fallback: raw 192 kHz / 16-bit / 2-ch PCM carrier for IEC 61937 bursts (accepted by
+                // HDMI/eARC/S-PDIF drivers that reject `WAVEFORMATEXTENSIBLE_IEC61937`).
+                if chosen.is_none() && !busy {
+                    let legacy = passthrough_legacy_pcm_format();
+                    match try_open_exclusive_client(
+                        &dev,
+                        &legacy as *const WAVEFORMATEX,
+                        PASSTHROUGH_RATE,
+                        PASSTHROUGH_BUFFER_MS,
+                        gen,
+                    ) {
+                        Ok((client, buf, ev)) => {
                             let fmt = DeviceFormat {
                                 container_bytes: 2,
                                 valid_bits: 16,
                                 is_float: false,
                             };
-                            chosen = Some((client, buf, fmt, PASSTHROUGH_RATE));
-                            break;
+                            chosen = Some((client, buf, ev, fmt, PASSTHROUGH_RATE));
                         }
                         Err((is_busy, message)) => {
                             if is_busy {
                                 busy = true;
-                                break;
-                            }
-                            if !message.is_empty() {
+                            } else if !message.is_empty() {
                                 last_open_error = Some(message);
                             }
                         }
                     }
                 }
             }
+            DolbyExclusiveKind::HeadphoneSpatial => {
+                return Err(device_error(
+                    "内部错误：耳机空间直通应走 ISpatialAudioClient".to_string(),
+                ));
+            }
         }
-        if let Some((client, buf, fmt, rate)) = chosen {
-            break (client, buf, fmt, rate);
+        if let Some(result) = chosen {
+            break result;
         }
         if busy {
             if started.elapsed() >= Duration::from_millis(2500) || over(stop, gen) {
@@ -404,50 +890,49 @@ unsafe fn open_dolby_sink(
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+        if kind == DolbyExclusiveKind::Speaker {
+            // Release exclusive lease before opening shared-mode fallback so audio_viz can work again.
+            drop(viz_lease);
+            return open_shared_speaker_sink(&dev, device_id, gen).map_err(device_error);
+        }
         if let Some(message) = last_open_error {
             return Err(device_error(message));
         }
         return Err(device_error(unsupported_text(kind)));
     };
 
-    let handle = CreateEventW(None, false, false, PCWSTR::null())
-        .map_err(|e| device_error(classify_open_error(kind, e.code(), "创建音频事件失败")))?;
-    let event_guard = super::EventHandleGuard { handle };
-    let _ = super::register_player_wake_event_for_gen(gen, event_guard.handle.0 as usize);
-    client
-        .SetEventHandle(event_guard.handle)
-        .map_err(|e| device_error(classify_open_error(kind, e.code(), "设置音频事件失败")))?;
     let render: IAudioRenderClient = client
         .GetService()
-        .map_err(|e| device_error(classify_open_error(kind, e.code(), "获取音频渲染接口失败")))?;
-    let clock: IAudioClock = client
-        .GetService()
-        .map_err(|e| device_error(classify_open_error(kind, e.code(), "获取音频时钟接口失败")))?;
-    let freq = clock
-        .GetFrequency()
-        .ok()
-        .filter(|f| *f > 0)
-        .ok_or_else(|| device_error("音频时钟频率无效".to_string()))?;
+        .map_err(|e| device_error(classify_open_error(e.code(), "获取音频渲染接口失败")))?;
+    let clock = client.GetService::<IAudioClock>().ok().and_then(|clk| {
+        clk.GetFrequency()
+            .ok()
+            .filter(|&f| f > 0)
+            .map(|freq| (clk, freq))
+    });
     let out_channels = match kind {
         DolbyExclusiveKind::Speaker => speaker_channels,
-        DolbyExclusiveKind::Passthrough => PASSTHROUGH_CHANNELS,
+        DolbyExclusiveKind::Passthrough | DolbyExclusiveKind::HeadphoneSpatial => {
+            PASSTHROUGH_CHANNELS
+        }
     };
-    let bytes_per_frame = out_channels * format.container_bytes;
     let bytes_per_frame = match kind {
-        DolbyExclusiveKind::Speaker => bytes_per_frame,
-        DolbyExclusiveKind::Passthrough => 4,
+        DolbyExclusiveKind::Speaker => out_channels * format.container_bytes,
+        DolbyExclusiveKind::Passthrough | DolbyExclusiveKind::HeadphoneSpatial => 4,
     };
     Ok(DolbySink {
         device_id,
         client,
         render,
-        clock: (clock, freq),
-        event: event_guard,
+        clock,
+        event: ev_opt,
         buf_frames,
         bytes_per_frame,
         format,
         link_rate,
         out_channels,
+        tier: SpeakerTier::Exclusive,
+        _viz_lease: Some(viz_lease),
     })
 }
 
@@ -473,8 +958,9 @@ fn write_one_pcm_sample(value: f32, fmt: DeviceFormat, out: &mut Vec<u8>) {
     }
 }
 
-/// Converts 12-channel reader frames (7.1.4 canonical order) into the device
-/// layout (12-channel 7.1.4 or 8-channel 7.1 with height fold-down).
+/// Converts 12-channel reader frames (7.1.4 canonical order) into the device layout
+/// (`12ch` 7.1.4, `8ch` 7.1 with height fold-down, `6ch` 5.1 with height+rear fold-down,
+/// or `2ch` stereo ITU-R fold-down).
 fn fill_speaker_bytes(
     samples: &[f32],
     out_channels: usize,
@@ -490,8 +976,7 @@ fn fill_speaker_bytes(
                 write_one_pcm_sample(sample * gain, fmt, out);
             }
         } else if out_channels == 8 {
-            // Windows 7.1 order: FL FR FC LFE Lb Rb Ls Rs. Fold the four height
-            // channels into their matching floor corners at -3 dB.
+            // Windows 7.1 order: FL FR FC LFE Lb Rb Ls Rs. Fold height channels at -3 dB.
             let mapped = [
                 frame[0] + Q * frame[8],
                 frame[1] + Q * frame[9],
@@ -505,6 +990,26 @@ fn fill_speaker_bytes(
             for &sample in &mapped {
                 write_one_pcm_sample(sample * gain, fmt, out);
             }
+        } else if out_channels == 6 {
+            // Windows 5.1 order: FL FR FC LFE BL BR. Fold side + height into front/rear.
+            let mapped = [
+                frame[0] + Q * frame[8],
+                frame[1] + Q * frame[9],
+                frame[2],
+                frame[3],
+                frame[4] + Q * frame[6] + Q * frame[10],
+                frame[5] + Q * frame[7] + Q * frame[11],
+            ];
+            for &sample in &mapped {
+                write_one_pcm_sample(sample * gain, fmt, out);
+            }
+        } else if out_channels == 2 {
+            let c = Q * frame[2];
+            let lfe = 0.5 * frame[3];
+            let l = frame[0] + c + lfe + Q * (frame[4] + frame[6]) + 0.5 * (frame[8] + frame[10]);
+            let r = frame[1] + c + lfe + Q * (frame[5] + frame[7]) + 0.5 * (frame[9] + frame[11]);
+            write_one_pcm_sample(l * gain, fmt, out);
+            write_one_pcm_sample(r * gain, fmt, out);
         } else {
             for channel in 0..out_channels.min(SPEAKER_CHANNELS) {
                 write_one_pcm_sample(frame[channel] * gain, fmt, out);
@@ -524,7 +1029,7 @@ fn build_iec61937_burst(au: &[u8]) -> Result<Vec<u8>, String> {
     let mut burst = vec![0u8; PASSTHROUGH_BURST_BYTES];
     burst[0..2].copy_from_slice(&0xF872u16.to_le_bytes());
     burst[2..4].copy_from_slice(&0x4E1Fu16.to_le_bytes());
-    // IEC 61937 data-type 21 = E-AC-3; data-type-dependent bits 0.
+    // IEC 61937 data-type 21 = E-AC-3.
     burst[4..6].copy_from_slice(&0x0015u16.to_le_bytes());
     burst[6..8].copy_from_slice(&(payload_len as u16).to_le_bytes());
     let mut i = 0usize;
@@ -556,7 +1061,7 @@ unsafe fn write_sink_frames(sink: &DolbySink, frames: u32, bytes: &[u8]) -> Resu
     sink.render.ReleaseBuffer(frames, 0).map_err(|e| e.code())
 }
 
-fn read_player_transport(gen: u64) -> (bool, Option<f64>) {
+fn read_player_transport(_gen: u64) -> (bool, Option<f64>) {
     if !super::PENDING_SEEK_ARMED.load(Ordering::Acquire) {
         return (super::NATIVE_PAUSED.load(Ordering::Acquire), None);
     }
@@ -568,7 +1073,6 @@ fn read_player_transport(gen: u64) -> (bool, Option<f64>) {
     super::PENDING_SEEK_ARMED.store(false, Ordering::Release);
     let paused = g.paused;
     drop(g);
-    let _ = gen;
     (paused, sk)
 }
 
@@ -589,6 +1093,38 @@ fn clamp_seek(sec: f64, dur: f64) -> f64 {
     sec.clamp(0.0, max.max(0.0))
 }
 
+/// Fills a 12-channel spatial-audio bed frame block from `reader`, de-interleaving directly into
+/// each active `ISpatialAudioObject` buffer. Handles 7.1, 5.1, and stereo static-bed fold-down.
+fn write_spatial_bed_frame(
+    ch_idx: usize,
+    bed_count: usize,
+    frame: &[f32],
+    gain: f32,
+) -> f32 {
+    const Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let raw = match (bed_count, ch_idx) {
+        (12, i) if i < 12 => frame[i],
+        (8, 0) => frame[0] + Q * frame[8],
+        (8, 1) => frame[1] + Q * frame[9],
+        (8, 4) => frame[4] + Q * frame[10],
+        (8, 5) => frame[5] + Q * frame[11],
+        (8, i) if i < 8 => frame[i],
+        (6, 0) => frame[0] + Q * frame[8],
+        (6, 1) => frame[1] + Q * frame[9],
+        (6, 4) => frame[4] + Q * frame[6] + Q * frame[10],
+        (6, 5) => frame[5] + Q * frame[7] + Q * frame[11],
+        (6, i) if i < 6 => frame[i],
+        (2, 0) => {
+            frame[0] + Q * frame[2] + 0.5 * frame[3] + Q * (frame[4] + frame[6]) + 0.5 * (frame[8] + frame[10])
+        }
+        (2, 1) => {
+            frame[1] + Q * frame[2] + 0.5 * frame[3] + Q * (frame[5] + frame[7]) + 0.5 * (frame[9] + frame[11])
+        }
+        _ => 0.0,
+    };
+    (raw * gain).clamp(-1.0, 1.0)
+}
+
 pub(super) fn render_dolby_exclusive_pass(
     source_url_or_path: &str,
     stream: &ResolvedAudioStream,
@@ -601,6 +1137,9 @@ pub(super) fn render_dolby_exclusive_pass(
     let kind = match crate::dolby_binaural::dolby_output_mode() {
         crate::dolby_binaural::DolbyOutputMode::Speaker => DolbyExclusiveKind::Speaker,
         crate::dolby_binaural::DolbyOutputMode::Passthrough => DolbyExclusiveKind::Passthrough,
+        crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial => {
+            DolbyExclusiveKind::HeadphoneSpatial
+        }
         crate::dolby_binaural::DolbyOutputMode::Binaural => {
             return Err(String::from("内部错误：双耳模式不应进入独占输出").into());
         }
@@ -637,9 +1176,20 @@ pub(super) fn render_dolby_exclusive_pass(
                 gen,
                 stop,
             ),
+            DolbyExclusiveKind::HeadphoneSpatial => run_spatial_bed(
+                source_url_or_path,
+                stream,
+                cached_header,
+                proxy_observed,
+                initial_seek_sec,
+                gen,
+                stop,
+                true,
+            ),
         }
     };
     match result {
+        Ok(PassEnd::FallbackToBinaural(pos)) => Ok(PassEnd::FallbackToBinaural(pos)),
         Ok(done) => {
             super::clear_dolby_status(gen);
             Ok(done)
@@ -649,6 +1199,328 @@ pub(super) fn render_dolby_exclusive_pass(
             Err(error)
         }
     }
+}
+
+/// Renders 12-channel decoded Atmos PCM into Windows Spatial Audio (`ISpatialAudioClient` static bed).
+/// When `fallback_to_binaural` is true and the endpoint has no active Windows Spatial Sound, returns
+/// `Ok(PassEnd::FallbackToBinaural(last_pos))` cleanly so AirPods/headphones still play spatial audio.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_spatial_bed(
+    source_url_or_path: &str,
+    stream: &ResolvedAudioStream,
+    cached_header: &(u64, Vec<u8>, usize),
+    proxy_observed: Option<&Arc<Mutex<RangeProxyObserved>>>,
+    initial_seek_sec: f64,
+    gen: u64,
+    stop: &AtomicBool,
+    fallback_to_binaural: bool,
+) -> Result<PassEnd, WorkerError> {
+    crate::dolby_binaural::set_dolby_output_mode(crate::dolby_binaural::DolbyOutputMode::Speaker);
+    let mut reader = crate::dolby_binaural::DolbyBinauralReader::open(source_url_or_path)
+        .map_err(WorkerError::from)?;
+    if let Some(clip) = stream.clip {
+        reader = reader.with_clip(clip).map_err(WorkerError::from)?;
+    }
+    let dur = {
+        let mut d = reader.file_dur_sec;
+        if d <= 0.5 {
+            if let Ok(g) = super::PLAYER.lock_timeout(super::PLAYER_LOCK_TIMEOUT, "dolby_spatial::dur") {
+                if g.duration_sec > 0.5 {
+                    d = g.duration_sec;
+                }
+            }
+        }
+        d
+    };
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        .map_err(|e| device_error(format!("无法初始化音频设备枚举：{e}")))?;
+    let dev = super::pick_output_endpoint(&enumerator, super::chosen_output_id().as_deref())
+        .map_err(|e| device_error(format!("无法选择输出设备：{e}")))?;
+
+    let mut sink_opt: Option<SpatialAudioSink> = match try_open_spatial_sink(&dev, gen) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            if fallback_to_binaural {
+                crate::dolby_binaural::set_dolby_output_mode(
+                    crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial,
+                );
+                super::set_dolby_status(
+                    gen,
+                    &super::bitperfect::l10n(
+                        "耳机空间直通未在系统开启，已自动切换至内置双耳渲染（AirPods / 耳机适用）",
+                        [
+                            "耳機空間直通未在系統開啟，已自動切換至內建雙耳渲染（AirPods / 耳機適用）",
+                            "Windows Spatial Sound is off on this endpoint; switched to built-in binaural rendering",
+                            "この出力デバイスで立体音響がオフのため、内蔵バイノーラルレンダリングに切り替えました",
+                            "이 장치에서 공간 음향이 꺼져 있어 내장 바이노럴 렌더링으로 자동 전환했습니다",
+                        ],
+                    ),
+                );
+                return Ok(PassEnd::FallbackToBinaural(clamp_seek(initial_seek_sec, dur)));
+            }
+            return Err(device_error(err));
+        }
+    };
+    if fallback_to_binaural {
+        crate::dolby_binaural::set_dolby_output_mode(
+            crate::dolby_binaural::DolbyOutputMode::HeadphoneSpatial,
+        );
+    }
+
+    super::publish_decoded_specs(
+        gen,
+        stream,
+        cached_header,
+        proxy_observed,
+        (SPEAKER_SAMPLE_RATE, SPEAKER_CHANNELS as u16, Some(32)),
+        dur,
+        Some(&super::bitperfect::l10n(
+            "Windows 空间音频直通",
+            [
+                "Windows 空間音訊直通",
+                "Windows Spatial Audio",
+                "Windows 立体音響パススルー",
+                "Windows 공간 음향 패스스루",
+            ],
+        )),
+    );
+    let mut seek_base = if initial_seek_sec > 0.05 && initial_seek_sec.is_finite() {
+        clamp_seek(initial_seek_sec, dur)
+    } else {
+        0.0
+    };
+    if seek_base > 0.0 {
+        let _ = super::wait_growing_seek_ready(source_url_or_path, seek_base, stop, gen, true);
+        reader.seek_to(seek_base).map_err(WorkerError::from)?;
+    }
+
+    let mut viz = DolbyVizFeed::new(SPEAKER_SAMPLE_RATE, 32);
+    let mut running = false;
+    let mut last_pos = seek_base;
+    let mut eof = false;
+    let mut pending: Vec<f32> = Vec::new();
+    let mut pending_pos = 0usize;
+    let mut announced_near_end = false;
+    let mut last_sync = Instant::now();
+    let mut last_dev_epoch = audio_viz::output_device_epoch();
+    let mut last_dev_probe = Instant::now();
+    let mut settle_seq: Option<u64> = None;
+    let mut paused_clock_synced = false;
+    let _ = super::sync_audible_clock_to_player_ex(gen, seek_base, false, true, true, false);
+
+    loop {
+        if over(stop, gen) {
+            break;
+        }
+        let (paused, seek_req) = read_player_transport(gen);
+        if let Some(target) = seek_req {
+            let target = clamp_seek(target, dur);
+            if let Some(ref s) = sink_opt {
+                let _ = s.stream.Stop();
+                let _ = s.stream.Reset();
+            }
+            running = false;
+            eof = false;
+            pending.clear();
+            pending_pos = 0;
+            last_pos = target;
+            seek_base = target;
+            announced_near_end = false;
+            let _ = super::wait_growing_seek_ready(source_url_or_path, target, stop, gen, true);
+            reader.seek_to(target).map_err(WorkerError::from)?;
+            if let Some(ref mut s) = sink_opt {
+                s.frames_submitted = 0;
+            }
+            let _ = super::sync_audible_clock_and_settle_seek(
+                gen,
+                target,
+                paused,
+                true,
+                true,
+                !paused,
+                &mut settle_seq,
+            );
+        }
+        if paused {
+            if running || sink_opt.is_some() {
+                if let Some(ref s) = sink_opt {
+                    let _ = s.stream.Stop();
+                }
+                viz.set_active(false);
+                running = false;
+                let _ = super::sync_audible_clock_to_player(gen, last_pos, true, true, true);
+                paused_clock_synced = true;
+            } else if !paused_clock_synced {
+                let _ = super::sync_audible_clock_to_player(gen, last_pos, true, true, true);
+                paused_clock_synced = true;
+            }
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        }
+        paused_clock_synced = false;
+
+        let epoch_now = audio_viz::output_device_epoch();
+        if sink_opt.is_some()
+            && (epoch_now != last_dev_epoch || last_dev_probe.elapsed() >= Duration::from_millis(650))
+        {
+            last_dev_epoch = epoch_now;
+            last_dev_probe = Instant::now();
+            if let Some(ref s) = sink_opt {
+                if let Some(want) =
+                    super::wanted_output_id(&enumerator, super::chosen_output_id().as_deref())
+                {
+                    if want != s.device_id {
+                        let _ = s.stream.Stop();
+                        viz.set_active(false);
+                        sink_opt = None;
+                        running = false;
+                        if let Ok(nd) =
+                            super::pick_output_endpoint(&enumerator, super::chosen_output_id().as_deref())
+                        {
+                            match try_open_spatial_sink(&nd, gen) {
+                                Ok(ns) => {
+                                    seek_base = last_pos;
+                                    reader.seek_to(seek_base).map_err(WorkerError::from)?;
+                                    pending.clear();
+                                    pending_pos = 0;
+                                    eof = false;
+                                    sink_opt = Some(ns);
+                                }
+                                Err(_) if fallback_to_binaural => {
+                                    return Ok(PassEnd::FallbackToBinaural(last_pos));
+                                }
+                                Err(e) => return Err(device_error(e)),
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let Some(ref mut s) = sink_opt else {
+            break;
+        };
+        if !running {
+            s.stream
+                .Start()
+                .map_err(|e| device_error(format!("启动空间音频流失败: {e}")))?;
+            super::set_dolby_status(
+                gen,
+                &format!("Windows 空间音频直通已启用 · 48 kHz / {} 声道床", s.bed_label),
+            );
+            super::note_output_playing(Some(&s.device_id));
+            viz.set_active(true);
+            running = true;
+        }
+
+        let _ = WaitForSingleObject(s.event.handle, 80);
+        if over(stop, gen) {
+            break;
+        }
+        let mut avail_dyn = 0u32;
+        let mut frame_count = 0u32;
+        if s.stream
+            .BeginUpdatingAudioObjects(&mut avail_dyn, &mut frame_count)
+            .is_err()
+        {
+            if fallback_to_binaural {
+                return Ok(PassEnd::FallbackToBinaural(last_pos));
+            }
+            return Err(device_error(super::bitperfect::msg_device_lost()));
+        }
+
+        let frames_needed = frame_count as usize;
+        let mut chunk_12ch = vec![0.0f32; frames_needed * SPEAKER_CHANNELS];
+        let mut filled = 0usize;
+        while filled < frames_needed {
+            if pending_pos >= pending.len() {
+                pending.clear();
+                pending_pos = 0;
+                if eof {
+                    break;
+                }
+                match reader.read_interleaved_f32(&mut pending) {
+                    Ok(OggReadChunk::Data { frames, .. }) => {
+                        if frames == 0 {
+                            continue;
+                        }
+                    }
+                    Ok(OggReadChunk::FormatChanged { .. }) => continue,
+                    Ok(OggReadChunk::EndOfStream) => {
+                        eof = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = s.stream.EndUpdatingAudioObjects();
+                        return Err(WorkerError::from(e));
+                    }
+                }
+            }
+            let avail_frames = (pending.len() - pending_pos) / SPEAKER_CHANNELS;
+            let take = avail_frames.min(frames_needed - filled);
+            if take == 0 {
+                break;
+            }
+            let src = &pending[pending_pos..pending_pos + take * SPEAKER_CHANNELS];
+            let dst = &mut chunk_12ch[filled * SPEAKER_CHANNELS..(filled + take) * SPEAKER_CHANNELS];
+            dst.copy_from_slice(src);
+            pending_pos += take * SPEAKER_CHANNELS;
+            filled += take;
+        }
+        viz.push_12ch(&chunk_12ch[..filled * SPEAKER_CHANNELS]);
+
+        let gain = current_volume_gain();
+        let bed_count = s.objects.len();
+        for (ch_idx, obj) in &s.objects {
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0u32;
+            if obj.GetBuffer(&mut ptr, &mut len).is_ok() && !ptr.is_null() {
+                let cap = (len as usize) / 4;
+                let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, cap.min(frames_needed));
+                for f in 0..dst.len() {
+                    if f < filled {
+                        let frame = &chunk_12ch[f * SPEAKER_CHANNELS..(f + 1) * SPEAKER_CHANNELS];
+                        dst[f] = write_spatial_bed_frame(*ch_idx, bed_count, frame, gain);
+                    } else {
+                        dst[f] = 0.0;
+                    }
+                }
+            }
+            if eof && filled < frames_needed {
+                let _ = obj.SetEndOfStream(filled as u32);
+            }
+        }
+        let _ = s.stream.EndUpdatingAudioObjects();
+
+        s.frames_submitted = s.frames_submitted.saturating_add(filled as u64);
+        last_pos = (seek_base + s.frames_submitted as f64 / SPEAKER_SAMPLE_RATE as f64)
+            .min(if dur > 0.5 { dur } else { f64::MAX });
+        super::handover::announce_when_near_end(gen, last_pos, dur, &mut announced_near_end);
+        if last_sync.elapsed() >= Duration::from_millis(45) {
+            let _ = super::sync_audible_clock_and_settle_seek(
+                gen,
+                last_pos,
+                false,
+                false,
+                false,
+                true,
+                &mut settle_seq,
+            );
+            last_sync = Instant::now();
+        }
+        if eof && filled < frames_needed {
+            let _ = s.stream.Stop();
+            viz.set_active(false);
+            super::dispatch_natural_eof(gen, stop);
+            return Ok(PassEnd::Done);
+        }
+    }
+    if let Some(ref s) = sink_opt {
+        let _ = s.stream.Stop();
+    }
+    viz.set_active(false);
+    Ok(PassEnd::Done)
 }
 
 unsafe fn run_speaker(
@@ -685,12 +1557,12 @@ unsafe fn run_speaker(
         (SPEAKER_SAMPLE_RATE, SPEAKER_CHANNELS as u16, Some(32)),
         dur,
         Some(&super::bitperfect::l10n(
-            "杜比 7.1.4 扬声器",
+            "杜比多声道扬声器",
             [
-                "杜比 7.1.4 揚聲器",
-                "Dolby 7.1.4 speakers",
-                "Dolby 7.1.4 スピーカー",
-                "Dolby 7.1.4 스피커",
+                "杜比多聲道揚聲器",
+                "Dolby multichannel speakers",
+                "Dolby マルチチャンネルスピーカー",
+                "Dolby 멀티채널 스피커",
             ],
         )),
     );
@@ -706,7 +1578,7 @@ unsafe fn run_speaker(
         }
     }
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        .map_err(|e| device_error(format!("无法初始化音频设备枚举：{}", e.to_string())))?;
+        .map_err(|e| device_error(format!("无法初始化音频设备枚举：{e}")))?;
     let initial_paused = super::PLAYER
         .lock_timeout(super::PLAYER_LOCK_TIMEOUT, "dolby_exclusive::initial_paused")
         .map(|g| g.paused)
@@ -719,6 +1591,9 @@ unsafe fn run_speaker(
     let mut pending: Vec<f32> = Vec::new();
     let mut pending_pos = 0usize;
     let mut staging: Vec<u8> = Vec::new();
+    let mut resampled_queue: VecDeque<[f32; SPEAKER_CHANNELS]> = VecDeque::new();
+    let mut resampler_phase: f64 = 0.0;
+    let mut announced_near_end = false;
     let mut last_sync = Instant::now();
     let mut last_dev_epoch = audio_viz::output_device_epoch();
     let mut last_dev_probe = Instant::now();
@@ -726,6 +1601,7 @@ unsafe fn run_speaker(
     let mut awaiting_onset = true;
     let mut settle_seq: Option<u64> = None;
     let mut paused_clock_synced = false;
+    let mut viz = DolbyVizFeed::new(SPEAKER_SAMPLE_RATE, 32);
     let _ = super::sync_audible_clock_to_player_ex(gen, seek_base, initial_paused, true, true, false);
 
     loop {
@@ -743,9 +1619,12 @@ unsafe fn run_speaker(
             eof = false;
             pending.clear();
             pending_pos = 0;
+            resampled_queue.clear();
+            resampler_phase = 0.0;
             total_real_frames = 0;
             last_pos = target;
             seek_base = target;
+            announced_near_end = false;
             let _ = super::wait_growing_seek_ready(source_url_or_path, target, stop, gen, true);
             if let Err(e) = reader.seek_to(target) {
                 return Err(WorkerError::from(e));
@@ -770,6 +1649,7 @@ unsafe fn run_speaker(
                     last_pos = (seek_base + pos).min(if dur > 0.5 { dur } else { f64::MAX });
                     let _ = s.client.Stop();
                 }
+                viz.set_active(false);
                 sink = None;
                 running = false;
                 awaiting_onset = true;
@@ -792,36 +1672,68 @@ unsafe fn run_speaker(
             eof = false;
             pending.clear();
             pending_pos = 0;
+            resampled_queue.clear();
+            resampler_phase = 0.0;
             total_real_frames = 0;
             running = false;
             awaiting_onset = true;
-            sink = Some(match open_dolby_sink(&enumerator, DolbyExclusiveKind::Speaker, gen, stop) {
-                Ok(sink) => sink,
+            let opened = match open_dolby_sink(&enumerator, DolbyExclusiveKind::Speaker, gen, stop) {
+                Ok(s) => s,
                 Err(_) if over(stop, gen) => return Ok(PassEnd::Done),
                 Err(error) => return Err(error),
-            });
-            last_dev_epoch = audio_viz::output_device_epoch();
-            last_dev_probe = Instant::now();
-            let desc = format!(
-                "杜比扬声器独占输出 · 48 kHz / {}-bit / {} ch {}",
-                sink.as_ref().map_or(24, |s| s.format.container_bytes * 8),
-                sink.as_ref().map_or(12, |s| s.out_channels),
-                if sink.as_ref().is_some_and(|s| s.out_channels == 8) {
-                    "（7.1，顶部声道已折叠）"
-                } else {
-                    "（7.1.4）"
+            };
+            // If exclusive multichannel wasn't available, try Windows Spatial Audio 7.1.4 bed before
+            // settling on the shared-mode fallback!
+            if matches!(opened.tier, SpeakerTier::Shared) {
+                if let Ok(dev) =
+                    super::pick_output_endpoint(&enumerator, super::chosen_output_id().as_deref())
+                {
+                    if try_open_spatial_sink(&dev, gen).is_ok() {
+                        drop(opened);
+                        return run_spatial_bed(
+                            source_url_or_path,
+                            stream,
+                            cached_header,
+                            proxy_observed,
+                            last_pos,
+                            gen,
+                            stop,
+                            false,
+                        );
+                    }
                 }
+            }
+            let tier_lbl = match opened.tier {
+                SpeakerTier::Exclusive => "独占",
+                SpeakerTier::Shared => "共享",
+            };
+            let layout_lbl = match opened.out_channels {
+                12 => "7.1.4",
+                8 => "7.1，顶部声道已折叠",
+                6 => "5.1，侧/顶部声道已折叠",
+                2 => "立体声下混",
+                _ => "多声道",
+            };
+            let desc = format!(
+                "杜比扬声器{tier_lbl}输出 · {} / {}-bit / {} ch（{layout_lbl}）",
+                super::bitperfect::format_rate(opened.link_rate),
+                opened.format.container_bytes * 8,
+                opened.out_channels,
             );
             super::set_dolby_status(gen, &desc);
+            sink = Some(opened);
+            last_dev_epoch = audio_viz::output_device_epoch();
+            last_dev_probe = Instant::now();
         }
 
-        // Device switch / disconnect handling while active.
         let epoch_now = audio_viz::output_device_epoch();
         if epoch_now != last_dev_epoch || last_dev_probe.elapsed() >= Duration::from_millis(650) {
             last_dev_epoch = epoch_now;
             last_dev_probe = Instant::now();
             if let Some(ref s) = sink {
-                if let Some(want) = super::wanted_output_id(&enumerator, super::chosen_output_id().as_deref()) {
+                if let Some(want) =
+                    super::wanted_output_id(&enumerator, super::chosen_output_id().as_deref())
+                {
                     if want != s.device_id {
                         last_pos = if running {
                             (seek_base + s.played_sec()).min(if dur > 0.5 { dur } else { f64::MAX })
@@ -829,6 +1741,7 @@ unsafe fn run_speaker(
                             seek_base
                         };
                         let _ = s.client.Stop();
+                        viz.set_active(false);
                         sink = None;
                         running = false;
                         continue;
@@ -837,100 +1750,152 @@ unsafe fn run_speaker(
             }
         }
 
+        let s = sink.as_ref().unwrap();
         let gain = current_volume_gain();
+        let out_rate = s.link_rate;
+
+        let pull_frames = |want: usize,
+                           reader: &mut crate::dolby_binaural::DolbyBinauralReader,
+                           pending: &mut Vec<f32>,
+                           pending_pos: &mut usize,
+                           rq: &mut VecDeque<[f32; SPEAKER_CHANNELS]>,
+                           phase: &mut f64,
+                           eof: &mut bool,
+                           viz: &DolbyVizFeed|
+         -> Result<Vec<f32>, String> {
+            let mut out = Vec::with_capacity(want * SPEAKER_CHANNELS);
+            if out_rate == SPEAKER_SAMPLE_RATE {
+                let mut got = 0usize;
+                while got < want {
+                    if *pending_pos >= pending.len() {
+                        pending.clear();
+                        *pending_pos = 0;
+                        if *eof {
+                            break;
+                        }
+                        match reader.read_interleaved_f32(pending)? {
+                            OggReadChunk::Data { frames, .. } => {
+                                if frames == 0 {
+                                    continue;
+                                }
+                            }
+                            OggReadChunk::FormatChanged { .. } => continue,
+                            OggReadChunk::EndOfStream => {
+                                *eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    let avail = (pending.len() - *pending_pos) / SPEAKER_CHANNELS;
+                    let take = avail.min(want - got);
+                    if take == 0 {
+                        break;
+                    }
+                    let slice = &pending[*pending_pos..*pending_pos + take * SPEAKER_CHANNELS];
+                    out.extend_from_slice(slice);
+                    *pending_pos += take * SPEAKER_CHANNELS;
+                    got += take;
+                }
+            } else {
+                // Lightweight linear multichannel resampler for shared-mode endpoints whose mix rate != 48 kHz.
+                let step = SPEAKER_SAMPLE_RATE as f64 / out_rate.max(1) as f64;
+                for _ in 0..want {
+                    while rq.len() < 2 && !*eof {
+                        pending.clear();
+                        *pending_pos = 0;
+                        match reader.read_interleaved_f32(pending)? {
+                            OggReadChunk::Data { frames, .. } => {
+                                for f in 0..frames {
+                                    let mut arr = [0.0f32; SPEAKER_CHANNELS];
+                                    arr.copy_from_slice(
+                                        &pending[f * SPEAKER_CHANNELS..(f + 1) * SPEAKER_CHANNELS],
+                                    );
+                                    rq.push_back(arr);
+                                }
+                            }
+                            OggReadChunk::FormatChanged { .. } => continue,
+                            OggReadChunk::EndOfStream => {
+                                *eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    if rq.is_empty() {
+                        break;
+                    }
+                    let a = rq[0];
+                    let b = if rq.len() > 1 { rq[1] } else { a };
+                    let frac = (*phase).clamp(0.0, 1.0) as f32;
+                    for ch in 0..SPEAKER_CHANNELS {
+                        out.push(a[ch] + (b[ch] - a[ch]) * frac);
+                    }
+                    *phase += step;
+                    while *phase >= 1.0 && !rq.is_empty() {
+                        *phase -= 1.0;
+                        rq.pop_front();
+                    }
+                }
+            }
+            if matches!(s.tier, SpeakerTier::Exclusive) {
+                viz.push_12ch(&out);
+            }
+            Ok(out)
+        };
+
         if !running {
-            let s = sink.as_ref().unwrap();
             let padding = match s.client.GetCurrentPadding() {
                 Ok(p) => p,
                 Err(e) => {
                     return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Speaker,
                         e.code(),
                         "读取设备缓冲区状态失败",
                     )));
                 }
             };
             let free = s.buf_frames.saturating_sub(padding);
-            let mut written = 0u32;
-            while written < free {
-                if pending_pos >= pending.len() {
-                    pending.clear();
-                    pending_pos = 0;
-                    if eof {
-                        break;
-                    }
-                    match reader.read_interleaved_f32(&mut pending) {
-                        Ok(OggReadChunk::Data { frames, .. }) => {
-                            if frames == 0 {
-                                continue;
-                            }
-                        }
-                        Ok(OggReadChunk::FormatChanged { .. }) => continue,
-                        Ok(OggReadChunk::EndOfStream) => {
-                            eof = true;
-                            break;
-                        }
-                        Err(e) => return Err(WorkerError::from(e)),
-                    }
-                }
-                let available_frames = (pending.len() - pending_pos) / SPEAKER_CHANNELS;
-                let take = available_frames.min((free - written) as usize);
-                if take == 0 {
-                    break;
-                }
-                let slice = &pending[pending_pos..pending_pos + take * SPEAKER_CHANNELS];
-                fill_speaker_bytes(slice, s.out_channels, s.format, gain, &mut staging);
-                if let Err(hr) = write_sink_frames(s, take as u32, &staging) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Speaker,
-                        hr,
-                        "写入音频数据失败",
-                    )));
-                }
-                pending_pos += take * SPEAKER_CHANNELS;
-                total_real_frames += take as u128 as u64;
-                written += take as u32;
-            }
-            if written < free {
-                // Pad with silence to complete the initial exclusive buffer (e.g. very short
-                // previews or end-of-stream near the start), while still tracking real frames.
-                let pad = free - written;
-                let zero = vec![0.0f32; pad as usize * SPEAKER_CHANNELS];
-                fill_speaker_bytes(&zero, s.out_channels, s.format, 0.0, &mut staging);
-                if let Err(hr) = write_sink_frames(s, pad, &staging) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Speaker,
-                        hr,
-                        "填充音频缓冲区失败",
-                    )));
-                }
+            let data = pull_frames(
+                free as usize,
+                &mut reader,
+                &mut pending,
+                &mut pending_pos,
+                &mut resampled_queue,
+                &mut resampler_phase,
+                &mut eof,
+                &viz,
+            )
+            .map_err(WorkerError::from)?;
+            let real_frames = (data.len() / SPEAKER_CHANNELS) as u32;
+            total_real_frames += u64::from(real_frames);
+            let mut full = data;
+            if real_frames < free {
+                full.resize(free as usize * SPEAKER_CHANNELS, 0.0);
             }
             if eof && total_real_frames == 0 {
                 break;
             }
+            fill_speaker_bytes(&full, s.out_channels, s.format, gain, &mut staging);
+            if let Err(hr) = write_sink_frames(s, free, &staging) {
+                return Err(device_error(classify_open_error(hr, "写入音频数据失败")));
+            }
             if let Err(e) = s.client.Start() {
                 return Err(device_error(classify_open_error(
-                    DolbyExclusiveKind::Speaker,
                     e.code(),
                     "启动音频输出失败",
                 )));
             }
+            if matches!(s.tier, SpeakerTier::Exclusive) {
+                viz.set_active(true);
+            }
             super::note_output_playing(Some(&s.device_id));
-            let _ = super::sync_audible_clock_to_player_ex(
-                gen,
-                seek_base,
-                false,
-                true,
-                true,
-                false,
-            );
+            let _ =
+                super::sync_audible_clock_to_player_ex(gen, seek_base, false, true, true, false);
             running = true;
             awaiting_onset = true;
             last_feed = Instant::now();
             continue;
         }
 
-        let _ = WaitForSingleObject(sink.as_ref().unwrap().event.handle, 120);
+        s.wait_for_tick(120);
         if over(stop, gen) {
             break;
         }
@@ -939,7 +1904,6 @@ unsafe fn run_speaker(
             Ok(p) => p,
             Err(e) => {
                 return Err(device_error(classify_open_error(
-                    DolbyExclusiveKind::Speaker,
                     e.code(),
                     "读取设备缓冲区状态失败",
                 )));
@@ -947,56 +1911,35 @@ unsafe fn run_speaker(
         };
         let free = s.buf_frames.saturating_sub(padding);
         if free == 0 {
-            if last_feed.elapsed() > Duration::from_secs(3) && !super::PENDING_SEEK_ARMED.load(Ordering::Acquire) {
+            if last_feed.elapsed() > Duration::from_secs(3)
+                && !super::PENDING_SEEK_ARMED.load(Ordering::Acquire)
+            {
                 return Err(device_error(super::bitperfect::msg_device_lost()));
             }
         } else {
             last_feed = Instant::now();
-            let mut written = 0u32;
-            while written < free {
-                if pending_pos >= pending.len() {
-                    pending.clear();
-                    pending_pos = 0;
-                    if eof {
-                        break;
-                    }
-                    match reader.read_interleaved_f32(&mut pending) {
-                        Ok(OggReadChunk::Data { frames, .. }) => {
-                            if frames == 0 {
-                                continue;
-                            }
-                        }
-                        Ok(OggReadChunk::FormatChanged { .. }) => continue,
-                        Ok(OggReadChunk::EndOfStream) => {
-                            eof = true;
-                            break;
-                        }
-                        Err(e) => return Err(WorkerError::from(e)),
-                    }
+            let data = pull_frames(
+                free as usize,
+                &mut reader,
+                &mut pending,
+                &mut pending_pos,
+                &mut resampled_queue,
+                &mut resampler_phase,
+                &mut eof,
+                &viz,
+            )
+            .map_err(WorkerError::from)?;
+            let real_frames = (data.len() / SPEAKER_CHANNELS) as u32;
+            total_real_frames += u64::from(real_frames);
+            if real_frames > 0 || eof {
+                let mut full = data;
+                if real_frames < free {
+                    full.resize(free as usize * SPEAKER_CHANNELS, 0.0);
                 }
-                let available_frames = (pending.len() - pending_pos) / SPEAKER_CHANNELS;
-                let take = available_frames.min((free - written) as usize);
-                if take == 0 {
-                    break;
+                fill_speaker_bytes(&full, s.out_channels, s.format, gain, &mut staging);
+                if let Err(hr) = write_sink_frames(s, free, &staging) {
+                    return Err(device_error(classify_open_error(hr, "写入音频数据失败")));
                 }
-                let slice = &pending[pending_pos..pending_pos + take * SPEAKER_CHANNELS];
-                fill_speaker_bytes(slice, s.out_channels, s.format, gain, &mut staging);
-                if let Err(hr) = write_sink_frames(s, take as u32, &staging) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Speaker,
-                        hr,
-                        "写入音频数据失败",
-                    )));
-                }
-                pending_pos += take * SPEAKER_CHANNELS;
-                total_real_frames += take as u128 as u64;
-                written += take as u32;
-            }
-            if written < free && eof {
-                let pad = free - written;
-                let zero = vec![0.0f32; pad as usize * SPEAKER_CHANNELS];
-                fill_speaker_bytes(&zero, s.out_channels, s.format, 0.0, &mut staging);
-                let _ = write_sink_frames(s, pad, &staging);
             }
         }
         let played = s.played_sec();
@@ -1005,7 +1948,6 @@ unsafe fn run_speaker(
         } else {
             seek_base + played
         };
-        let mut announced_near_end = false;
         super::handover::announce_when_near_end(gen, last_pos, dur, &mut announced_near_end);
         if awaiting_onset {
             if played > 0.001 {
@@ -1033,18 +1975,17 @@ unsafe fn run_speaker(
             );
             last_sync = Instant::now();
         }
-        if eof {
-            let played_frames = s.played_frames();
-            if played_frames >= total_real_frames {
-                let _ = s.client.Stop();
-                super::dispatch_natural_eof(gen, stop);
-                return Ok(PassEnd::Done);
-            }
+        if eof && s.played_frames() >= total_real_frames {
+            let _ = s.client.Stop();
+            viz.set_active(false);
+            super::dispatch_natural_eof(gen, stop);
+            return Ok(PassEnd::Done);
         }
     }
     if let Some(ref s) = sink {
         let _ = s.client.Stop();
     }
+    viz.set_active(false);
     Ok(PassEnd::Done)
 }
 
@@ -1092,8 +2033,7 @@ unsafe fn run_passthrough(
             .map_err(WorkerError::from)?;
     }
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        .map_err(|e| device_error(format!("无法初始化音频设备枚举：{}", e.to_string())))?;
-    // Probe route once so a missing/unroutable endpoint produces an immediate clear error.
+        .map_err(|e| device_error(format!("无法初始化音频设备枚举：{e}")))?;
     let mut sink: Option<DolbySink> = None;
     let mut running = false;
     let mut last_pos = seek_base;
@@ -1107,6 +2047,7 @@ unsafe fn run_passthrough(
     let mut queued_burst: Option<Vec<u8>> = None;
     let mut burst_pos = 0usize;
     let mut total_real_frames: u64 = 0;
+    let mut announced_near_end = false;
     let mut last_sync = Instant::now();
     let mut last_dev_epoch = audio_viz::output_device_epoch();
     let mut last_dev_probe = Instant::now();
@@ -1135,6 +2076,7 @@ unsafe fn run_passthrough(
             total_real_frames = 0;
             last_pos = target;
             seek_base = target;
+            announced_near_end = false;
             let _ = super::wait_growing_seek_ready(
                 source_url_or_path,
                 clip_start + target,
@@ -1212,7 +2154,9 @@ unsafe fn run_passthrough(
             last_dev_epoch = epoch_now;
             last_dev_probe = Instant::now();
             if let Some(ref s) = sink {
-                if let Some(want) = super::wanted_output_id(&enumerator, super::chosen_output_id().as_deref()) {
+                if let Some(want) =
+                    super::wanted_output_id(&enumerator, super::chosen_output_id().as_deref())
+                {
                     if want != s.device_id {
                         last_pos = if running {
                             (seek_base + s.played_sec()).min(if dur > 0.5 { dur } else { f64::MAX })
@@ -1256,7 +2200,6 @@ unsafe fn run_passthrough(
                 Ok(p) => p,
                 Err(e) => {
                     return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Passthrough,
                         e.code(),
                         "读取设备缓冲区状态失败",
                     )));
@@ -1266,8 +2209,9 @@ unsafe fn run_passthrough(
             let mut written = 0u32;
             while written < free {
                 if queued_burst.is_none() {
-                    queued_burst = make_next_burst(&mut reader, &mut emitted_content_frames, &mut eof)
-                        .map_err(WorkerError::from)?;
+                    queued_burst =
+                        make_next_burst(&mut reader, &mut emitted_content_frames, &mut eof)
+                            .map_err(WorkerError::from)?;
                     burst_pos = 0;
                     if queued_burst.is_none() {
                         break;
@@ -1276,30 +2220,23 @@ unsafe fn run_passthrough(
                 let burst = queued_burst.as_ref().unwrap();
                 let available_frames = ((burst.len() - burst_pos) / 4) as u32;
                 let take = available_frames.min(free - written);
-                let bytes = &queued_burst.as_ref().unwrap()[burst_pos..burst_pos + take as usize * 4];
+                let bytes =
+                    &queued_burst.as_ref().unwrap()[burst_pos..burst_pos + take as usize * 4];
                 if let Err(hr) = write_sink_frames(s, take, bytes) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Passthrough,
-                        hr,
-                        "写入直通数据失败",
-                    )));
+                    return Err(device_error(classify_open_error(hr, "写入直通数据失败")));
                 }
                 burst_pos += take as usize * 4;
                 written += take;
                 if burst_pos >= PASSTHROUGH_BURST_BYTES {
                     queued_burst = None;
-                    total_real_frames += PASSTHROUGH_BURST_FRAMES as u64;
+                    total_real_frames += u64::from(PASSTHROUGH_BURST_FRAMES);
                 }
             }
             if written < free {
                 let pad = free - written;
                 let zeros = vec![0u8; pad as usize * 4];
                 if let Err(hr) = write_sink_frames(s, pad, &zeros) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Passthrough,
-                        hr,
-                        "填充直通缓冲区失败",
-                    )));
+                    return Err(device_error(classify_open_error(hr, "填充直通缓冲区失败")));
                 }
             }
             if eof && queued_burst.is_none() && total_real_frames == 0 {
@@ -1307,20 +2244,20 @@ unsafe fn run_passthrough(
             }
             if let Err(e) = s.client.Start() {
                 return Err(device_error(classify_open_error(
-                    DolbyExclusiveKind::Passthrough,
                     e.code(),
                     "启动直通输出失败",
                 )));
             }
             super::note_output_playing(Some(&s.device_id));
-            let _ = super::sync_audible_clock_to_player_ex(gen, seek_base, false, true, true, false);
+            let _ =
+                super::sync_audible_clock_to_player_ex(gen, seek_base, false, true, true, false);
             running = true;
             awaiting_onset = true;
             last_feed = Instant::now();
             continue;
         }
 
-        let _ = WaitForSingleObject(sink.as_ref().unwrap().event.handle, 120);
+        sink.as_ref().unwrap().wait_for_tick(120);
         if over(stop, gen) {
             break;
         }
@@ -1329,7 +2266,6 @@ unsafe fn run_passthrough(
             Ok(p) => p,
             Err(e) => {
                 return Err(device_error(classify_open_error(
-                    DolbyExclusiveKind::Passthrough,
                     e.code(),
                     "读取设备缓冲区状态失败",
                 )));
@@ -1337,7 +2273,9 @@ unsafe fn run_passthrough(
         };
         let free = s.buf_frames.saturating_sub(padding);
         if free == 0 {
-            if last_feed.elapsed() > Duration::from_secs(3) && !super::PENDING_SEEK_ARMED.load(Ordering::Acquire) {
+            if last_feed.elapsed() > Duration::from_secs(3)
+                && !super::PENDING_SEEK_ARMED.load(Ordering::Acquire)
+            {
                 return Err(device_error(super::bitperfect::msg_device_lost()));
             }
         } else {
@@ -1345,8 +2283,9 @@ unsafe fn run_passthrough(
             let mut written = 0u32;
             while written < free {
                 if queued_burst.is_none() {
-                    queued_burst = make_next_burst(&mut reader, &mut emitted_content_frames, &mut eof)
-                        .map_err(WorkerError::from)?;
+                    queued_burst =
+                        make_next_burst(&mut reader, &mut emitted_content_frames, &mut eof)
+                            .map_err(WorkerError::from)?;
                     burst_pos = 0;
                     if queued_burst.is_none() {
                         break;
@@ -1355,19 +2294,16 @@ unsafe fn run_passthrough(
                 let burst_len = queued_burst.as_ref().unwrap().len();
                 let available_frames = ((burst_len - burst_pos) / 4) as u32;
                 let take = available_frames.min(free - written);
-                let bytes = &queued_burst.as_ref().unwrap()[burst_pos..burst_pos + take as usize * 4];
+                let bytes =
+                    &queued_burst.as_ref().unwrap()[burst_pos..burst_pos + take as usize * 4];
                 if let Err(hr) = write_sink_frames(s, take, bytes) {
-                    return Err(device_error(classify_open_error(
-                        DolbyExclusiveKind::Passthrough,
-                        hr,
-                        "写入直通数据失败",
-                    )));
+                    return Err(device_error(classify_open_error(hr, "写入直通数据失败")));
                 }
                 burst_pos += take as usize * 4;
                 written += take;
                 if burst_pos >= PASSTHROUGH_BURST_BYTES {
                     queued_burst = None;
-                    total_real_frames += PASSTHROUGH_BURST_FRAMES as u64;
+                    total_real_frames += u64::from(PASSTHROUGH_BURST_FRAMES);
                 }
             }
             if written < free && eof {
@@ -1382,6 +2318,7 @@ unsafe fn run_passthrough(
         } else {
             seek_base + played
         };
+        super::handover::announce_when_near_end(gen, last_pos, dur, &mut announced_near_end);
         if awaiting_onset {
             if played > 0.001 {
                 let _ = super::sync_audible_clock_and_settle_seek(
@@ -1408,13 +2345,10 @@ unsafe fn run_passthrough(
             );
             last_sync = Instant::now();
         }
-        if eof && queued_burst.is_none() {
-            let played_frames = s.played_frames();
-            if played_frames >= total_real_frames {
-                let _ = s.client.Stop();
-                super::dispatch_natural_eof(gen, stop);
-                return Ok(PassEnd::Done);
-            }
+        if eof && queued_burst.is_none() && s.played_frames() >= total_real_frames {
+            let _ = s.client.Stop();
+            super::dispatch_natural_eof(gen, stop);
+            return Ok(PassEnd::Done);
         }
     }
     if let Some(ref s) = sink {
@@ -1429,11 +2363,12 @@ mod tests {
 
     #[test]
     fn extensible_iec61937_struct_has_documented_size_and_layout() {
-        let wfx = passthrough_wave_format(false, 8);
+        let wfx = passthrough_wave_format(false, 8, 0x3F);
         assert_eq!(std::mem::size_of::<WAVEFORMATEXTENSIBLE>(), 40);
         assert_eq!(std::mem::size_of::<WfxIec61937>(), 52);
         let raw = &wfx as *const WfxIec61937 as *const u8;
-        let u16_at = |offset: usize| unsafe { u16::from_le_bytes([*raw.add(offset), *raw.add(offset + 1)]) };
+        let u16_at =
+            |offset: usize| unsafe { u16::from_le_bytes([*raw.add(offset), *raw.add(offset + 1)]) };
         let u32_at = |offset: usize| unsafe {
             u32::from_le_bytes([
                 *raw.add(offset),
@@ -1453,7 +2388,7 @@ mod tests {
     }
 
     #[test]
-    fn speaker_layout_conversion_folds_heights_for_7_1_device() {
+    fn speaker_layout_conversion_folds_heights_for_7_1_and_5_1_and_stereo() {
         let fmt = DeviceFormat {
             container_bytes: 4,
             valid_bits: 32,
@@ -1461,18 +2396,39 @@ mod tests {
         };
         let mut frame = [0.0f32; SPEAKER_CHANNELS];
         frame[0] = 0.4;
+        frame[6] = 0.2;
         frame[8] = 0.2;
         frame[9] = 0.1;
         let mut out = Vec::new();
         fill_speaker_bytes(&frame, 8, fmt, 1.0, &mut out);
         assert_eq!(out.len(), 8 * 4);
-        let sample = |index: usize| f32::from_le_bytes(out[index * 4..index * 4 + 4].try_into().unwrap());
-        assert!((sample(0) - (0.4 + 0.2 * std::f32::consts::FRAC_1_SQRT_2)).abs() < 1.0e-5);
-        assert!((sample(1) - 0.1 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-5);
+        let sample = |buf: &[u8], index: usize| {
+            f32::from_le_bytes(buf[index * 4..index * 4 + 4].try_into().unwrap())
+        };
+        assert!((sample(&out, 0) - (0.4 + 0.2 * std::f32::consts::FRAC_1_SQRT_2)).abs() < 1.0e-5);
+        assert!((sample(&out, 1) - 0.1 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-5);
+
+        fill_speaker_bytes(&frame, 6, fmt, 1.0, &mut out);
+        assert_eq!(out.len(), 6 * 4);
+        assert!((sample(&out, 4) - 0.2 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-5);
+
+        fill_speaker_bytes(&frame, 2, fmt, 1.0, &mut out);
+        assert_eq!(out.len(), 2 * 4);
+        assert!(sample(&out, 0) > sample(&out, 1));
+
         fill_speaker_bytes(&frame, 12, fmt, 0.5, &mut out);
         assert_eq!(out.len(), 12 * 4);
-        let first = f32::from_le_bytes(out[0..4].try_into().unwrap());
-        assert!((first - 0.2).abs() < 1.0e-6);
+        assert!((sample(&out, 0) - 0.2).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn alignment_rounding_matches_half_divisor_formula() {
+        // 480 frames @ 48 kHz = exactly 10 ms = 100_000 hns.
+        assert_eq!(aligned_period_hns(480, 48_000), 100_000);
+        // 441 frames @ 44.1 kHz = exactly 10 ms = 100_000 hns.
+        assert_eq!(aligned_period_hns(441, 44_100), 100_000);
+        // 512 frames @ 44.1 kHz = 116_099.77 hns -> 116_100 hns (NOT +500!).
+        assert_eq!(aligned_period_hns(512, 44_100), 116_100);
     }
 
     #[test]
@@ -1483,9 +2439,7 @@ mod tests {
         assert_eq!(&burst[0..2], &[0x72, 0xF8]);
         assert_eq!(&burst[2..4], &[0x1F, 0x4E]);
         assert_eq!(&burst[4..6], &[0x15, 0x00]);
-        // Pd is payload bytes for E-AC-3.
         assert_eq!(&burst[6..8], &[4, 0]);
-        // Pairs are byte-swapped (0x0B77 sample -> bytes 77 0B).
         assert_eq!(&burst[8..12], &[0x77, 0x0B, 0x34, 0x12]);
     }
 }

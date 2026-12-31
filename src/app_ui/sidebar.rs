@@ -3220,7 +3220,6 @@ impl AppUi {
             ("lib_songs", "歌曲", SfIcon::MusicNote, PageRoute::LibSongs),
             ("lib_foryou", foryou_lbl, SfIcon::PersonSquare, PageRoute::LibForYou),
             ("lib_local", "本地音乐", SfIcon::Folder, PageRoute::LocalMusic),
-            ("lib_dl", "已下载", SfIcon::DownloadCircle, PageRoute::LibDownloads),
         ]
     }
 
@@ -4799,6 +4798,11 @@ impl AppUi {
         }
         let show_live_viz_icon = (self.route == PageRoute::Visualizer || self.settings.live_eq_icon_spectrum)
             && self.eq_bars_smooth.iter().any(|&v| v > 0.02);
+        let dl_prog = if target_route == PageRoute::LocalMusic {
+            crate::custom_sources::downloader::overall_download_progress()
+        } else {
+            None
+        };
         if icon == SfIcon::Visualizer && show_live_viz_icon {
             let eq5 = self.eq_bars_smooth;
             r.draw_live_equalizer_bars(
@@ -4807,12 +4811,22 @@ impl AppUi {
                 &eq5,
                 true,
             );
+        } else if dl_prog.is_some() {
+            static DL_FOLDER_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let phase = DL_FOLDER_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 1.15;
+            r.draw_downloading_folder_icon(
+                ic_rect,
+                Theme::accent().with_alpha(vis_alpha),
+                phase,
+                self.settings.reduce_motion,
+            );
         } else {
             r.draw_icon(icon, ic_rect, Theme::accent().with_alpha(vis_alpha));
         }
+        let label_pad_right = if dl_prog.is_some() { 72.0 } else { 68.0 };
         r.draw_text(
             label,
-            RectF::new(row.x + 40.0, row.y, row.w - 68.0, row.h),
+            RectF::new(row.x + 40.0, row.y, row.w - label_pad_right, row.h),
             14.2,
             if is_sel { 600 } else { 400 },
             Theme::text_primary().with_alpha(vis_alpha),
@@ -4821,22 +4835,59 @@ impl AppUi {
             false,
         );
 
-        // Red notification dot on 「资料库 - 已下载」 whenever unreconciled external/local tracks await Apple Music sync!
-        if edit_t <= 0.05 && target_route == PageRoute::LibDownloads && self.pending_am_sync_count() > 0 {
-            let dot_x = row.right() - 14.0;
-            let dot_y = row.center_y();
-            r.fill_circle(
-                dot_x,
-                dot_y,
-                6.2,
-                Theme::accent().with_alpha(0.26 * vis_alpha),
-            );
-            r.fill_circle(
-                dot_x,
-                dot_y,
-                3.8,
-                Theme::accent().with_alpha(vis_alpha),
-            );
+        let mut dl_ring_hit: Option<RectF> = None;
+        if edit_t <= 0.05 && target_route == PageRoute::LocalMusic {
+            if let Some(prog) = dl_prog {
+                let cx = row.right() - 16.0;
+                let cy = row.center_y();
+                let ring_r = 9.5;
+                let track = Theme::ink(0.16);
+                let accent = Theme::accent().with_alpha(vis_alpha);
+                if prog.progress <= 0.02 {
+                    static DL_RING_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                    let phase = DL_RING_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 0.9;
+                    r.draw_circular_loading_ring(
+                        cx,
+                        cy,
+                        ring_r,
+                        2.0,
+                        phase,
+                        self.settings.reduce_motion,
+                        track,
+                        accent,
+                    );
+                } else {
+                    r.draw_circular_progress_ring(cx, cy, ring_r, 2.0, prog.progress, track, accent);
+                }
+                if prog.progress >= 0.05 {
+                    let pct_txt = format!("{}", (prog.progress * 100.0).round().min(99.0) as u32);
+                    r.draw_mono_text(
+                        &pct_txt,
+                        RectF::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
+                        7.2,
+                        600,
+                        Theme::text_primary().with_alpha(vis_alpha),
+                        TextAlign::Center,
+                        true,
+                    );
+                }
+                dl_ring_hit = Some(RectF::new(cx - 13.0, cy - 13.0, 26.0, 26.0));
+            } else if self.pending_am_sync_count() > 0 {
+                let dot_x = row.right() - 14.0;
+                let dot_y = row.center_y();
+                r.fill_circle(
+                    dot_x,
+                    dot_y,
+                    6.2,
+                    Theme::accent().with_alpha(0.26 * vis_alpha),
+                );
+                r.fill_circle(
+                    dot_x,
+                    dot_y,
+                    3.8,
+                    Theme::accent().with_alpha(vis_alpha),
+                );
+            }
         }
 
         if edit_t > 0.02 {
@@ -4884,6 +4935,14 @@ impl AppUi {
                         rect: clipped,
                         action,
                     });
+                }
+                if let Some(rr) = dl_ring_hit {
+                    if let Some(clipped) = intersect_rect(rr, nav_clip) {
+                        self.hit_regions.push(HitRegion {
+                            rect: clipped,
+                            action: UiAction::OpenLocalMusicDownloadsTab,
+                        });
+                    }
                 }
             }
         }
@@ -5688,7 +5747,7 @@ impl AppUi {
         // What fits: the title keeps `MINI_META_MIN_W`, extras give way one after another.
         let sleep_badge_opt = self.sleep_timer.short_badge();
         let show_bili_video_pill = self.is_playing_bilibili_track();
-        let show_like_btn = self.can_like_current_netease_track();
+        let show_like_btn = self.can_like_current_netease_or_am_track();
         let like_pill_w = if show_like_btn { 36.0 } else { 0.0 };
         let volume_expanded = self.settings.player_bar_volume_expanded;
         let volume_slot_w = if volume_expanded {
@@ -6168,6 +6227,7 @@ impl AppUi {
         // Optional subtle Sleep Timer countdown indicator pill right beside `•••`
         let mut pill_cursor_right = right_cluster_start - 8.0;
         if show_like_btn {
+            let be = self.effective_playing_backend();
             let liked = self.is_current_track_liked();
             let like_r = RectF::new(pill_cursor_right - 32.0, cy - 16.0, 32.0, 32.0);
             let hov_t = self.draw_bar_button_plate(
@@ -6177,13 +6237,11 @@ impl AppUi {
                 GlassBtnVariant::Subtle,
                 0.0,
             );
-            let (icon, col) = if liked {
-                (SfIcon::HeartFilled, Theme::accent())
+            let icon = self.favorite_icon_for_backend(be, liked);
+            let col = if liked {
+                Theme::accent()
             } else {
-                (
-                    SfIcon::Heart,
-                    Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
-                )
+                Theme::text_secondary().lerp(Theme::text_primary(), hov_t)
             };
             r.draw_icon(icon, like_r.inset(7.5, 7.5), col);
             self.hit_regions.push(HitRegion {
