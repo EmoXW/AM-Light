@@ -2120,6 +2120,7 @@ pub enum UiAction {
     ToggleLyricsFrontierWave,
     ToggleLyricsCjkWaveShear,
     ToggleLyricsEndHoldGlow,
+    ToggleLyricsDisableBlur,
     ToggleLyricsBlurDownsample,
     SetLyricsCoverClarity(LyricsCoverClarityMode),
     // Adaptive performance policy

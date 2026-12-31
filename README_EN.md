@@ -96,6 +96,9 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Merge pure-Rust Apple Music Web engine, Dolby Atmos binaural / 7.1.4 speaker / HDMI passthrough output, and interactive 2D/3D Dolby soundstage visualizer.
 - Add download buttons for Apple Music Native and Web tracks (track row quick button and menus) powered by Apple Music Web sign-in or an active custom source.
 - Add in-app NetEase Cloud Music like/unlike heart buttons (player bar, Lyrics page, and track menus) synced with the account's liked list.
+- Add a "Disable Lyrics Blur" option in Lyrics settings and the Display menu to remove inactive-line blur and lower GPU usage.
+- Add Dolby Atmos channel gain presets (Balanced, Vocal Focus, Surround, Overhead, Cinema) with one-click Reset View and Reset Mix buttons.
+- Add a "Use Legacy Lyrics Motion" toggle (default off); New Lyrics is now enabled by default after updating.
 - And many more improvements.
 
 ### Bug Fixes
@@ -114,6 +117,11 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix intermittent NetEase Cloud audio stream fetch failures (e.g. m801 CDN nodes) by adding TLS 1.2/HTTP 1.1 fresh-socket retry, HTTP fallback, and stream URL re-resolution.
 - Fix duplicate error banner overlapping behind the main toast when embedded Settings is open.
 - Fix Desktop Lyrics still showing pronunciation text after turning off Show Pronunciation in Lyrics settings.
+- Fix half-lit residue at the end of lines in New Lyrics with end-of-line sweep acceleration.
+- Fix auto-emphasis double-image ghosting in New Lyrics and disable conflicting legacy word springs.
+- Fix QQ Music romanization entering the translation field and remove leftover Chinese homophone transliteration from Desktop Lyrics.
+- Fix overlapping multi-vocal Desktop Lyrics twitching and support 2–3 simultaneously highlighted lines.
+- Fix square artist loading placeholders and speed up artist page navigation and first-page loading.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.
@@ -121,6 +129,10 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Reorganize Lyrics `•••` menu: fold "Add to Library" into "Add to…", move "Lyrics Offset" into the "Lyrics" submenu, and expand matched/selectable lyrics sources inline.
 - Change the Lyrics Display backdrop selector to click-to-cycle.
 - Remove Summer Pool lyrics backdrop, sample showcase stage entries, and "Go to Artist" from the Now Playing menu.
+- Rename "Blossom Motion" to "New Lyrics" and default Motion Echo to off.
+- Reposition the Apple Music Web Dolby 3D camera behind and above the listener with upgraded head and headphone visuals.
+- Use a fixed width for the Lyrics `•••` popover so long album names do not stretch the menu.
+- Optimize New Lyrics glow resolution, bake gating, and solid-glyph batching to reduce GPU usage.
 
 ## What's new in v0.5.0
 

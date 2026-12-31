@@ -3004,6 +3004,15 @@ impl AppUi {
                     chevron: None,
                 });
                 display_submenu_items.push(CascadingSubmenuItem::IconOption {
+                    icon: SfIcon::SparklesOutline,
+                    label: "关闭歌词模糊".to_string(),
+                    action: UiAction::ToggleLyricsDisableBlur,
+                    selected: self.settings.lyrics_disable_blur,
+                    toggle_state: Some(self.settings.lyrics_disable_blur),
+                    disabled: false,
+                    chevron: None,
+                });
+                display_submenu_items.push(CascadingSubmenuItem::IconOption {
                     icon: SfIcon::Translate,
                     label: "繁体歌词隐藏翻译".to_string(),
                     action: UiAction::ToggleLyricsAutoHideTradZhTranslation,
@@ -3332,34 +3341,12 @@ impl AppUi {
         let base_menu_w = if bottom_sheet {
             win_rect.w - 24.0
         } else if is_now_playing {
-            // Long names may be cut off; keep compact popover width.
-            let (min_w, max_w) = if is_lyrics_translate {
-                (180.0f32, 240.0f32)
+            // Fixed popover width so long album names never stretch the Lyrics `•••` menu.
+            if is_lyrics_translate {
+                208.0f32
             } else {
-                (222.0f32, 272.0f32)
-            };
-            let mut max_row_w = min_w;
-            for it in &items {
-                if let CtxMenuItem::IconAction { label, action, .. } = it {
-                    let tr = i18n::translate_ui_text(label);
-                    let tw = r.measure_single_line_text_width(tr.as_ref(), 13.0, 500).ceil();
-                    let right_extra = if matches!(
-                        action,
-                        Some(
-                            UiAction::ToggleContextArtistSubmenu
-                                | UiAction::ToggleContextDisplaySubmenu
-                                | UiAction::ToggleContextPlaylistSubmenu
-                                | UiAction::ToggleContextLyricsSubmenu
-                        )
-                    ) {
-                        36.0
-                    } else {
-                        20.0
-                    };
-                    max_row_w = max_row_w.max(20.0 + mark_w + 36.0 + tw + right_extra);
-                }
+                242.0f32
             }
-            max_row_w.clamp(min_w, max_w)
         } else {
             let is_minimal = matches!(cm.target, ContextMenuTarget::MinimalNowPlaying);
             let mut widest = if is_minimal { 196.0f32 } else { 224.0f32 };

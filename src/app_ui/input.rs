@@ -1694,6 +1694,37 @@ impl AppUi {
                     return true;
                 }
             }
+            if let Some(reset_ori) = self.viz_state.dolby_reset_orientation_hit {
+                if reset_ori.contains(x, y) {
+                    crate::dolby_binaural::reset_dolby_head_orientation();
+                    self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                    self.last_drag_ipc = Instant::now();
+                    let _ = self.focus_field_at(x, y);
+                    return true;
+                }
+            }
+            if let Some(reset_mix) = self.viz_state.dolby_reset_mix_hit {
+                if reset_mix.contains(x, y) {
+                    crate::dolby_binaural::reset_dolby_channel_mix();
+                    self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                    self.last_drag_ipc = Instant::now();
+                    let _ = self.focus_field_at(x, y);
+                    return true;
+                }
+            }
+            if let Some((preset, _)) = self
+                .viz_state
+                .dolby_preset_hits
+                .iter()
+                .copied()
+                .find(|(_, rect)| rect.contains(x, y))
+            {
+                crate::dolby_binaural::apply_dolby_mix_preset(preset);
+                self.active_drag = Some(ActiveDrag::DolbyObjectClick);
+                self.last_drag_ipc = Instant::now();
+                let _ = self.focus_field_at(x, y);
+                return true;
+            }
             let row_hit = self
                 .viz_state
                 .dolby_row_hits

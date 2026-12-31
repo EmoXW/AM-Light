@@ -63,6 +63,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     LyricsAntialiasingEnabled = 425,
     LyricsAudioLink = 426,
     LyricsBlossomMotion = 427,
+    LyricsDisableBlur = 428,
 
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,

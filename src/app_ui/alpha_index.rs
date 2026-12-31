@@ -767,7 +767,7 @@ impl AppUi {
         if cards.is_empty() {
             self.alpha_index.visible = false;
             if self.is_showing_loading_skeleton() || self.local_scanning {
-                return self.draw_skeleton_card_grid(r, x0, y, w, 2);
+                return self.draw_skeleton_card_grid_ex(r, x0, y, w, 2, route_tag == 1);
             }
             if self.settings.playback_backend == PlaybackBackend::Local
                 && self.settings.local_sources.is_empty()

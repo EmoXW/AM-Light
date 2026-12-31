@@ -2761,32 +2761,55 @@ impl AppUi {
         y
     }
 
-    /// Placeholder of a square card. `seed` varies the length of its text lines.
-    fn draw_skeleton_card(r: &mut D2DRenderer, rect: RectF, a: f32, seed: usize) {
+    /// Placeholder of a card (`circular = true` for artists). `seed` varies text bar lengths.
+    fn draw_skeleton_card_ex(
+        r: &mut D2DRenderer,
+        rect: RectF,
+        a: f32,
+        seed: usize,
+        circular: bool,
+    ) {
         let cover = RectF::new(rect.x, rect.y, rect.w, rect.w);
-        r.fill_rounded_rect(cover, COVER_RADIUS, Theme::ink(a));
-        r.stroke_rounded_rect_inset(cover, COVER_RADIUS, Theme::ink(0.05 + a * 0.65), 1.0);
+        let rad = if circular { cover.w * 0.5 } else { COVER_RADIUS };
+        r.fill_rounded_rect(cover, rad, Theme::ink(a));
+        r.stroke_rounded_rect_inset(cover, rad, Theme::ink(0.05 + a * 0.65), 1.0);
         let title_w = (rect.w * (0.64 + (seed % 4) as f32 * 0.06)).min(rect.w - 6.0);
         let sub_w = (rect.w * (0.38 + (seed % 3) as f32 * 0.07)).min(rect.w - 16.0);
+        let title_x = if circular {
+            rect.x + (rect.w - title_w) * 0.5
+        } else {
+            rect.x
+        };
+        let sub_x = if circular {
+            rect.x + (rect.w - sub_w) * 0.5
+        } else {
+            rect.x
+        };
         r.fill_rounded_rect(
-            RectF::new(rect.x, cover.bottom() + 11.0, title_w, 12.0),
+            RectF::new(title_x, cover.bottom() + 11.0, title_w, 12.0),
             5.5,
             Theme::ink(a * 1.25),
         );
         r.fill_rounded_rect(
-            RectF::new(rect.x, cover.bottom() + 30.0, sub_w, 10.0),
+            RectF::new(sub_x, cover.bottom() + 30.0, sub_w, 10.0),
             4.5,
             Theme::ink(a * 0.85),
         );
     }
 
-    pub(in crate::app_ui) fn draw_skeleton_card_grid(
+    /// Placeholder of a square card. `seed` varies the length of its text lines.
+    fn draw_skeleton_card(r: &mut D2DRenderer, rect: RectF, a: f32, seed: usize) {
+        Self::draw_skeleton_card_ex(r, rect, a, seed, false);
+    }
+
+    pub(in crate::app_ui) fn draw_skeleton_card_grid_ex(
         &self,
         r: &mut D2DRenderer,
         x0: f32,
         y: f32,
         w: f32,
         rows_n: usize,
+        circular: bool,
     ) -> f32 {
         let gap = 18.0;
         let cols = ((w + gap) / 184.0).floor().clamp(2.0, 7.0) as usize;
@@ -2801,10 +2824,21 @@ impl AppUi {
             for col in 0..cols {
                 let a = self.skeleton_pulse_alpha((row as f32) * 0.48 + (col as f32) * 0.24);
                 let rect = RectF::new(x0 + (col as f32) * (card_w + gap), cy, card_w, card_h);
-                Self::draw_skeleton_card(r, rect, a, row * 5 + col * 3);
+                Self::draw_skeleton_card_ex(r, rect, a, row * 5 + col * 3, circular);
             }
         }
         y + (rows_n as f32) * (card_h + 14.0)
+    }
+
+    pub(in crate::app_ui) fn draw_skeleton_card_grid(
+        &self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+        rows_n: usize,
+    ) -> f32 {
+        self.draw_skeleton_card_grid_ex(r, x0, y, w, rows_n, false)
     }
 
     pub(in crate::app_ui) fn draw_skeleton_track_rows(

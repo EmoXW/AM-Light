@@ -7791,6 +7791,10 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
         if let Some(spoken) = spoken {
             lyrics::add_pronunciation(&mut parsed.lines, &spoken);
         }
+        lyrics::sanitize_parsed_lyrics_transliteration(&mut parsed);
+        if used_roma_only && parsed.lines.iter().all(|l| l.romaji.is_none()) {
+            parsed.source_name = parsed.source_name.replace("·音译", "");
+        }
         for c in credits {
             if !parsed.songwriters.iter().any(|s| s == &c) {
                 parsed.songwriters.push(c);

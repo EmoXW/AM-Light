@@ -75,6 +75,7 @@ impl AppUi {
         lyrics_view.auto_emphasis_fx = settings.lyrics_auto_emphasis_fx;
         lyrics_view.animator.lift_distance_scale = settings.lyrics_lift_distance.scale();
         lyrics_view.animator.latin_by_word = settings.lyrics_latin_by_word;
+        lyrics_view.animator.disable_blur = settings.lyrics_disable_blur;
         lyrics_view.auto_hide_trad_zh_translation = settings.lyrics_auto_hide_trad_zh_translation;
         lyrics_view.show_translation = settings.lyrics_show_translation;
         lyrics_view.show_romaji = settings.lyrics_show_romaji;
@@ -756,6 +757,7 @@ impl AppUi {
             pending_detail_title: String::new(),
             pending_detail_artwork: None,
             pending_detail_motion_url: None,
+            artist_name_id_cache: HashMap::new(),
             context_menu: None,
             menu_nav: Default::default(),
             artist_picker_modal: None,
@@ -3910,6 +3912,7 @@ impl AppUi {
                 self.settings.lyrics_audiolink_enabled.hash(&mut ch);
                 self.settings.perf_monitor_overlay_enabled.hash(&mut ch);
                 self.settings.lyrics_immersive_mode.hash(&mut ch);
+                self.settings.lyrics_disable_blur.hash(&mut ch);
                 self.settings.lyrics_blur_downsample.hash(&mut ch);
                 self.settings.lyrics_show_translation.hash(&mut ch);
                 self.settings.lyrics_auto_hide_trad_zh_translation.hash(&mut ch);

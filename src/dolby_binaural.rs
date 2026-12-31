@@ -264,6 +264,158 @@ static DOLBY_CHANNEL_DISABLED: once_cell::sync::Lazy<Mutex<BTreeSet<u16>>> =
 static DOLBY_CHANNEL_GAINS: once_cell::sync::Lazy<Mutex<BTreeMap<u16, f32>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(BTreeMap::new()));
 static DOLBY_3D_VIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DOLBY_MIX_PRESET_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Built-in spatial channel gain presets for Apple Music Web Dolby Atmos objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DolbyMixPreset {
+    Neutral,
+    VocalFocus,
+    SurroundImmersive,
+    OverheadAtmos,
+    CinemaBass,
+}
+
+impl DolbyMixPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Neutral,
+        Self::VocalFocus,
+        Self::SurroundImmersive,
+        Self::OverheadAtmos,
+        Self::CinemaBass,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "均衡",
+            Self::VocalFocus => "人声突出",
+            Self::SurroundImmersive => "环绕沉浸",
+            Self::OverheadAtmos => "天空声道",
+            Self::CinemaBass => "影院氛围",
+        }
+    }
+
+    const fn as_u32(self) -> u32 {
+        match self {
+            Self::Neutral => 0,
+            Self::VocalFocus => 1,
+            Self::SurroundImmersive => 2,
+            Self::OverheadAtmos => 3,
+            Self::CinemaBass => 4,
+        }
+    }
+
+    fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Neutral),
+            1 => Some(Self::VocalFocus),
+            2 => Some(Self::SurroundImmersive),
+            3 => Some(Self::OverheadAtmos),
+            4 => Some(Self::CinemaBass),
+            _ => None,
+        }
+    }
+
+    /// Computes recommended gain (`0.0..=2.0`) for an object at normalized TS 103 420 `(x, y, z)`
+    /// where `x`: 0=left..1=right, `y`: 0=front..1=back, `z`: 0=ear..1=ceiling.
+    pub fn gain_for_position(self, x: f32, y: f32, z: f32) -> f32 {
+        match self {
+            Self::Neutral => 1.0,
+            Self::VocalFocus => {
+                if (x - 0.5).abs() <= 0.25 && y <= 0.35 && z <= 0.30 {
+                    1.35
+                } else if y <= 0.35 && z <= 0.30 {
+                    0.95
+                } else if z > 0.30 || y >= 0.65 {
+                    0.72
+                } else {
+                    0.78
+                }
+            }
+            Self::SurroundImmersive => {
+                if z >= 0.35 {
+                    1.25
+                } else if y >= 0.35 || (x - 0.5).abs() >= 0.35 {
+                    1.30
+                } else {
+                    0.95
+                }
+            }
+            Self::OverheadAtmos => {
+                if z >= 0.35 {
+                    1.45
+                } else if z >= 0.15 {
+                    1.20
+                } else {
+                    0.90
+                }
+            }
+            Self::CinemaBass => {
+                if y <= 0.35 && z <= 0.15 {
+                    1.25
+                } else {
+                    1.15
+                }
+            }
+        }
+    }
+}
+
+pub fn active_dolby_mix_preset() -> Option<DolbyMixPreset> {
+    DolbyMixPreset::from_u32(DOLBY_MIX_PRESET_BITS.load(Ordering::Acquire))
+}
+
+/// Applies a spatial channel gain preset to all currently visible Dolby objects (and tracks new
+/// dynamic objects appearing later in the track).
+pub fn apply_dolby_mix_preset(preset: DolbyMixPreset) {
+    clear_dolby_solo_objects();
+    DOLBY_CHANNEL_DISABLED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear();
+    let objects: Vec<(u16, f32, f32, f32)> = DOLBY_VISUAL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .snapshot
+        .objects
+        .iter()
+        .map(|o| (o.id, o.x, o.y, o.z))
+        .collect();
+    let mut gains = DOLBY_CHANNEL_GAINS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    gains.clear();
+    if preset != DolbyMixPreset::Neutral {
+        for (id, x, y, z) in objects {
+            let g = preset.gain_for_position(x, y, z);
+            if (g - 1.0).abs() > 1.0e-4 {
+                gains.insert(id, g);
+            }
+        }
+    }
+    DOLBY_MIX_PRESET_BITS.store(preset.as_u32(), Ordering::Release);
+}
+
+fn dolby_default_gain_for_object(id: u16) -> f32 {
+    let Some(preset) = active_dolby_mix_preset() else {
+        return 1.0;
+    };
+    if preset == DolbyMixPreset::Neutral {
+        return 1.0;
+    }
+    let pos = DOLBY_VISUAL
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .snapshot
+        .objects
+        .iter()
+        .find(|o| o.id == id)
+        .map(|o| (o.x, o.y, o.z));
+    match pos {
+        Some((x, y, z)) => preset.gain_for_position(x, y, z),
+        None => 1.0,
+    }
+}
 
 /// Whether an object channel is included in the full Dolby mix (list/marquee toggle).
 pub fn dolby_channel_enabled(id: u16) -> bool {
@@ -282,6 +434,7 @@ pub fn set_dolby_channel_enabled(id: u16, enabled: bool) {
     } else {
         set.insert(id);
     }
+    DOLBY_MIX_PRESET_BITS.store(255, Ordering::Release);
 }
 
 pub fn toggle_dolby_channel_enabled(id: u16) {
@@ -291,6 +444,7 @@ pub fn toggle_dolby_channel_enabled(id: u16) {
     if !set.remove(&id) {
         set.insert(id);
     }
+    DOLBY_MIX_PRESET_BITS.store(255, Ordering::Release);
 }
 
 /// Toggles every listed channel: if all are currently enabled, disable them all;
@@ -310,15 +464,17 @@ pub fn toggle_dolby_channels(ids: &[u16]) {
             set.remove(id);
         }
     }
+    DOLBY_MIX_PRESET_BITS.store(255, Ordering::Release);
 }
 
 pub fn dolby_channel_gain(id: u16) -> f32 {
-    DOLBY_CHANNEL_GAINS
+    let custom = DOLBY_CHANNEL_GAINS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .get(&id)
-        .copied()
-        .unwrap_or(1.0)
+        .copied();
+    custom
+        .unwrap_or_else(|| dolby_default_gain_for_object(id))
         .clamp(0.0, 2.0)
 }
 
@@ -336,6 +492,7 @@ pub fn set_dolby_channel_gain(id: u16, gain: f32) {
     } else {
         gains.insert(id, gain);
     }
+    DOLBY_MIX_PRESET_BITS.store(255, Ordering::Release);
 }
 
 pub fn reset_dolby_channel_mix() {
@@ -347,6 +504,7 @@ pub fn reset_dolby_channel_mix() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clear();
+    DOLBY_MIX_PRESET_BITS.store(DolbyMixPreset::Neutral.as_u32(), Ordering::Release);
 }
 
 pub fn dolby_3d_view() -> bool {
@@ -2265,6 +2423,31 @@ mod tests {
         assert!((pitch + 60.0).abs() < 1.0e-4);
         reset_dolby_head_orientation();
         assert_eq!(dolby_head_orientation(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn dolby_mix_presets_apply_spatial_gains_and_reset_cleanly() {
+        let _guard = ORIENTATION_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        reset_dolby_channel_mix();
+        assert_eq!(active_dolby_mix_preset(), Some(DolbyMixPreset::Neutral));
+        {
+            let mut st = DOLBY_VISUAL.lock().unwrap_or_else(|p| p.into_inner());
+            st.snapshot.objects = vec![
+                DolbyVisualObject { id: 1, x: 0.5, y: 0.1, z: 0.0, active: true, level: 0.8 },
+                DolbyVisualObject { id: 2, x: 0.1, y: 0.8, z: 0.8, active: true, level: 0.6 },
+            ];
+        }
+        apply_dolby_mix_preset(DolbyMixPreset::VocalFocus);
+        assert_eq!(active_dolby_mix_preset(), Some(DolbyMixPreset::VocalFocus));
+        assert!(dolby_channel_gain(1) > dolby_channel_gain(2));
+        apply_dolby_mix_preset(DolbyMixPreset::OverheadAtmos);
+        assert!(dolby_channel_gain(2) > dolby_channel_gain(1));
+        set_dolby_channel_gain(1, 0.5);
+        assert_eq!(active_dolby_mix_preset(), None);
+        reset_dolby_channel_mix();
+        assert_eq!(active_dolby_mix_preset(), Some(DolbyMixPreset::Neutral));
+        assert!((dolby_channel_gain(1) - 1.0).abs() < 1e-5);
+        assert!((dolby_channel_gain(2) - 1.0).abs() < 1e-5);
     }
 
     #[test]

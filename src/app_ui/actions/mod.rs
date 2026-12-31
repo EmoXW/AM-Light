@@ -3585,6 +3585,7 @@ impl AppUi {
                     self.settings.lyrics_auto_hide_trad_zh_translation;
                 self.lyrics_view.translation_track_override = None;
                 self.lyrics_view.invalidate_layout_cache();
+                self.sync_desktop_lyrics();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -3598,6 +3599,7 @@ impl AppUi {
                 }
                 self.settled_home_baseline_valid = false;
                 self.backdrop_fp.valid = false;
+                self.sync_desktop_lyrics();
             }
             UiAction::ToggleLyricsShowRomaji => {
                 self.settings.lyrics_show_romaji = !self.settings.lyrics_show_romaji;
@@ -3935,10 +3937,12 @@ impl AppUi {
             }
             UiAction::ToggleLyricsBlossomMotion => {
                 self.settings.lyrics_blossom_motion = !self.settings.lyrics_blossom_motion;
+                self.settings.lyrics_motion_v2_migrated = true;
                 let cfg = self.settings.blossom_motion_config();
                 self.lyrics_view.blossom_cfg = cfg;
                 self.lyrics_view.animator.blossom_cfg = cfg;
                 self.lyrics_view.animator.reset_word_clamps();
+                self.lyrics_view.invalidate_layout_cache();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }
@@ -4004,6 +4008,16 @@ impl AppUi {
             }
             UiAction::ToggleLyricsEndHoldGlow => {
                 self.settings.lyrics_end_hold_glow = !self.settings.lyrics_end_hold_glow;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
+            UiAction::ToggleLyricsDisableBlur => {
+                self.settings.lyrics_disable_blur = !self.settings.lyrics_disable_blur;
+                self.lyrics_view.animator.disable_blur = self.settings.lyrics_disable_blur;
+                self.lyrics_view.invalidate_layout_cache();
+                self.settled_home_baseline_valid = false;
+                self.backdrop_fp.valid = false;
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }

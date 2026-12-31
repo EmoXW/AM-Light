@@ -144,6 +144,73 @@ impl AppUi {
         } else {
             self.settings.playback_backend
         };
+        let norm_key = clean.to_lowercase();
+        // Fast path 1: instant cache / already-loaded library artist match (0 ms, zero search RTT).
+        let cached_hit = self
+            .artist_name_id_cache
+            .get(&(backend, norm_key.clone()))
+            .cloned()
+            .or_else(|| {
+                self.lib_cards.get("artists").and_then(|cards| {
+                    cards.iter().find_map(|c| {
+                        (is_artist_media_kind(&c.kind)
+                            && c.title.trim().eq_ignore_ascii_case(&clean))
+                        .then(|| {
+                            (
+                                c.kind.clone(),
+                                c.id.clone(),
+                                c.title.clone(),
+                                c.artwork_url.clone(),
+                            )
+                        })
+                    })
+                })
+            });
+        if let Some((kind, id, name, art)) = cached_hit {
+            if self.show_lyrics_overlay {
+                self.show_lyrics_overlay = false;
+                self.sync_fullscreen_eligibility();
+                self.update_viz_subscription();
+            }
+            self.pending_detail_id = id.clone();
+            self.pending_detail_title = name.clone();
+            self.pending_detail_artwork = art;
+            self.pending_detail_motion_url = None;
+            self.navigate_to(PageRoute::ContainerDetail {
+                kind,
+                id,
+                title_hint: name,
+            });
+            return;
+        }
+        // Fast path 2: immediately transition to the circular artist loading page while resolving ID.
+        if self.wake_hwnd != 0 {
+            let pending_kind = match backend {
+                PlaybackBackend::NetEase => "ne-artist",
+                PlaybackBackend::QQMusic => "qq-artist",
+                PlaybackBackend::KuGou => "kg-artist",
+                PlaybackBackend::Local => "local-artist",
+                PlaybackBackend::Bilibili => "bili-up",
+                PlaybackBackend::Spotify => "sp-artist",
+                _ => "artists",
+            }
+            .to_string();
+            let pending_id = format!("resolving:{clean}");
+            if self.show_lyrics_overlay {
+                self.show_lyrics_overlay = false;
+                self.sync_fullscreen_eligibility();
+                self.update_viz_subscription();
+            }
+            self.pending_detail_id = pending_id.clone();
+            self.pending_detail_title = clean.clone();
+            self.pending_detail_artwork = None;
+            self.pending_detail_motion_url = None;
+            self.navigate_to(PageRoute::ContainerDetail {
+                kind: pending_kind,
+                id: pending_id,
+                title_hint: clean.clone(),
+            });
+        }
         let sf = self.settings.storefront.clone();
         let utok = self.am_user_token_opt();
         let ne_ck = non_empty_opt(&self.settings.netease_cookie);

@@ -1022,15 +1022,21 @@ pub fn parse_qq_lyric_payload(json: &Value) -> Option<ParsedLyrics> {
         .map(decode_maybe_base64_text)
         .and_then(|s| clean_qq_secondary_lrc(&s));
 
-    let (secondary, label) = if trans_clean.is_some() {
-        (trans_clean, "QQ 音乐歌词 (LRC + 翻译)")
-    } else if roma_clean.is_some() {
-        (roma_clean, "QQ 音乐歌词 (LRC + 音译)")
+    let label = if trans_clean.is_some() {
+        "QQ 音乐歌词 (LRC + 翻译)"
     } else {
-        (None, "QQ 音乐歌词 (LRC)")
+        "QQ 音乐歌词 (LRC)"
     };
 
-    lyrics::parse_lrc_lyrics(&lrc, secondary.as_deref(), label)
+    let mut parsed = lyrics::parse_lrc_lyrics(&lrc, trans_clean.as_deref(), label)?;
+    if let Some(roma) = roma_clean.as_deref() {
+        lyrics::add_pronunciation(&mut parsed.lines, roma);
+    }
+    lyrics::sanitize_parsed_lyrics_transliteration(&mut parsed);
+    if trans_clean.is_none() && parsed.lines.iter().any(|l| l.romaji.is_some()) {
+        parsed.source_name = "QQ 音乐歌词 (LRC + 音译)".to_string();
+    }
+    Some(parsed)
 }
 
 /// Fetches direct QQ Music LRC + translation / romanization by exact `songmid` using modern

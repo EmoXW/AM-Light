@@ -1831,6 +1831,7 @@ impl AppUi {
         self.lyrics_view.latin_letter_spacing = self.settings.lyrics_latin_letter_spacing;
         self.lyrics_view.lift_distance = self.settings.lyrics_lift_distance;
         self.lyrics_view.animator.lift_distance_scale = self.settings.lyrics_lift_distance.scale();
+        self.lyrics_view.animator.disable_blur = self.settings.lyrics_disable_blur;
         let blossom_cfg = self.settings.blossom_motion_config();
         self.lyrics_view.blossom_cfg = blossom_cfg;
         self.lyrics_view.animator.blossom_cfg = blossom_cfg;

@@ -945,6 +945,61 @@ impl AppUi {
                             });
                             Self::post_ui_wake(hwnd);
                         }
+                    } else if rkey_s == "artists" {
+                        // Progressive first-page paint: show up to 100 artists after 1 RTT,
+                        // then finish remaining pages silently in the background.
+                        if let Ok(first_json) = am_api::fetch_am_api(
+                            path_s.clone(),
+                            Some(utok.clone()),
+                            None,
+                            Some(sf.clone()),
+                        )
+                        .await
+                        {
+                            let first_items = first_json
+                                .get("data")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let first_next = first_json
+                                .get("next")
+                                .and_then(Value::as_str)
+                                .map(|s| s.to_string())
+                                .filter(|s| !s.trim().is_empty());
+                            let total_hint = first_json
+                                .pointer("/meta/total")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize);
+                            let page1_cards = parse_media_cards_slice(&first_items, &dkind_s);
+                            let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                backend,
+                                epoch: sidebar_epoch,
+                                route_key: rkey_s.clone(),
+                                cards: page1_cards,
+                            });
+                            Self::post_ui_wake(hwnd);
+                            if first_next.is_some() {
+                                let all_items = am_api::fetch_am_remaining_pages(
+                                    &path_s,
+                                    first_items,
+                                    first_next,
+                                    total_hint,
+                                    Some(utok),
+                                    Some(sf),
+                                    max_pages,
+                                    true,
+                                )
+                                .await;
+                                let cards = parse_media_cards_slice(&all_items, &dkind_s);
+                                let _ = tx.send(AsyncMsg::LibraryCardsLoaded {
+                                    backend,
+                                    epoch: sidebar_epoch,
+                                    route_key: rkey_s,
+                                    cards,
+                                });
+                                Self::post_ui_wake(hwnd);
+                            }
+                        }
                     } else if let Ok(items) = am_api::fetch_am_paginated_data(
                         &path_s,
                         Some(utok),
@@ -1395,6 +1450,27 @@ impl AppUi {
         {
             data.artwork_url = self.pending_detail_artwork.clone();
         }
+        if is_artist_media_kind(&data.kind)
+            && !data.id.is_empty()
+            && !data.id.starts_with("resolving:")
+            && !data.title.trim().is_empty()
+        {
+            if self.artist_name_id_cache.len() > 512 {
+                self.artist_name_id_cache.clear();
+            }
+            self.artist_name_id_cache.insert(
+                (
+                    self.settings.playback_backend,
+                    data.title.trim().to_lowercase(),
+                ),
+                (
+                    data.kind.clone(),
+                    data.id.clone(),
+                    data.title.clone(),
+                    data.artwork_url.clone(),
+                ),
+            );
+        }
         if data.kind.contains("playlist") {
             self.playlist_cache
                 .upsert_detail(&data, current_unix_sec());
@@ -1723,6 +1799,15 @@ impl AppUi {
             self.detail_extra_tags.clear();
             self.detail_initial_track_index = None;
             self.detail_is_subscribed = None;
+        }
+
+        // Temporary placeholder route while resolving an artist name -> ID in the background.
+        if id.starts_with("resolving:") {
+            self.detail_loading = true;
+            self.detail_data = None;
+            self.detail_error = None;
+            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            return;
         }
 
         // Pure local Apple Music virtual playlist: load instantaneously from local ledger with 0 network calls!
@@ -3071,7 +3156,11 @@ impl AppUi {
                     target_id: id.clone(),
                     artwork_url: art_hint,
                     origin_rect: RectF::new(sb_w + 32.0, 62.0, 228.0, 228.0),
-                    origin_radius: 14.0,
+                    origin_radius: if is_artist_media_kind(kind) {
+                        114.0
+                    } else {
+                        14.0
+                    },
                     origin_from_card: false,
                     palette: init_pal,
                     derived: init_derived,

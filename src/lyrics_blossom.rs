@@ -72,11 +72,11 @@ impl BlossomEmphasisVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BlossomEchoMode {
     /// Native LyricsBlossom rule (short strong emphasis / Hangul).
-    #[default]
     Auto,
     /// Enable echo on all `EMPH` words.
     Force,
     /// Disable motion echo completely.
+    #[default]
     Off,
 }
 
@@ -108,7 +108,7 @@ impl Default for BlossomMotionConfig {
             lift_level: BLOSSOM_LIFT_LEVEL_DEFAULT,
             emphasis_version: BlossomEmphasisVersion::V1,
             glow_boost: BLOSSOM_GLOW_BOOST_DEFAULT,
-            echo_mode: BlossomEchoMode::Auto,
+            echo_mode: BlossomEchoMode::Off,
         }
     }
 }
@@ -747,12 +747,17 @@ impl BlossomWordState {
     }
 
     #[inline]
+    pub fn is_actively_glowing(&self) -> bool {
+        self.glow_intensity > 0.012 || (self.activated && !self.completed_line)
+    }
+
+    #[inline]
     pub fn is_animating(&self) -> bool {
         if self.exiting {
-            return true;
+            return self.exit_timer > 0.001 || !self.normal_lift_spring.is_settled();
         }
         if self.completed_line {
-            return !self.normal_lift_spring.is_settled();
+            return !self.normal_lift_spring.is_settled() || self.glow_intensity > 0.005;
         }
         if !self.activated {
             return false;
@@ -760,7 +765,7 @@ impl BlossomWordState {
         !self.normal_lift_spring.is_settled()
             || !self.word_lift1_spring.is_settled()
             || !self.word_lift2_spring.is_settled()
-            || !self.glow_spring.is_settled()
+            || (!self.glow_spring.is_settled() && self.glow_intensity > 0.005)
             || self.chars.iter().any(|c| {
                 !c.grow_spring.is_settled()
                     || !c.lift_spring.is_settled()

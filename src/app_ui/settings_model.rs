@@ -1175,12 +1175,17 @@ pub struct AppSettings {
     pub lyrics_blossom_glow_boost: f32,
     #[serde(default)]
     pub lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode,
+    /// Marks migration to New Lyrics default-on + echo off (false when loading pre-v2 JSON).
+    #[serde(default)]
+    pub lyrics_motion_v2_migrated: bool,
     #[serde(default = "default_true")]
     pub lyrics_frontier_wave: bool,
     #[serde(default = "default_true")]
     pub lyrics_cjk_wave_shear: bool,
     #[serde(default = "default_true")]
     pub lyrics_end_hold_glow: bool,
+    #[serde(default)]
+    pub lyrics_disable_blur: bool,
     #[serde(default)]
     pub lyrics_blur_downsample: bool,
     #[serde(default)]
@@ -1605,6 +1610,13 @@ impl<'de> serde::Deserialize<'de> for AppSettings {
             .min(crate::lyrics_blossom::BLOSSOM_LIFT_LEVEL_MAX);
         s.lyrics_blossom_glow_boost =
             crate::lyrics_blossom::clamp_glow_boost(s.lyrics_blossom_glow_boost);
+        if !s.lyrics_motion_v2_migrated {
+            s.lyrics_blossom_motion = true;
+            if s.lyrics_blossom_echo_mode == crate::lyrics_blossom::BlossomEchoMode::Auto {
+                s.lyrics_blossom_echo_mode = crate::lyrics_blossom::BlossomEchoMode::Off;
+            }
+            s.lyrics_motion_v2_migrated = true;
+        }
         s.lyrics_font_style = s.lyrics_font_style.normalized();
         Ok(s)
     }
@@ -1698,10 +1710,12 @@ impl Default for AppSettings {
             lyrics_blossom_lift_level: default_lyrics_blossom_lift_level(),
             lyrics_blossom_emphasis_version: crate::lyrics_blossom::BlossomEmphasisVersion::V1,
             lyrics_blossom_glow_boost: default_lyrics_blossom_glow_boost(),
-            lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode::Auto,
+            lyrics_blossom_echo_mode: crate::lyrics_blossom::BlossomEchoMode::Off,
+            lyrics_motion_v2_migrated: true,
             lyrics_frontier_wave: true,
             lyrics_cjk_wave_shear: true,
             lyrics_end_hold_glow: true,
+            lyrics_disable_blur: false,
             lyrics_blur_downsample: false,
             perf_policy: PerfPolicyConfig::default(),
             motion_artwork_enabled: true,
@@ -2913,6 +2927,33 @@ mod visual_render_tier_settings_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyrics_motion_v2_migration_defaults_new_lyrics_on_and_echo_off() {
+        let old_json = serde_json::json!({
+            "lyrics_blossom_motion": false,
+            "lyrics_blossom_echo_mode": "Auto"
+        });
+        let migrated: AppSettings = serde_json::from_value(old_json).expect("migrate legacy json");
+        assert!(migrated.lyrics_motion_v2_migrated);
+        assert!(migrated.lyrics_blossom_motion);
+        assert_eq!(
+            migrated.lyrics_blossom_echo_mode,
+            crate::lyrics_blossom::BlossomEchoMode::Off
+        );
+
+        let opt_out_json = serde_json::json!({
+            "lyrics_motion_v2_migrated": true,
+            "lyrics_blossom_motion": false,
+            "lyrics_blossom_echo_mode": "Auto"
+        });
+        let kept: AppSettings = serde_json::from_value(opt_out_json).expect("keep user opt-out");
+        assert!(!kept.lyrics_blossom_motion);
+        assert_eq!(
+            kept.lyrics_blossom_echo_mode,
+            crate::lyrics_blossom::BlossomEchoMode::Auto
+        );
     }
 }
 

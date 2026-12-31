@@ -1080,6 +1080,8 @@ pub struct LyricsAnimator {
     pub lift_distance_scale: f32,
     /// LyricsBlossom closed-form analytic spring motion config mirrored from `AppSettings`.
     pub blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig,
+    /// Disables depth-of-field blur on inactive lyric lines.
+    pub disable_blur: bool,
     /// Lines take their place at once instead of gliding there.
     pub reduce_motion: bool,
     /// Lyrics without timing: evenly lit, and they stay where the user scrolled them.
@@ -1123,6 +1125,7 @@ impl Default for LyricsAnimator {
             latin_by_word: true,
             lift_distance_scale: LyricsLiftDistance::Large.scale(),
             blossom_cfg: crate::lyrics_blossom::BlossomMotionConfig::default(),
+            disable_blur: false,
             reduce_motion: false,
             plain_text: false,
             column_fade: 1.0,
@@ -1944,6 +1947,7 @@ impl LyricsAnimator {
                 || is_hov
                 || self.user_scroll_until.is_some()
                 || self.plain_text
+                || self.disable_blur
             {
                 0.0
             } else {
@@ -1955,9 +1959,11 @@ impl LyricsAnimator {
                     _ => 5.65,
                 }
             };
-            if !self.layout_initialized {
+            if !self.layout_initialized || self.disable_blur {
                 st.blur_spring.snap(target_sigma);
-                st.rest_alpha.snap(st.rest_alpha.target);
+                if !self.layout_initialized {
+                    st.rest_alpha.snap(st.rest_alpha.target);
+                }
             } else {
                 st.blur_spring.target = target_sigma;
             }
@@ -1990,9 +1996,23 @@ impl LyricsAnimator {
                 playhead_sec + Self::SWEEP_HEADSTART_SEC
             };
 
-            // Step per-syllable & per-unit lift springs ONLY for active lines OR recently-active lines
-            // settling back to 0.0 (skips 98%+ of idle offscreen lines in O(1)!).
-            if is_sel || st.has_active_lifts {
+            // When New Lyrics (`blossom_cfg.enabled`) is active, skip all legacy lift springs so
+            // old and new motion never conflict or waste CPU.
+            let blossom_mode = self.blossom_cfg.enabled && !self.reduce_motion;
+            if blossom_mode {
+                if st.has_active_lifts {
+                    for sp in st
+                        .syllable_lifts
+                        .iter_mut()
+                        .chain(st.bg_syllable_lifts.iter_mut())
+                        .chain(st.char_lifts.iter_mut())
+                        .chain(st.bg_char_lifts.iter_mut())
+                    {
+                        sp.snap(0.0);
+                    }
+                    st.has_active_lifts = false;
+                }
+            } else if is_sel || st.has_active_lifts {
                 let lift_dt = if is_sel || is_hitch {
                     dt_clean
                 } else {
@@ -2104,8 +2124,8 @@ impl LyricsAnimator {
                 st.has_active_lifts = any_lift_active;
             }
 
-            // Step LyricsBlossom analytic spring state (per-word/per-char lift, scale, spread, echo).
-            if self.blossom_cfg.enabled && !self.reduce_motion {
+            // Step New Lyrics analytic spring state (per-word/per-char lift, scale, spread, echo).
+            if blossom_mode {
                 let main_units = line.units_for_mode(self.latin_by_word);
                 let bg_units = line.bg_units_for_mode(self.latin_by_word);
                 st.blossom.ensure_synced(main_units, bg_units, self.latin_by_word);
@@ -4140,8 +4160,8 @@ pub fn parse_krc_lyrics(krc: &str) -> Option<ParsedLyrics> {
             .filter(|s| !s.is_empty() && s != main_text.trim());
         let romaji = romajis
             .get(row_i)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != main_text.trim());
+            .and_then(|s| sanitize_pronunciation_text(&main_text, s))
+            .filter(|s| s != main_text.trim());
         let is_rtl = contains_rtl_chars(&main_text);
         let word_cjk_units = build_word_cjk_units_from_syllables(&syllables);
         let char_units = build_char_units_from_syllables(&syllables);
@@ -4303,6 +4323,114 @@ fn parse_lrc_timestamp_map_with_default_offset(
     parse_lrc_timestamp_map_with_clears_and_offset(lrc, default_offset_sec).0
 }
 
+/// Returns `true` when `candidate` is a Chinese homophone transliteration ("中文音译 / 空耳")
+/// rather than Latin romaji/romanization, pinyin, Hangul, or a valid Japanese kana reading.
+pub(crate) fn is_chinese_homophone_transliteration(primary: &str, candidate: &str) -> bool {
+    let mut han_count = 0usize;
+    let mut kana_count = 0usize;
+    let mut all_han_in_primary = true;
+    for c in candidate.chars() {
+        if is_hanzi_char(c) {
+            han_count += 1;
+            if !primary.contains(c) {
+                all_han_in_primary = false;
+            }
+        } else if is_kana_char(c) {
+            kana_count += 1;
+        }
+    }
+    if han_count == 0 {
+        return false;
+    }
+    // Genuine Japanese furigana/kana readings mix kana with kanji verbatim from `primary`.
+    // Everything else containing Han characters (e.g. `半们 gip破叫 嘎够 比喔内`, `哟鲁尼 卡克鲁`)
+    // is Chinese homophone transliteration (空耳).
+    !(kana_count > 0 && kana_count > han_count && all_han_in_primary)
+}
+
+/// Returns `true` when a line on a Hangul/Kana track fuses lowercase ASCII phonetics directly
+/// onto Han characters (e.g. `gip破叫`), a hallmark of misfiled Korean/Japanese Chinese 空耳.
+pub(crate) fn is_mixed_han_latin_kong_er_line(primary: &str, text: &str) -> bool {
+    let primary_foreign = primary
+        .chars()
+        .any(|c| is_hangul_char(c) || is_kana_char(c));
+    if !primary_foreign {
+        return false;
+    }
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        if let Some(p) = prev {
+            let fused = (p.is_ascii_lowercase() && is_hanzi_char(c))
+                || (is_hanzi_char(p) && c.is_ascii_lowercase());
+            if fused {
+                return true;
+            }
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+/// Normalizes a pronunciation/romaji line and strips Chinese homophone transliterations (空耳).
+pub(crate) fn sanitize_pronunciation_text(primary: &str, candidate: &str) -> Option<String> {
+    let collapsed = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if is_chinese_homophone_transliteration(primary, &collapsed) {
+        return None;
+    }
+    Some(collapsed)
+}
+
+/// Cleans misplaced `translation` <-> `romaji` slots and strips Chinese homophone 空耳
+/// transliterations across a parsed lyric payload.
+pub(crate) fn sanitize_parsed_lyrics_transliteration(parsed: &mut ParsedLyrics) {
+    let legacy_roma_in_trans = parsed.source_name.contains("音译")
+        && parsed.lines.iter().all(|l| l.romaji.is_none())
+        && parsed.lines.iter().any(|l| l.translation.is_some());
+    if legacy_roma_in_trans {
+        for line in &mut parsed.lines {
+            if let Some(tr) = line.translation.take() {
+                line.romaji = sanitize_pronunciation_text(&line.text, &tr);
+            }
+        }
+    }
+    for line in &mut parsed.lines {
+        if let Some(rom) = line.romaji.take() {
+            line.romaji = sanitize_pronunciation_text(&line.text, &rom);
+        }
+    }
+    let trans_lines: Vec<usize> = parsed
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.translation.as_deref().filter(|s| !s.trim().is_empty()).map(|_| i))
+        .collect();
+    if !trans_lines.is_empty() {
+        let kong_er_count = trans_lines
+            .iter()
+            .filter(|&&i| {
+                let l = &parsed.lines[i];
+                l.translation
+                    .as_deref()
+                    .is_some_and(|tr| is_mixed_han_latin_kong_er_line(&l.text, tr))
+            })
+            .count();
+        if kong_er_count >= 1 && (kong_er_count * 2 >= trans_lines.len() || parsed.source_name.contains("音译")) {
+            for i in trans_lines {
+                let l = &mut parsed.lines[i];
+                if l.translation
+                    .as_deref()
+                    .is_some_and(|tr| is_mixed_han_latin_kong_er_line(&l.text, tr) || is_chinese_homophone_transliteration(&l.text, tr))
+                {
+                    l.translation = None;
+                }
+            }
+        }
+    }
+}
+
 /// Gives each line its pronunciation from a line-timed text of the same song.
 pub(crate) fn add_pronunciation(lines: &mut [LyricLine], lrc: &str) {
     let spoken = parse_lrc_timestamp_map_with_default_offset(lrc, 0.0);
@@ -4311,7 +4439,7 @@ pub(crate) fn add_pronunciation(lines: &mut [LyricLine], lrc: &str) {
     for (line, pair) in lines.iter_mut().zip(pairs) {
         let text = pair.map(|i| spoken[i].1.trim()).filter(|s| !s.is_empty());
         if let (None, Some(text)) = (&line.romaji, text) {
-            line.romaji = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+            line.romaji = sanitize_pronunciation_text(&line.text, text);
         }
     }
 }
@@ -5768,7 +5896,7 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 4;
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 5;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -5785,8 +5913,9 @@ struct DiskOnlineLyricsEntry {
 }
 
 impl DiskOnlineLyricsEntry {
-    /// Saved before version 3, when a translation could be stored with the wrong line, or before
-    /// version 4, when the pronunciation stood in place of a translation or was left out.
+    /// Saved before version 3, when a translation could be stored with the wrong line, before
+    /// version 4, when the pronunciation stood in place of a translation or was left out, or
+    /// before version 5, when Chinese homophone transliteration (空耳) could leak into lyrics.
     fn is_outdated(&self) -> bool {
         let lines = &self.lyrics.lines;
         let no_pronunciation = self.version < 4
@@ -5794,7 +5923,15 @@ impl DiskOnlineLyricsEntry {
             && lines.iter().all(|l| l.romaji.is_none())
             && (self.lyrics.source_name.contains("音译")
                 || crate::furigana::is_japanese(&self.lyrics));
-        (self.version < 3 || no_pronunciation) && lines.iter().any(|l| l.translation.is_some())
+        let stale_kong_er = self.version < 5
+            && (self.lyrics.source_name.contains("音译")
+                || lines.iter().any(|l| {
+                    l.romaji
+                        .as_deref()
+                        .is_some_and(|r| is_chinese_homophone_transliteration(&l.text, r))
+                }));
+        ((self.version < 3 || no_pronunciation) && lines.iter().any(|l| l.translation.is_some()))
+            || stale_kong_er
     }
 }
 
@@ -5927,11 +6064,12 @@ fn load_local_online_lyrics_disk_cache_entry(key: &str) -> Option<DiskOnlineLyri
     let dir = online_lyrics_cache_dir()?;
     let path = online_lyrics_cache_file_path(&dir, key);
     let raw = std::fs::read(&path).ok()?;
-    let entry: DiskOnlineLyricsEntry = serde_json::from_slice(&raw).ok()?;
+    let mut entry: DiskOnlineLyricsEntry = serde_json::from_slice(&raw).ok()?;
     let valid_version = (1..=LOCAL_ONLINE_LYRICS_CACHE_VERSION).contains(&entry.version);
     if !valid_version || entry.key != key || entry.lyrics.lines.is_empty() {
         return None;
     }
+    sanitize_parsed_lyrics_transliteration(&mut entry.lyrics);
     Some(entry)
 }
 
@@ -10125,6 +10263,35 @@ mod tests {
         assert!(!entry(3, "tomorrow", None).is_outdated());
         assert!(!entry(4, "明日の空", None).is_outdated(), "there is none: do not ask each time");
         assert!(entry(2, "tomorrow", None).is_outdated());
+    }
+
+    #[test]
+    fn chinese_homophone_transliteration_is_stripped_while_latin_romaji_is_kept() {
+        let primary = "밤은 깊어져 가고 비워낸";
+        assert!(is_chinese_homophone_transliteration(primary, "半们 gip破叫 嘎够 比喔内"));
+        assert_eq!(sanitize_pronunciation_text(primary, "半们 gip破叫 嘎够 比喔内"), None);
+        assert!(is_mixed_han_latin_kong_er_line(primary, "半们 gip破叫 嘎够 比喔内"));
+        assert_eq!(
+            sanitize_pronunciation_text(primary, "bam-eun  gip-eo-jyeo"),
+            Some("bam-eun gip-eo-jyeo".to_string())
+        );
+
+        let mut parsed =
+            parse_lrc_lyrics(&format!("[00:01.00]{primary}\n"), Some("[00:01.00]半们 gip破叫 嘎够 比喔内\n"), "QQ 音乐歌词 (LRC + 音译)").unwrap();
+        sanitize_parsed_lyrics_transliteration(&mut parsed);
+        assert_eq!(parsed.lines[0].romaji, None);
+        assert_eq!(parsed.lines[0].translation, None);
+    }
+
+    #[test]
+    fn disable_blur_snaps_target_sigma_to_zero_and_blossom_skips_legacy_lifts() {
+        let parsed = parse_lrc_lyrics("[00:01.00]first\n[00:05.00]second\n", None, "test").unwrap();
+        let mut anim = LyricsAnimator::default();
+        anim.disable_blur = true;
+        anim.blossom_cfg.enabled = true;
+        anim.step(&parsed, 1.0, 0.016, 720.0);
+        assert!(anim.line_states.iter().all(|s| s.blur_spring.value == 0.0));
+        assert!(anim.line_states.iter().all(|s| s.char_lifts.is_empty()));
     }
 
     #[tokio::test]

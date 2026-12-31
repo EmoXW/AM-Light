@@ -441,7 +441,11 @@ impl AppUi {
                     artwork_url: card.artwork_url.clone(),
                     motion_video_url: None,
                     card_rect: draw_r,
-                    card_radius: radius,
+                    card_radius: if is_artist_media_kind(&card.kind) {
+                        draw_r.w * 0.5
+                    } else {
+                        radius
+                    },
                 }
             };
             push_clipped(&mut self.hit_regions, area, rect, open_action);
@@ -564,7 +568,11 @@ impl AppUi {
                 artwork_url: card.artwork_url.clone(),
                 motion_video_url: None,
                 card_rect: cover,
-                card_radius: radius,
+                card_radius: if is_artist_media_kind(&card.kind) {
+                    cover.w * 0.5
+                } else {
+                    radius
+                },
             };
             push_clipped(&mut self.hit_regions, area, rect, open);
             push_clipped(
@@ -1003,7 +1011,11 @@ impl AppUi {
                     artwork_url: card.artwork_url.clone(),
                     motion_video_url: None,
                     card_rect: rect,
-                    card_radius: radius,
+                    card_radius: if is_artist_media_kind(&card.kind) {
+                        rect.w * 0.5
+                    } else {
+                        radius
+                    },
                 },
             );
             push_clipped(

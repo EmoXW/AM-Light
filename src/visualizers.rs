@@ -527,9 +527,10 @@ fn v3_norm(a: [f32; 3]) -> [f32; 3] {
 
 #[cfg(feature = "full-app")]
 fn dolby_camera(area: RectF) -> DolbyCam {
-    // Fixed three-quarter view from the front-right above the listener.
-    let pos = [1.85, 2.65, 1.95];
-    let target = [0.0, -0.15, 0.92];
+    // Natural behind-and-above listener view looking forward into the room (+Y):
+    // Left (-X) maps screen-left, Right (+X) maps screen-right, Front (+Y) ahead, Up (+Z) up.
+    let pos = [0.78, -3.35, 2.15];
+    let target = [0.0, 0.08, 0.96];
     let fwd = v3_norm(v3_sub(target, pos));
     let right = v3_norm(v3_cross(fwd, [0.0, 0.0, 1.0]));
     let up = v3_cross(right, fwd);
@@ -538,9 +539,9 @@ fn dolby_camera(area: RectF) -> DolbyCam {
         right,
         up,
         fwd,
-        focal: area.w.min(area.h) * 0.82,
+        focal: area.w.min(area.h) * 0.80,
         cx: area.x + area.w * 0.5,
-        cy: area.y + area.h * 0.53,
+        cy: area.y + area.h * 0.52,
     }
 }
 
@@ -624,28 +625,38 @@ fn draw_dolby_head_stage_3d(
             }
         }
     }
-    // Front label near the near-side floor edge.
-    if let Some((fx, fy, _)) = dolby_project(&cam, [0.0, 0.92, 0.06]) {
-        r.draw_mono_text(
-            "FRONT",
-            RectF::new(fx - 26.0, fy + 2.0, 52.0, 12.0),
-            8.2,
-            600,
-            Color::rgba(210, 226, 246, 0.42),
-            TextAlign::Center,
-            true,
-        );
+    // Directional markers around the room cube.
+    for (world_pt, lbl) in [
+        ([0.0, 1.06, 1.96], "前 FRONT"),
+        ([0.0, -1.06, 0.04], "后"),
+        ([-1.10, 0.0, 0.05], "左 L"),
+        ([1.10, 0.0, 0.05], "右 R"),
+        ([0.0, 0.0, 2.18], "顶 TOP"),
+    ] {
+        if let Some((lx, ly, _)) = dolby_project(&cam, world_pt) {
+            r.draw_mono_text(
+                lbl,
+                RectF::new(lx - 32.0, ly - 6.0, 64.0, 12.0),
+                8.0,
+                600,
+                Color::rgba(210, 226, 246, 0.46),
+                TextAlign::Center,
+                true,
+            );
+        }
     }
 
     let head_world = [0.0f32, 0.0, 1.0];
     let yaw = snap.yaw_deg.to_radians();
     let pitch = snap.pitch_deg.to_radians();
+    // Full orthonormal 3D head basis `(head_right, head_forward, head_up)`.
     let head_forward = [
         yaw.sin() * pitch.cos(),
         yaw.cos() * pitch.cos(),
         pitch.sin(),
     ];
     let head_right = [yaw.cos(), -yaw.sin(), 0.0];
+    let head_up = v3_norm(v3_cross(head_right, head_forward));
 
     // Collect drawable items and sort far -> near so the head occludes the room.
     enum Item {
@@ -758,21 +769,20 @@ fn draw_dolby_head_stage_3d(
             }
             Item::Head(world) => {
                 let (hx, hy, depth) = dolby_project(&cam, world).unwrap_or((head_screen.0, head_screen.1, 3.0));
-                let radius = (cam.focal * 0.35 / depth).clamp(10.0, 84.0);
+                let radius = (cam.focal * 0.31 / depth).clamp(11.0, 74.0);
                 head_screen = (hx, hy, radius);
-                // Shaded sphere silhouette.
-                r.fill_circle(hx, hy, radius, Theme::TEXT_PRIMARY.with_alpha(0.11));
-                let silhouette = circle_pts_for(hx, hy, radius, 30);
-                r.draw_polyline(&silhouette, Theme::TEXT_SECONDARY.with_alpha(0.68), 1.5, true);
-                // Horizontal and vertical head rings in 3D.
-                let make_ring = |axis_a: [f32; 3], axis_b: [f32; 3], radius_world: f32| {
-                    let mut pts = Vec::with_capacity(25);
-                    for i in 0..24 {
-                        let angle = i as f32 / 24.0 * TAU;
+
+                let add_scaled = |a: [f32; 3], b: [f32; 3], s: f32| -> [f32; 3] {
+                    [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
+                };
+                let make_head_ring = |axis_a: [f32; 3], axis_b: [f32; 3], rx: f32, ry: f32, n: usize| {
+                    let mut pts = Vec::with_capacity(n + 1);
+                    for i in 0..n {
+                        let angle = i as f32 / n as f32 * TAU;
                         let p = [
-                            world[0] + axis_a[0] * radius_world * angle.cos() + axis_b[0] * radius_world * angle.sin(),
-                            world[1] + axis_a[1] * radius_world * angle.cos() + axis_b[1] * radius_world * angle.sin(),
-                            world[2] + axis_a[2] * radius_world * angle.cos() + axis_b[2] * radius_world * angle.sin(),
+                            world[0] + axis_a[0] * rx * angle.cos() + axis_b[0] * ry * angle.sin(),
+                            world[1] + axis_a[1] * rx * angle.cos() + axis_b[1] * ry * angle.sin(),
+                            world[2] + axis_a[2] * rx * angle.cos() + axis_b[2] * ry * angle.sin(),
                         ];
                         if let Some((sx, sy, _)) = dolby_project(&cam, p) {
                             pts.push((sx, sy));
@@ -780,59 +790,112 @@ fn draw_dolby_head_stage_3d(
                     }
                     pts
                 };
-                let horizontal = make_ring([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.27);
-                if horizontal.len() > 2 {
-                    r.draw_polyline(&horizontal, Theme::TEXT_SECONDARY.with_alpha(0.28), 1.0, true);
-                }
-                let vertical = make_ring([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.27);
-                if vertical.len() > 2 {
-                    r.draw_polyline(&vertical, Theme::TEXT_SECONDARY.with_alpha(0.20), 1.0, true);
-                }
-                // Ears.
-                for sign in [-1.0f32, 1.0] {
-                    let ear = [
-                        world[0] + head_right[0] * 0.29 * sign,
-                        world[1] + head_right[1] * 0.29 * sign,
-                        world[2],
-                    ];
-                    if let Some((ex, ey, ed)) = dolby_project(&cam, ear) {
-                        let er = (radius * 0.20 * (depth / ed).clamp(0.7, 1.4)).clamp(2.5, 12.0);
-                        r.fill_circle(ex, ey, er, Theme::TEXT_SECONDARY.with_alpha(0.34));
+                let draw_earcup = |sign: f32| {
+                    let ear_c = add_scaled(world, head_right, 0.255 * sign);
+                    if let Some((ex, ey, ed)) = dolby_project(&cam, ear_c) {
+                        let er = (radius * 0.28 * (depth / ed).clamp(0.72, 1.38)).clamp(3.2, 16.0);
+                        r.fill_circle(ex, ey, er * 1.12, Color::rgba(14, 18, 26, 0.85));
+                        r.fill_circle(ex, ey, er, Theme::TEXT_SECONDARY.with_alpha(0.36));
+                        let rim = circle_pts_for(ex, ey, er, 18);
+                        r.draw_polyline(&rim, Theme::accent().with_alpha(0.55), 1.25, true);
+                        r.fill_circle(ex, ey, er * 0.48, Theme::TEXT_PRIMARY.with_alpha(0.16));
+                    }
+                };
+
+                // 1. Subtle neck & shoulders silhouette anchored beneath listener head.
+                let neck_top = [world[0], world[1], world[2] - 0.19];
+                let neck_bot = [world[0], world[1], world[2] - 0.39];
+                if let (Some(nt), Some(nb)) = (dolby_project(&cam, neck_top), dolby_project(&cam, neck_bot)) {
+                    let neck_w = radius * 0.56;
+                    r.draw_line(nt.0 - neck_w * 0.32, nt.1, nb.0 - neck_w * 0.36, nb.1, Theme::TEXT_SECONDARY.with_alpha(0.24), 1.6);
+                    r.draw_line(nt.0 + neck_w * 0.32, nt.1, nb.0 + neck_w * 0.36, nb.1, Theme::TEXT_SECONDARY.with_alpha(0.24), 1.6);
+                    let mut shoulders = Vec::with_capacity(13);
+                    for i in 0..=12 {
+                        let a = std::f32::consts::PI * (i as f32 / 12.0);
+                        let p = [
+                            world[0] + head_right[0] * (0.48 * a.cos()) - head_forward[0] * (0.04),
+                            world[1] + head_right[1] * (0.48 * a.cos()) - head_forward[1] * (0.04),
+                            world[2] - 0.52 + 0.16 * a.sin(),
+                        ];
+                        if let Some((sx, sy, _)) = dolby_project(&cam, p) {
+                            shoulders.push((sx, sy));
+                        }
+                    }
+                    if shoulders.len() > 2 {
+                        r.draw_polyline(&shoulders, Theme::TEXT_SECONDARY.with_alpha(0.32), 1.5, false);
                     }
                 }
-                // Nose pointing in head-forward direction.
-                let nose_tip = [
-                    world[0] + head_forward[0] * 0.43,
-                    world[1] + head_forward[1] * 0.43,
-                    world[2] + head_forward[2] * 0.43 - 0.03,
-                ];
-                let nose_left = [
-                    world[0] + head_forward[0] * 0.23 - head_right[0] * 0.11,
-                    world[1] + head_forward[1] * 0.23 - head_right[1] * 0.11,
-                    world[2] + head_forward[2] * 0.23,
-                ];
-                let nose_right = [
-                    world[0] + head_forward[0] * 0.23 + head_right[0] * 0.11,
-                    world[1] + head_forward[1] * 0.23 + head_right[1] * 0.11,
-                    world[2] + head_forward[2] * 0.23,
-                ];
+
+                // 2. Far-side headphone earcup (depth-sorted relative to camera).
+                let left_d = dolby_project(&cam, add_scaled(world, head_right, -0.255)).map(|p| p.2).unwrap_or(depth);
+                let right_d = dolby_project(&cam, add_scaled(world, head_right, 0.255)).map(|p| p.2).unwrap_or(depth);
+                let (far_sign, near_sign) = if left_d >= right_d { (-1.0f32, 1.0f32) } else { (1.0f32, -1.0f32) };
+                draw_earcup(far_sign);
+
+                // 3. Shaded 3D cranium with soft key light and rim highlight.
+                r.fill_circle(hx, hy, radius, Color::rgba(22, 28, 40, 0.72));
+                r.fill_radial_glow(
+                    hx - radius * 0.28,
+                    hy - radius * 0.30,
+                    radius * 1.15,
+                    radius * 1.15,
+                    Color::rgba(218, 232, 255, 0.30),
+                    Color::rgba(20, 26, 38, 0.0),
+                );
+                let silhouette = circle_pts_for(hx, hy, radius, 34);
+                r.draw_polyline(&silhouette, Theme::TEXT_PRIMARY.with_alpha(0.55), 1.5, true);
+
+                // Rotated 3D head equator & meridian rings.
+                let equator = make_head_ring(head_right, head_forward, 0.23, 0.26, 28);
+                if equator.len() > 2 {
+                    r.draw_polyline(&equator, Color::rgba(195, 220, 255, 0.30), 1.0, true);
+                }
+                let meridian = make_head_ring(head_forward, head_up, 0.26, 0.28, 28);
+                if meridian.len() > 2 {
+                    r.draw_polyline(&meridian, Color::rgba(195, 220, 255, 0.22), 1.0, true);
+                }
+
+                // 4. Sculpted over-ear headphone headband arc spanning `head_right` over `head_up`.
+                let mut band = Vec::with_capacity(19);
+                for i in 0..=18 {
+                    let a = std::f32::consts::PI * (i as f32 / 18.0);
+                    let p = [
+                        world[0] + head_right[0] * (0.265 * a.cos()) + head_up[0] * (0.31 * a.sin()),
+                        world[1] + head_right[1] * (0.265 * a.cos()) + head_up[1] * (0.31 * a.sin()),
+                        world[2] + head_right[2] * (0.265 * a.cos()) + head_up[2] * (0.31 * a.sin()),
+                    ];
+                    if let Some((sx, sy, _)) = dolby_project(&cam, p) {
+                        band.push((sx, sy));
+                    }
+                }
+                if band.len() > 2 {
+                    r.draw_polyline(&band, Theme::TEXT_PRIMARY.with_alpha(0.76), 3.0, false);
+                    r.draw_polyline(&band, Theme::accent().with_alpha(0.45), 1.1, false);
+                }
+
+                // 5. Nose bridge + soft forward listening gaze beam.
+                let nose_tip = add_scaled(add_scaled(world, head_forward, 0.38), head_up, -0.02);
+                let nose_left = add_scaled(add_scaled(world, head_forward, 0.22), head_right, -0.09);
+                let nose_right = add_scaled(add_scaled(world, head_forward, 0.22), head_right, 0.09);
                 if let (Some(a), Some(b), Some(c)) = (
                     dolby_project(&cam, nose_left),
                     dolby_project(&cam, nose_tip),
                     dolby_project(&cam, nose_right),
                 ) {
                     let tri = [(a.0, a.1), (b.0, b.1), (c.0, c.1)];
-                    r.draw_polyline(&tri, Theme::TEXT_SECONDARY.with_alpha(0.72), 1.3, true);
+                    r.draw_polyline(&tri, Theme::TEXT_PRIMARY.with_alpha(0.82), 1.4, true);
                 }
-                // Small direction marker for the simulated yaw.
-                let marker_world = [
-                    world[0] + head_forward[0] * 0.58,
-                    world[1] + head_forward[1] * 0.58,
-                    world[2] + head_forward[2] * 0.58,
-                ];
-                if let Some((mx, my, _)) = dolby_project(&cam, marker_world) {
-                    r.fill_circle(mx, my, 2.6, Theme::accent().with_alpha(0.95));
+                let gaze_end = add_scaled(world, head_forward, 0.68);
+                if let (Some(gs), Some(ge)) = (
+                    dolby_project(&cam, add_scaled(world, head_forward, 0.32)),
+                    dolby_project(&cam, gaze_end),
+                ) {
+                    r.draw_line(gs.0, gs.1, ge.0, ge.1, Theme::accent().with_alpha(0.68), 1.8);
+                    r.fill_circle(ge.0, ge.1, 3.0, Theme::accent().with_alpha(0.95));
                 }
+
+                // 6. Near-side headphone earcup drawn over the cranium edge.
+                draw_earcup(near_sign);
             }
         }
     }
@@ -840,29 +903,104 @@ fn draw_dolby_head_stage_3d(
     (head_screen.0, head_screen.1, (head_screen.2 * 1.15).max(20.0), None)
 }
 
-/// Per-channel list with enable checkbox, solo/focus row, live level bar and
-/// gain slider (0..200%).
+/// Per-channel list with preset pills, reset mix button, enable checkbox,
+/// solo/focus row, live level bar and gain slider (0..200%).
 #[cfg(feature = "full-app")]
 fn draw_dolby_channel_list(
     r: &mut D2DRenderer,
     area: RectF,
     snap: &crate::dolby_binaural::DolbyVisualSnapshot,
     rows: &mut Vec<DolbyRowHit>,
+    reset_mix_hit: &mut Option<RectF>,
+    preset_hits: &mut Vec<(crate::dolby_binaural::DolbyMixPreset, RectF)>,
 ) {
+    preset_hits.clear();
+    *reset_mix_hit = None;
     if area.w < 80.0 || area.h < 24.0 || snap.objects.is_empty() {
         return;
     }
     r.fill_rounded_rect(area, 8.0, Color::rgba(255, 255, 255, 0.035));
     r.draw_mono_text(
         "通道",
-        RectF::new(area.x + 7.0, area.y + 3.0, 60.0, 11.0),
+        RectF::new(area.x + 7.0, area.y + 4.0, 56.0, 12.0),
         8.5,
         600,
         Theme::TEXT_SECONDARY.with_alpha(0.72),
         TextAlign::Left,
         true,
     );
-    let list_top = area.y + 15.0;
+    let active_preset = crate::dolby_binaural::active_dolby_mix_preset();
+    let mix_modified = active_preset != Some(crate::dolby_binaural::DolbyMixPreset::Neutral);
+    let reset_w = 50.0f32.min((area.w - 46.0).max(34.0));
+    let reset_btn = RectF::new(area.right() - reset_w - 5.0, area.y + 2.5, reset_w, 15.0);
+    r.fill_rounded_rect(
+        reset_btn,
+        7.5,
+        if mix_modified {
+            Theme::accent().with_alpha(0.22)
+        } else {
+            Color::rgba(255, 255, 255, 0.08)
+        },
+    );
+    r.draw_mono_text(
+        "重置音量",
+        reset_btn,
+        7.8,
+        600,
+        if mix_modified {
+            Theme::TEXT_PRIMARY.with_alpha(0.95)
+        } else {
+            Theme::TEXT_SECONDARY.with_alpha(0.78)
+        },
+        TextAlign::Center,
+        true,
+    );
+    *reset_mix_hit = Some(reset_btn);
+
+    let mut list_top = area.y + 20.0;
+    if area.h >= 96.0 {
+        let presets = crate::dolby_binaural::DolbyMixPreset::ALL;
+        let p_gap = 3.0f32;
+        let cols = if area.w >= 198.0 { 5usize } else { 3usize };
+        let rows_n = presets.len().div_ceil(cols);
+        let pill_h = 15.0f32;
+        let pill_w = ((area.w - 10.0 - p_gap * (cols as f32 - 1.0)) / cols as f32).max(24.0);
+        for (i, preset) in presets.iter().copied().enumerate() {
+            let row_i = i / cols;
+            let col_i = i % cols;
+            let pr = RectF::new(
+                area.x + 5.0 + col_i as f32 * (pill_w + p_gap),
+                list_top + row_i as f32 * (pill_h + 2.5),
+                pill_w,
+                pill_h,
+            );
+            let sel = active_preset == Some(preset);
+            r.fill_rounded_rect(
+                pr,
+                7.5,
+                if sel {
+                    Theme::accent().with_alpha(0.26)
+                } else {
+                    Color::rgba(255, 255, 255, 0.07)
+                },
+            );
+            r.draw_mono_text(
+                preset.label(),
+                pr,
+                7.4,
+                if sel { 650 } else { 500 },
+                if sel {
+                    Theme::TEXT_PRIMARY.with_alpha(0.96)
+                } else {
+                    Theme::TEXT_SECONDARY.with_alpha(0.78)
+                },
+                TextAlign::Center,
+                true,
+            );
+            preset_hits.push((preset, pr));
+        }
+        list_top += rows_n as f32 * (pill_h + 2.5) + 2.5;
+    }
     let available = (area.bottom() - list_top - 2.0).max(20.0);
     let row_h = (available / snap.objects.len().max(1) as f32).clamp(9.0, 21.0);
     let selection_active = !snap.selected_object_ids.is_empty();
@@ -2401,6 +2539,13 @@ pub struct VisualizerState {
     pub dolby_row_hits: Vec<DolbyRowHit>,
     /// 2D/3D view toggle hit rectangle in the Dolby card header.
     pub dolby_view_toggle_hit: Option<RectF>,
+    /// 1-click head orientation reset button in the Dolby card header.
+    pub dolby_reset_orientation_hit: Option<RectF>,
+    /// 1-click channel volume/mix reset button in the Dolby channel list.
+    pub dolby_reset_mix_hit: Option<RectF>,
+    /// Spatial channel gain preset buttons in the Dolby channel list.
+    #[cfg(feature = "full-app")]
+    pub dolby_preset_hits: Vec<(crate::dolby_binaural::DolbyMixPreset, RectF)>,
     /// Active marquee selection rectangle on the Dolby stage.
     pub dolby_marquee: Option<RectF>,
 
@@ -2708,6 +2853,10 @@ impl Default for VisualizerState {
             dolby_object_hits: Vec::new(),
             dolby_row_hits: Vec::new(),
             dolby_view_toggle_hit: None,
+            dolby_reset_orientation_hit: None,
+            dolby_reset_mix_hit: None,
+            #[cfg(feature = "full-app")]
+            dolby_preset_hits: Vec::new(),
             dolby_marquee: None,
             custom_viz_plugins_dir_override: None,
             custom_viz_guard_dir_override: None,
@@ -3213,6 +3362,10 @@ impl VisualizerState {
         self.dolby_object_hits.clear();
         self.dolby_row_hits.clear();
         self.dolby_view_toggle_hit = None;
+        self.dolby_reset_orientation_hit = None;
+        self.dolby_reset_mix_hit = None;
+        #[cfg(feature = "full-app")]
+        self.dolby_preset_hits.clear();
         self.dolby_marquee = None;
         crate::audio_viz::set_active_viz_style_inspector(false);
         crate::audio_viz::set_active_viz_style_soundfield(false);
@@ -5080,6 +5233,10 @@ impl VisualizerState {
         self.dolby_object_hits.clear();
         self.dolby_row_hits.clear();
         self.dolby_view_toggle_hit = None;
+        self.dolby_reset_orientation_hit = None;
+        self.dolby_reset_mix_hit = None;
+        #[cfg(feature = "full-app")]
+        self.dolby_preset_hits.clear();
         self.shader_compiling_active = false;
         self.step_reveals();
         let style_reveal = 1.0 - (1.0 - self.style_t).powi(3);
@@ -6110,6 +6267,32 @@ impl VisualizerState {
         );
         self.dolby_view_toggle_hit = Some(toggle);
 
+        let orient_moved = ds.yaw_deg.abs() > 0.5 || ds.pitch_deg.abs() > 0.5;
+        let reset_ori = RectF::new(toggle.right() + 6.0, panel.y + 8.0, 54.0, 17.0);
+        r.fill_rounded_rect(
+            reset_ori,
+            8.0,
+            if orient_moved {
+                Theme::accent().with_alpha(0.22)
+            } else {
+                Color::rgba(255, 255, 255, 0.08)
+            },
+        );
+        r.draw_mono_text(
+            "重置方向",
+            reset_ori,
+            8.2,
+            600,
+            if orient_moved {
+                Theme::TEXT_PRIMARY.with_alpha(0.95)
+            } else {
+                Theme::TEXT_SECONDARY.with_alpha(0.78)
+            },
+            TextAlign::Center,
+            true,
+        );
+        self.dolby_reset_orientation_hit = Some(reset_ori);
+
         let readout = if ds.selected_object_ids.is_empty() {
             format!("{} OBJ", ds.active_object_count())
         } else {
@@ -6178,7 +6361,14 @@ impl VisualizerState {
             head_radius: hr,
             knob,
         });
-        draw_dolby_channel_list(r, list_area, ds, &mut self.dolby_row_hits);
+        draw_dolby_channel_list(
+            r,
+            list_area,
+            ds,
+            &mut self.dolby_row_hits,
+            &mut self.dolby_reset_mix_hit,
+            &mut self.dolby_preset_hits,
+        );
 
         if panel.h >= 120.0 {
             let hint = if is_3d {
@@ -10921,6 +11111,11 @@ mod tests {
         assert!(hd > 0.5);
         assert!((hx - area.center_x()).abs() < area.w * 0.25, "hx={hx}");
         assert!((hy - (area.y + area.h * 0.53)).abs() < area.h * 0.35, "hy={hy}");
+        let (lx, _, _) = dolby_project(&cam, [-1.0, 0.0, 1.0]).expect("left projects");
+        let (rx, _, _) = dolby_project(&cam, [1.0, 0.0, 1.0]).expect("right projects");
+        let (_, uy, _) = dolby_project(&cam, [0.0, 0.0, 1.8]).expect("top projects");
+        assert!(lx < rx, "behind-listener camera must map -X left of +X ({lx} >= {rx})");
+        assert!(uy < hy, "camera must map +Z above ear level ({uy} >= {hy})");
         let corners = [
             [-1.0, -1.0, 0.0],
             [1.0, -1.0, 0.0],

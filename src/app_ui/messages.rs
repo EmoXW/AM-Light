@@ -1817,6 +1817,27 @@ impl AppUi {
                                         || u.starts_with("local-art://"))
                             })
                             .collect();
+                        if route_key == "artists" {
+                            if self.artist_name_id_cache.len() > 512 {
+                                self.artist_name_id_cache.clear();
+                            }
+                            for c in &cards {
+                                if is_artist_media_kind(&c.kind)
+                                    && !c.id.is_empty()
+                                    && !c.title.trim().is_empty()
+                                {
+                                    self.artist_name_id_cache.insert(
+                                        (backend, c.title.trim().to_lowercase()),
+                                        (
+                                            c.kind.clone(),
+                                            c.id.clone(),
+                                            c.title.clone(),
+                                            c.artwork_url.clone(),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         self.lib_cards.insert(route_key, cards);
                         self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
                         for u in &prewarm_urls {
@@ -2785,7 +2806,15 @@ impl AppUi {
                     self.set_banner("已从资料库移除".to_string(), false);
                 }
                 // Says nothing about a song being started: that is `TrackStartFailed`.
-                AsyncMsg::BannerError(s) => self.set_banner(s, true),
+                AsyncMsg::BannerError(s) => {
+                    if let PageRoute::ContainerDetail { ref id, .. } = self.route {
+                        if id.starts_with("resolving:") && s.starts_with("未找到艺人") {
+                            self.detail_loading = false;
+                            self.detail_error = Some(s.clone());
+                        }
+                    }
+                    self.set_banner(s, true);
+                }
                 AsyncMsg::TrackStartFailed { request, error, auto } => {
                     self.on_track_start_failed(request, error, auto);
                 }
@@ -2834,15 +2863,37 @@ impl AppUi {
                         if let Some(ap) = self.artist_picker_modal.take() {
                             self.closing_artist_picker_modal = Some(ap);
                         }
+                        if self.artist_name_id_cache.len() > 512 {
+                            self.artist_name_id_cache.clear();
+                        }
+                        self.artist_name_id_cache.insert(
+                            (backend, name.trim().to_lowercase()),
+                            (kind.clone(), id.clone(), name.clone(), None),
+                        );
+                        let replacing_pending = matches!(
+                            &self.route,
+                            PageRoute::ContainerDetail { id: cur_id, .. } if cur_id.starts_with("resolving:")
+                        );
                         self.pending_detail_id = id.clone();
                         self.pending_detail_title = name.clone();
                         self.pending_detail_artwork = None;
                         self.pending_detail_motion_url = None;
-                        self.navigate_to(PageRoute::ContainerDetail {
-                            kind,
-                            id,
-                            title_hint: name,
-                        });
+                        if replacing_pending {
+                            self.navigate_to_internal(
+                                PageRoute::ContainerDetail {
+                                    kind,
+                                    id,
+                                    title_hint: name,
+                                },
+                                false,
+                            );
+                        } else {
+                            self.navigate_to(PageRoute::ContainerDetail {
+                                kind,
+                                id,
+                                title_hint: name,
+                            });
+                        }
                     }
                 }
                 AsyncMsg::ResolvedAlbumNav {

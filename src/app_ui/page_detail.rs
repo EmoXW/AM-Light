@@ -1450,6 +1450,15 @@ impl AppUi {
                         let _ = r.draw_motion_artwork(frame, art_rect, pending_rad, smooth_a);
                         r.stroke_rounded_rect(art_rect, pending_rad, Theme::ink(0.14), 1.0);
                     }
+                } else if is_route_artist && pending_art.is_none() {
+                    let a_cov = self.skeleton_pulse_alpha(0.12);
+                    r.fill_rounded_rect(art_rect, pending_rad, Theme::ink(a_cov * 1.15));
+                    r.draw_icon(
+                        SfIcon::Mic,
+                        art_rect.inset(art_rect.w * 0.32, art_rect.h * 0.32),
+                        Theme::text_muted().with_alpha(0.65),
+                    );
+                    r.stroke_rounded_rect(art_rect, pending_rad, Theme::ink(0.08 + a_cov * 0.7), 1.1);
                 } else {
                     draw_flying_cover(self, r, art_rect, pending_rad, pending_art.as_deref(), None);
                 }

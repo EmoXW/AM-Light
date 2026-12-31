@@ -934,6 +934,9 @@ pub struct AppUi {
     pub pending_detail_title: String,
     pub pending_detail_artwork: Option<String>,
     pub pending_detail_motion_url: Option<String>,
+    /// Cached artist name -> `(kind, id, display_name, artwork_url)` for instant repeat navigation.
+    pub(in crate::app_ui) artist_name_id_cache:
+        HashMap<(PlaybackBackend, String), (String, String, String, Option<String>)>,
     // Unified `•••` Liquid Glass Context Menu + Cross-Platform Playlist Transfer Modal + Play Next Queue
     pub context_menu: Option<ContextMenuState>,
     menu_nav: menu_nav::MenuNav,

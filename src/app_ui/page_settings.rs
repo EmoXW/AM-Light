@@ -5204,22 +5204,24 @@ impl AppUi {
         cw: f32,
         view_h: f32,
     ) -> f32 {
-        let header = "灵动上浮与高光";
-        let blossom_on = self.settings.lyrics_blossom_motion;
-        let bh = ROW_H + if blossom_on { 54.0 * 3.0 + ROW_H } else { 0.0 };
-        if on_screen(y, group_height(header, bh, 0.0), view_h) {
-            let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, bh), cw);
+        let header = "新版歌词";
+        let legacy_on = !self.settings.lyrics_blossom_motion;
+        let bh = ROW_H + if !legacy_on { 54.0 * 3.0 + ROW_H } else { 0.0 };
+        let b_group_h = group_height(header, bh, 18.0);
+        if on_screen(y, b_group_h, view_h) {
+            let cy = Self::draw_settings_card(r, cx, y, cw, header, bh);
+            let mut next = row_cursor(cx, cy, cw);
             self.draw_settings_toggle_row(
                 r,
                 next(ROW_H),
                 RowKind::First,
                 SettingsToggleId::LyricsBlossomMotion,
-                "启用 Blossom 动效",
+                "启用旧版歌词动效",
                 "",
-                blossom_on,
+                legacy_on,
                 UiAction::ToggleLyricsBlossomMotion,
             );
-            if blossom_on {
+            if !legacy_on {
                 let lift_lv = self
                     .settings
                     .lyrics_blossom_lift_level
@@ -5244,7 +5246,7 @@ impl AppUi {
                     r,
                     next(54.0),
                     RowKind::Next,
-                    "强调上浮版本",
+                    "强调风格",
                     280.0,
                     [
                         ("v0 基础", crate::lyrics_blossom::BlossomEmphasisVersion::V0),
@@ -5279,145 +5281,158 @@ impl AppUi {
                     r,
                     next(54.0),
                     RowKind::Next,
-                    "80 帧运动残影",
+                    "残影回声",
                     260.0,
                     [
+                        ("关闭", crate::lyrics_blossom::BlossomEchoMode::Off),
                         ("自动", crate::lyrics_blossom::BlossomEchoMode::Auto),
                         ("强制", crate::lyrics_blossom::BlossomEchoMode::Force),
-                        ("关闭", crate::lyrics_blossom::BlossomEchoMode::Off),
                     ]
                     .map(|(label, v)| (label, echo_mode == v, UiAction::SetLyricsBlossomEchoMode(v))),
                 );
             }
+            Self::draw_ipad_section_footer(
+                r,
+                cx,
+                cy + bh,
+                cw,
+                "默认使用新版歌词动效，开启后切回旧版逐字动画与强调效果",
+                18.0,
+            );
         }
-        y += group_height(header, bh, 0.0);
+        y += b_group_h;
 
-        let header = "强调";
-        let auto = self.settings.lyrics_auto_emphasis;
-        let h = ROW_H * 2.0 + if auto { DEP_H } else { 0.0 } + 54.0;
-        if on_screen(y, group_height(header, h, 0.0), view_h) {
-            let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
-            let tagged = self.settings.lyrics_tagged_emphasis_fx;
-            self.draw_emphasis_effect_row(
-                r,
-                next(ROW_H),
-                RowKind::First,
-                "标注强调的效果",
-                [tagged.glow, tagged.scale, tagged.float_lift],
-                false,
-            );
-            self.draw_settings_toggle_row(
-                r,
-                next(ROW_H),
-                RowKind::Next,
-                SettingsToggleId::LyricsAutoEmphasis,
-                "自动强调歌词",
-                "",
-                auto,
-                UiAction::ToggleLyricsAutoEmphasis,
-            );
-            if auto {
-                let fx = self.settings.lyrics_auto_emphasis_fx;
+        if legacy_on {
+            let header = "强调";
+            let auto = self.settings.lyrics_auto_emphasis;
+            let h = ROW_H * 2.0 + if auto { DEP_H } else { 0.0 } + 54.0;
+            if on_screen(y, group_height(header, h, 0.0), view_h) {
+                let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
+                let tagged = self.settings.lyrics_tagged_emphasis_fx;
                 self.draw_emphasis_effect_row(
                     r,
-                    next(DEP_H),
-                    RowKind::Dependent,
-                    "自动强调的效果",
-                    [fx.glow, fx.scale, fx.float_lift],
-                    true,
+                    next(ROW_H),
+                    RowKind::First,
+                    "标注强调的效果",
+                    [tagged.glow, tagged.scale, tagged.float_lift],
+                    false,
                 );
-            }
-            let effect = self.settings.lyrics_non_emphasis_effect;
-            self.draw_settings_segmented_row(
-                r,
-                next(54.0),
-                RowKind::Next,
-                "非强调歌词效果",
-                SEG_W,
-                [
-                    ("关闭", NonEmphasisLyricsEffect::None),
-                    ("仅发光", NonEmphasisLyricsEffect::GlowOnly),
-                    ("仅放大", NonEmphasisLyricsEffect::ScaleOnly),
-                    ("发光 + 放大", NonEmphasisLyricsEffect::Both),
-                ]
-                .map(|(label, v)| (label, effect == v, UiAction::SetLyricsNonEmphasisEffect(v))),
-            );
-        }
-        y += group_height(header, h, 0.0);
-
-        let header = "逐字动画";
-        let h = ROW_H * 5.0 + 54.0;
-        if on_screen(y, group_height(header, h, 0.0), view_h) {
-            let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
-            let lift = self.settings.lyrics_lift_distance;
-            self.draw_settings_segmented_row(
-                r,
-                next(54.0),
-                RowKind::First,
-                "上浮距离",
-                300.0,
-                [
-                    ("轻柔", LyricsLiftDistance::Small),
-                    ("适中", LyricsLiftDistance::Medium),
-                    ("明显", LyricsLiftDistance::Large),
-                ]
-                .map(|(label, v)| (label, lift == v, UiAction::SetLyricsLiftDistance(v))),
-            );
-            let s = &self.settings;
-            for (id, title, on, action) in [
-                (
-                    SettingsToggleId::LyricsLatinByWord,
-                    "西文按词律动",
-                    s.lyrics_latin_by_word,
-                    UiAction::ToggleLyricsLatinByWord,
-                ),
-                (
-                    SettingsToggleId::LyricsLatinFloat,
-                    "长单词逐字母浮动",
-                    s.lyrics_latin_long_word_float,
-                    UiAction::ToggleLyricsLatinLongWordFloat,
-                ),
-                (
-                    SettingsToggleId::LyricsFrontierWave,
-                    "进度波浪效果",
-                    s.lyrics_frontier_wave,
-                    UiAction::ToggleLyricsFrontierWave,
-                ),
-                (
-                    SettingsToggleId::LyricsCjkShear,
-                    "中日文字形变",
-                    s.lyrics_cjk_wave_shear,
-                    UiAction::ToggleLyricsCjkWaveShear,
-                ),
-                (
-                    SettingsToggleId::LyricsEndHoldGlow,
-                    "行末单词渐亮",
-                    s.lyrics_end_hold_glow,
-                    UiAction::ToggleLyricsEndHoldGlow,
-                ),
-            ] {
                 self.draw_settings_toggle_row(
                     r,
                     next(ROW_H),
                     RowKind::Next,
-                    id,
-                    title,
+                    SettingsToggleId::LyricsAutoEmphasis,
+                    "自动强调歌词",
                     "",
-                    on,
-                    action,
+                    auto,
+                    UiAction::ToggleLyricsAutoEmphasis,
+                );
+                if auto {
+                    let fx = self.settings.lyrics_auto_emphasis_fx;
+                    self.draw_emphasis_effect_row(
+                        r,
+                        next(DEP_H),
+                        RowKind::Dependent,
+                        "自动强调的效果",
+                        [fx.glow, fx.scale, fx.float_lift],
+                        true,
+                    );
+                }
+                let effect = self.settings.lyrics_non_emphasis_effect;
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::Next,
+                    "非强调歌词效果",
+                    SEG_W,
+                    [
+                        ("关闭", NonEmphasisLyricsEffect::None),
+                        ("仅发光", NonEmphasisLyricsEffect::GlowOnly),
+                        ("仅放大", NonEmphasisLyricsEffect::ScaleOnly),
+                        ("发光 + 放大", NonEmphasisLyricsEffect::Both),
+                    ]
+                    .map(|(label, v)| (label, effect == v, UiAction::SetLyricsNonEmphasisEffect(v))),
                 );
             }
+            y += group_height(header, h, 0.0);
+
+            let header = "逐字动画";
+            let h = ROW_H * 5.0 + 54.0;
+            if on_screen(y, group_height(header, h, 0.0), view_h) {
+                let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, header, h), cw);
+                let lift = self.settings.lyrics_lift_distance;
+                self.draw_settings_segmented_row(
+                    r,
+                    next(54.0),
+                    RowKind::First,
+                    "上浮距离",
+                    300.0,
+                    [
+                        ("轻柔", LyricsLiftDistance::Small),
+                        ("适中", LyricsLiftDistance::Medium),
+                        ("明显", LyricsLiftDistance::Large),
+                    ]
+                    .map(|(label, v)| (label, lift == v, UiAction::SetLyricsLiftDistance(v))),
+                );
+                let s = &self.settings;
+                for (id, title, on, action) in [
+                    (
+                        SettingsToggleId::LyricsLatinByWord,
+                        "西文按词律动",
+                        s.lyrics_latin_by_word,
+                        UiAction::ToggleLyricsLatinByWord,
+                    ),
+                    (
+                        SettingsToggleId::LyricsLatinFloat,
+                        "长单词逐字母浮动",
+                        s.lyrics_latin_long_word_float,
+                        UiAction::ToggleLyricsLatinLongWordFloat,
+                    ),
+                    (
+                        SettingsToggleId::LyricsFrontierWave,
+                        "进度波浪效果",
+                        s.lyrics_frontier_wave,
+                        UiAction::ToggleLyricsFrontierWave,
+                    ),
+                    (
+                        SettingsToggleId::LyricsCjkShear,
+                        "中日文字形变",
+                        s.lyrics_cjk_wave_shear,
+                        UiAction::ToggleLyricsCjkWaveShear,
+                    ),
+                    (
+                        SettingsToggleId::LyricsEndHoldGlow,
+                        "行末单词渐亮",
+                        s.lyrics_end_hold_glow,
+                        UiAction::ToggleLyricsEndHoldGlow,
+                    ),
+                ] {
+                    self.draw_settings_toggle_row(
+                        r,
+                        next(ROW_H),
+                        RowKind::Next,
+                        id,
+                        title,
+                        "",
+                        on,
+                        action,
+                    );
+                }
+            }
+            y += group_height(header, h, 0.0);
         }
-        y += group_height(header, h, 0.0);
 
         let header = "背景与清晰度";
         let style = self.settings.lyrics_backdrop_style;
         let is_artwork_aurora = style == LyricsBackdropStyle::ArtworkAurora;
         let smooth = self.settings.lyrics_antialiasing_enabled;
+        let disable_blur = self.settings.lyrics_disable_blur;
         let h = 54.0
             + ROW_H
             + if is_artwork_aurora { 54.0 + ROW_H } else { 0.0 }
-            + ROW_H * 2.0
+            + ROW_H
+            + if disable_blur { 0.0 } else { ROW_H }
+            + ROW_H
             + if smooth { DEP_H } else { 0.0 };
         let group_h = group_height(header, h, 20.0);
         if on_screen(y, group_h, view_h) {
@@ -5478,12 +5493,24 @@ impl AppUi {
                 r,
                 next(ROW_H),
                 RowKind::Next,
-                SettingsToggleId::LyricsBlurDownsample,
-                "降低未唱歌词清晰度",
+                SettingsToggleId::LyricsDisableBlur,
+                "关闭歌词模糊",
                 "",
-                self.settings.lyrics_blur_downsample,
-                UiAction::ToggleLyricsBlurDownsample,
+                disable_blur,
+                UiAction::ToggleLyricsDisableBlur,
             );
+            if !disable_blur {
+                self.draw_settings_toggle_row(
+                    r,
+                    next(ROW_H),
+                    RowKind::Next,
+                    SettingsToggleId::LyricsBlurDownsample,
+                    "降低未唱歌词清晰度",
+                    "",
+                    self.settings.lyrics_blur_downsample,
+                    UiAction::ToggleLyricsBlurDownsample,
+                );
+            }
             self.draw_settings_toggle_row(
                 r,
                 next(ROW_H),
@@ -5516,7 +5543,9 @@ impl AppUi {
                 cx,
                 cy + h,
                 cw,
-                if is_artwork_aurora {
+                if disable_blur {
+                    "关闭未唱歌词的景深模糊效果并降低显卡占用"
+                } else if is_artwork_aurora {
                     "卡顿时可将背景渲染改为轻量。"
                 } else {
                     "丝绸流光与隐现像素由 AudioLink 着色器实时渲染。"

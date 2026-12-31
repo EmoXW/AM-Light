@@ -502,6 +502,9 @@ fn extract_char_units(
 
 impl DesktopLyricsTrack {
     pub fn from_parsed(parsed: &ParsedLyrics) -> Self {
+        let legacy_roma_in_trans = parsed.source_name.contains("音译")
+            && parsed.lines.iter().all(|l| l.romaji.is_none())
+            && parsed.lines.iter().any(|l| l.translation.is_some());
         let mut lines: Vec<DesktopLyricLine> = parsed
             .lines
             .iter()
@@ -557,16 +560,22 @@ impl DesktopLyricsTrack {
                     language: l.language.clone().or_else(|| parsed.source_lang.clone()),
                     language_spans: l.language_spans.clone(),
                     translation_language: l.translation_language.clone(),
-                    translation: l
-                        .translation
-                        .as_ref()
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty()),
+                    translation: if legacy_roma_in_trans {
+                        None
+                    } else {
+                        l.translation
+                            .as_ref()
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| {
+                                !t.is_empty()
+                                    && !crate::lyrics::is_mixed_han_latin_kong_er_line(&l.text, t)
+                            })
+                    },
                     romaji: l
                         .romaji
-                        .as_ref()
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty()),
+                        .as_deref()
+                        .or_else(|| legacy_roma_in_trans.then_some(l.translation.as_deref()).flatten())
+                        .and_then(|t| crate::lyrics::sanitize_pronunciation_text(&l.text, t)),
                     words,
                     word_units,
                     char_units,
@@ -625,8 +634,13 @@ pub struct DisplayFrame<'a> {
     pub secondary_line_idx: Option<usize>,
     pub secondary_is_duet_secondary: bool,
     pub secondary_is_rtl: bool,
+    pub tertiary: Option<&'a str>,
+    pub tertiary_line_idx: Option<usize>,
+    pub tertiary_is_duet_secondary: bool,
+    pub tertiary_is_rtl: bool,
     pub sweep: Sweep,
     pub secondary_sweep: Sweep,
+    pub tertiary_sweep: Sweep,
     pub lyric_time_sec: f64,
 }
 
@@ -737,8 +751,13 @@ pub fn resolve_frame_with_romaji_ex<'a>(
         secondary_line_idx: None,
         secondary_is_duet_secondary: false,
         secondary_is_rtl: false,
+        tertiary: None,
+        tertiary_line_idx: None,
+        tertiary_is_duet_secondary: false,
+        tertiary_is_rtl: false,
         sweep: Sweep::None,
         secondary_sweep: Sweep::None,
+        tertiary_sweep: Sweep::None,
         lyric_time_sec: t,
     };
     let Some(track) = track.filter(|tr| !tr.lines.is_empty()) else {
@@ -755,45 +774,77 @@ pub fn resolve_frame_with_romaji_ex<'a>(
     };
     let line = &track.lines[idx];
 
-    // Check for concurrent overlapping duet singers (`v1` and `v2` singing simultaneously).
-    if multi_vocal && !single_line && track.has_duet {
-        let overlap_partner = (idx.saturating_sub(3)..idx).rev().find(|&pi| {
+    // Check for 2–3 concurrent overlapping vocal lines (stable chronological order so an
+    // already-singing line never jumps slots when another singer enters!).
+    if multi_vocal && !single_line {
+        let mut active_indices: Vec<usize> = Vec::with_capacity(4);
+        for pi in idx.saturating_sub(6)..idx {
             let prev = &track.lines[pi];
-            prev.is_duet_secondary != line.is_duet_secondary && t < prev.vocal_end_sec() + 0.15
-        });
-        if let Some(partner_idx) = overlap_partner {
-            // Keep primary singer (`v1`) on row 1 and secondary singer (`v2`) on row 2 so rows stay stable.
-            let (top_idx, bot_idx) = if line.is_duet_secondary {
-                (partner_idx, idx)
-            } else {
-                (idx, partner_idx)
-            };
+            let prev_end = prev.vocal_end_sec();
+            let overlaps = t >= prev.start_sec
+                && t < prev_end + 0.12
+                && prev_end > prev.start_sec + 0.15
+                && (prev.is_duet_secondary != line.is_duet_secondary
+                    || prev_end > line.start_sec + 0.25);
+            if overlaps {
+                active_indices.push(pi);
+            }
+        }
+        active_indices.push(idx);
+        if active_indices.len() > 3 {
+            let drop_n = active_indices.len() - 3;
+            active_indices.drain(0..drop_n);
+        }
+        if active_indices.len() >= 2 {
+            let top_idx = active_indices[0];
+            let mid_idx = active_indices[1];
+            let bot_idx = active_indices.get(2).copied();
             let top = &track.lines[top_idx];
-            let bot = &track.lines[bot_idx];
-            let top_sweep = if top.words.is_empty() {
-                Sweep::Full
-            } else {
-                word_sweep(&top.words, t)
+            let mid = &track.lines[mid_idx];
+            let sweep_of = |l: &DesktopLyricLine| {
+                if l.words.is_empty() {
+                    Sweep::Full
+                } else {
+                    word_sweep(&l.words, t)
+                }
             };
-            let bot_sweep = if bot.words.is_empty() {
-                Sweep::Full
-            } else {
-                word_sweep(&bot.words, t)
-            };
+            let (tertiary, tertiary_line_idx, tertiary_is_duet_secondary, tertiary_is_rtl, tertiary_sweep) =
+                match bot_idx {
+                    Some(bi) => {
+                        let b = &track.lines[bi];
+                        (
+                            Some(b.text.as_str()),
+                            Some(bi),
+                            b.is_duet_secondary,
+                            b.is_rtl,
+                            sweep_of(b),
+                        )
+                    }
+                    None => (None, None, false, false, Sweep::None),
+                };
             return DisplayFrame {
                 line_idx: Some(top_idx),
                 primary: top.text.as_str(),
                 primary_is_duet_secondary: top.is_duet_secondary,
                 primary_is_rtl: top.is_rtl,
-                romaji: show_romaji.then_some(top.romaji.as_deref()).flatten(),
-                secondary: Some(bot.text.as_str()),
+                romaji: if bot_idx.is_some() {
+                    None
+                } else {
+                    show_romaji.then_some(top.romaji.as_deref()).flatten()
+                },
+                secondary: Some(mid.text.as_str()),
                 secondary_is_translation: false,
                 secondary_kind: SecondaryKind::DuetVocal,
-                secondary_line_idx: Some(bot_idx),
-                secondary_is_duet_secondary: bot.is_duet_secondary,
-                secondary_is_rtl: bot.is_rtl,
-                sweep: top_sweep,
-                secondary_sweep: bot_sweep,
+                secondary_line_idx: Some(mid_idx),
+                secondary_is_duet_secondary: mid.is_duet_secondary,
+                secondary_is_rtl: mid.is_rtl,
+                tertiary,
+                tertiary_line_idx,
+                tertiary_is_duet_secondary,
+                tertiary_is_rtl,
+                sweep: sweep_of(top),
+                secondary_sweep: sweep_of(mid),
+                tertiary_sweep,
                 lyric_time_sec: t,
             };
         }
@@ -818,8 +869,13 @@ pub fn resolve_frame_with_romaji_ex<'a>(
             secondary_line_idx: None,
             secondary_is_duet_secondary: false,
             secondary_is_rtl: false,
+            tertiary: None,
+            tertiary_line_idx: None,
+            tertiary_is_duet_secondary: false,
+            tertiary_is_rtl: false,
             sweep,
             secondary_sweep: Sweep::None,
+            tertiary_sweep: Sweep::None,
             lyric_time_sec: t,
         };
     }
@@ -857,8 +913,13 @@ pub fn resolve_frame_with_romaji_ex<'a>(
             secondary_line_idx: Some(idx),
             secondary_is_duet_secondary: line.is_duet_secondary,
             secondary_is_rtl: line.is_rtl,
+            tertiary: None,
+            tertiary_line_idx: None,
+            tertiary_is_duet_secondary: false,
+            tertiary_is_rtl: false,
             sweep,
             secondary_sweep: bg_sweep,
+            tertiary_sweep: Sweep::None,
             lyric_time_sec: t,
         };
     }
@@ -888,8 +949,13 @@ pub fn resolve_frame_with_romaji_ex<'a>(
         secondary_line_idx: None,
         secondary_is_duet_secondary: sec_duet,
         secondary_is_rtl: sec_rtl,
+        tertiary: None,
+        tertiary_line_idx: None,
+        tertiary_is_duet_secondary: false,
+        tertiary_is_rtl: false,
         sweep,
         secondary_sweep: Sweep::None,
+        tertiary_sweep: Sweep::None,
         lyric_time_sec: t,
     }
 }
@@ -1274,9 +1340,11 @@ pub struct LineTransitionDraw<'a> {
 pub struct LiveWordLiftValues<'a> {
     pub primary: &'a [f32],
     pub secondary: &'a [f32],
+    pub tertiary: &'a [f32],
     /// Monotonic word-clamped lyric time (already including `+SWEEP_HEADSTART_SEC`).
     pub primary_word_time_sec: Option<f64>,
     pub secondary_word_time_sec: Option<f64>,
+    pub tertiary_word_time_sec: Option<f64>,
 }
 
 /// Size of a line in the second row relative to its size in the main row. A long line is shrunk to
@@ -1311,10 +1379,13 @@ pub struct DesktopLyricsSpringEngine {
     pub sec_alpha: Spring1D,
     pub primary_lifts: Vec<Spring1D>,
     pub secondary_lifts: Vec<Spring1D>,
+    pub tertiary_lifts: Vec<Spring1D>,
     pub primary_line_key: Option<(usize, usize, usize)>,
     pub secondary_line_key: Option<(usize, usize, usize)>,
+    pub tertiary_line_key: Option<(usize, usize, usize)>,
     pub max_word_t_primary: f64,
     pub max_word_t_secondary: f64,
+    pub max_word_t_tertiary: f64,
     pub has_outgoing: bool,
 }
 
@@ -1339,10 +1410,13 @@ impl DesktopLyricsSpringEngine {
             sec_alpha: Spring1D::new(1.0, 1.0, 115.0, 18.8),
             primary_lifts: Vec::new(),
             secondary_lifts: Vec::new(),
+            tertiary_lifts: Vec::new(),
             primary_line_key: None,
             secondary_line_key: None,
+            tertiary_line_key: None,
             max_word_t_primary: -1.0,
             max_word_t_secondary: -1.0,
+            max_word_t_tertiary: -1.0,
             has_outgoing: false,
         }
     }
@@ -1611,6 +1685,66 @@ impl DesktopLyricsSpringEngine {
         t_word
     }
 
+    pub fn step_tertiary_word_lifts(
+        &mut self,
+        line_key: Option<(usize, usize, usize)>,
+        units: &[LyricCharUnit],
+        playhead_sec: f64,
+        font_size: f32,
+        lift_scale: f32,
+        float_enabled: bool,
+        reduce_motion: bool,
+        anim_dt: f32,
+    ) -> f64 {
+        let (lifts, stored_key, max_t) = (
+            &mut self.tertiary_lifts,
+            &mut self.tertiary_line_key,
+            &mut self.max_word_t_tertiary,
+        );
+        if *stored_key != line_key || lifts.len() != units.len() {
+            *stored_key = line_key;
+            *lifts = vec![Spring1D::char_lift(0.0); units.len()];
+            *max_t = -1.0;
+        }
+        let raw_tw = playhead_sec + LyricsAnimator::SWEEP_HEADSTART_SEC;
+        let t_word = if *max_t >= 0.0 && raw_tw < *max_t && (*max_t - raw_tw) < 0.80 {
+            *max_t
+        } else {
+            *max_t = raw_tw;
+            raw_tw
+        };
+        if !float_enabled || reduce_motion || units.is_empty() {
+            for sp in lifts.iter_mut() {
+                sp.snap(0.0);
+            }
+            return t_word;
+        }
+        let size_scale = (clamp_font_size(font_size) / FONT_SIZE_DEFAULT).clamp(0.75, 1.45);
+        let char_lift_dist = LyricsAnimator::CHAR_LIFT_PX * lift_scale.clamp(0.0, 1.0) * size_scale;
+        for (idx, cu) in units.iter().enumerate() {
+            let target = if t_word > cu.start_sec {
+                let ramp = (cu.end_sec - cu.start_sec).clamp(0.035, 0.065);
+                let u = ((t_word - cu.start_sec) / ramp).clamp(0.0, 1.0) as f32;
+                -char_lift_dist * (u * u * (3.0 - 2.0 * u))
+            } else {
+                0.0
+            };
+            let sp = &mut lifts[idx];
+            sp.target = target;
+            if target != 0.0 || sp.value.abs() > 1e-4 || sp.velocity.abs() > 1e-4 {
+                sp.step(anim_dt);
+                if target == 0.0 && sp.value.abs() <= 1e-4 && sp.velocity.abs() <= 1e-4 {
+                    sp.snap(0.0);
+                }
+            }
+        }
+        t_word
+    }
+
+    pub fn tertiary_lift_values(&self) -> Vec<f32> {
+        self.tertiary_lifts.iter().map(|sp| sp.value).collect()
+    }
+
     pub fn has_active_motion(&self) -> bool {
         self.has_outgoing
             || self.sec_stagger_rem > 0.0
@@ -1623,6 +1757,9 @@ impl DesktopLyricsSpringEngine {
                 (sp.value - sp.target).abs() > 0.015 || sp.velocity.abs() > 0.05
             })
             || self.secondary_lifts.iter().any(|sp| {
+                (sp.value - sp.target).abs() > 0.015 || sp.velocity.abs() > 0.05
+            })
+            || self.tertiary_lifts.iter().any(|sp| {
                 (sp.value - sp.target).abs() > 0.015 || sp.velocity.abs() > 0.05
             })
     }
@@ -2246,6 +2383,7 @@ struct CachedFormats {
     secondary: IDWriteTextFormat,
     romaji: IDWriteTextFormat,
     duet_secondary: IDWriteTextFormat,
+    tertiary: IDWriteTextFormat,
 }
 
 struct LoadedOverlayFonts {
@@ -2378,6 +2516,7 @@ pub struct OverlayRenderer {
     formats: Option<CachedFormats>,
     primary_layout: Option<CachedLayout>,
     secondary_layout: Option<CachedLayout>,
+    tertiary_layout: Option<CachedLayout>,
     romaji_layout: Option<CachedLayout>,
     outgoing_primary_layout: Option<CachedLayout>,
     outgoing_secondary_layout: Option<CachedLayout>,
@@ -2542,6 +2681,9 @@ enum LayoutSlot {
     Secondary,
     Romaji,
     DuetSecondary,
+    TriPrimary,
+    TriSecondary,
+    Tertiary,
     OutgoingPrimary,
     OutgoingSecondary,
     OutgoingRomaji,
@@ -2629,6 +2771,7 @@ impl OverlayRenderer {
                 loaded_fonts: None,
                 primary_layout: None,
                 secondary_layout: None,
+                tertiary_layout: None,
                 romaji_layout: None,
                 outgoing_primary_layout: None,
                 outgoing_secondary_layout: None,
@@ -2785,6 +2928,7 @@ impl OverlayRenderer {
             self.formats = None;
             self.primary_layout = None;
             self.secondary_layout = None;
+            self.tertiary_layout = None;
             self.romaji_layout = None;
             self.outgoing_primary_layout = None;
             self.outgoing_secondary_layout = None;
@@ -2794,10 +2938,12 @@ impl OverlayRenderer {
         let loaded = self.loaded_fonts.as_ref().ok_or("fonts missing")?;
         let sec_weight = weight.saturating_sub(150).max(FONT_WEIGHT_REGULAR) as i32;
         let duet_sec_size = (font_size * 0.78).max(secondary_font_size(font_size));
+        let tri_size = (font_size * 0.72).max(13.0);
         let primary = self.make_format(font_size, weight as i32, loaded)?;
         let secondary = self.make_format(secondary_font_size(font_size), sec_weight, loaded)?;
         let romaji = self.make_format(romaji_font_size(font_size), sec_weight, loaded)?;
         let duet_secondary = self.make_format(duet_sec_size, weight as i32, loaded)?;
+        let tertiary = self.make_format(tri_size, weight as i32, loaded)?;
         self.formats = Some(CachedFormats {
             font_size,
             font_weight: weight,
@@ -2805,9 +2951,11 @@ impl OverlayRenderer {
             secondary,
             romaji,
             duet_secondary,
+            tertiary,
         });
         self.primary_layout = None;
         self.secondary_layout = None;
+        self.tertiary_layout = None;
         self.romaji_layout = None;
         self.outgoing_primary_layout = None;
         self.outgoing_secondary_layout = None;
@@ -2907,12 +3055,22 @@ impl OverlayRenderer {
                     f.font_weight,
                     f.duet_secondary.clone(),
                 ),
+                LayoutSlot::Tertiary
+                | LayoutSlot::TriPrimary
+                | LayoutSlot::TriSecondary => (
+                    (f.font_size * 0.72).max(13.0),
+                    f.font_weight,
+                    f.tertiary.clone(),
+                ),
             }
         };
         let slot = match slot_kind {
-            LayoutSlot::Primary => &self.primary_layout,
+            LayoutSlot::Primary | LayoutSlot::TriPrimary => &self.primary_layout,
             LayoutSlot::Romaji => &self.romaji_layout,
-            LayoutSlot::Secondary | LayoutSlot::DuetSecondary => &self.secondary_layout,
+            LayoutSlot::Secondary | LayoutSlot::DuetSecondary | LayoutSlot::TriSecondary => {
+                &self.secondary_layout
+            }
+            LayoutSlot::Tertiary => &self.tertiary_layout,
             LayoutSlot::OutgoingPrimary => &self.outgoing_primary_layout,
             LayoutSlot::OutgoingSecondary => &self.outgoing_secondary_layout,
             LayoutSlot::OutgoingRomaji => &self.outgoing_romaji_layout,
@@ -2946,9 +3104,12 @@ impl OverlayRenderer {
             shaped: shaped.clone(),
         };
         match slot_kind {
-            LayoutSlot::Primary => self.primary_layout = Some(entry),
+            LayoutSlot::Primary | LayoutSlot::TriPrimary => self.primary_layout = Some(entry),
             LayoutSlot::Romaji => self.romaji_layout = Some(entry),
-            LayoutSlot::Secondary | LayoutSlot::DuetSecondary => self.secondary_layout = Some(entry),
+            LayoutSlot::Secondary | LayoutSlot::DuetSecondary | LayoutSlot::TriSecondary => {
+                self.secondary_layout = Some(entry)
+            }
+            LayoutSlot::Tertiary => self.tertiary_layout = Some(entry),
             LayoutSlot::OutgoingPrimary => self.outgoing_primary_layout = Some(entry),
             LayoutSlot::OutgoingSecondary => self.outgoing_secondary_layout = Some(entry),
             LayoutSlot::OutgoingRomaji => self.outgoing_romaji_layout = Some(entry),
@@ -2985,10 +3146,14 @@ impl OverlayRenderer {
         let w_dip = w as f32 / scale;
         let h_dip = h as f32 / scale;
         let text_w = (w_dip - PAD_X * 2.0).max(40.0);
-        let line1_h = primary_line_h(font_size);
-        let mut line2_h = secondary_font_size(font_size) * 1.5;
+        let tri_mode = !inp.style.single_line
+            && inp.frame.tertiary.is_some_and(|s| !s.trim().is_empty());
+        let tri_avail_h = (h_dip - CONTROL_STRIP_H - 4.0).max(48.0);
+        let tri_row_h = tri_avail_h / 3.0;
+        let line1_h = if tri_mode { tri_row_h } else { primary_line_h(font_size) };
+        let mut line2_h = if tri_mode { tri_row_h } else { secondary_font_size(font_size) * 1.5 };
         let line1_y = CONTROL_STRIP_H;
-        let romaji_text = if inp.style.single_line || !inp.style.show_romaji {
+        let romaji_text = if inp.style.single_line || !inp.style.show_romaji || tri_mode {
             None
         } else {
             inp.frame.romaji.map(str::trim).filter(|s| !s.is_empty())
@@ -2996,7 +3161,9 @@ impl OverlayRenderer {
         let has_secondary_text = !inp.style.single_line
             && inp.frame.secondary.is_some_and(|s| !s.trim().is_empty());
         let rom_h = romaji_font_size(font_size) * 1.28;
-        let (rom_y, line2_y) = if romaji_text.is_some() {
+        let (rom_y, line2_y) = if tri_mode {
+            (0.0, line1_y + tri_row_h)
+        } else if romaji_text.is_some() {
             if has_secondary_text {
                 let ry = line1_y + line1_h - 6.0;
                 let ly2 = ry + rom_h - 1.0;
@@ -3009,6 +3176,7 @@ impl OverlayRenderer {
         } else {
             (0.0, line1_y + line1_h + 2.0)
         };
+        let line3_y = line1_y + tri_row_h * 2.0;
 
         let duet_split = inp.style.multi_vocal_enabled
             && inp.track.is_some_and(|tr| tr.has_duet);
@@ -3025,8 +3193,13 @@ impl OverlayRenderer {
         let primary_units = primary_line.map_or(&[][..], |l| l.units_for_mode(by_word));
         let primary_language = primary_line.and_then(|l| l.language.as_deref());
         let primary_spans = primary_line.map_or(&[][..], |l| l.language_spans.as_slice());
+        let primary_slot = if tri_mode {
+            LayoutSlot::TriPrimary
+        } else {
+            LayoutSlot::Primary
+        };
         let (primary, primary_shaped) = self.cached_layout(
-            LayoutSlot::Primary,
+            primary_slot,
             inp.frame.primary,
             text_w,
             line1_h,
@@ -3093,7 +3266,9 @@ impl OverlayRenderer {
             }
             SecondaryKind::Translation => primary_align,
         };
-        let secondary_slot = if inp.frame.secondary_kind == SecondaryKind::DuetVocal {
+        let secondary_slot = if tri_mode {
+            LayoutSlot::TriSecondary
+        } else if inp.frame.secondary_kind == SecondaryKind::DuetVocal {
             LayoutSlot::DuetSecondary
         } else {
             LayoutSlot::Secondary
@@ -3128,6 +3303,35 @@ impl OverlayRenderer {
                 )?),
                 _ => None,
             }
+        };
+        let tertiary_line = if tri_mode {
+            line_at(inp.frame.tertiary_line_idx)
+        } else {
+            None
+        };
+        let tertiary_words = tertiary_line.map_or(&[][..], |l| l.words.as_slice());
+        let tertiary_units = tertiary_line.map_or(&[][..], |l| l.units_for_mode(by_word));
+        let tertiary_align = resolve_line_align(
+            inp.style.align,
+            duet_split,
+            inp.frame.tertiary_is_duet_secondary,
+            inp.frame.tertiary_is_rtl,
+        );
+        let tertiary = if tri_mode {
+            match inp.frame.tertiary {
+                Some(s) if !s.trim().is_empty() => Some(self.cached_layout(
+                    LayoutSlot::Tertiary,
+                    s,
+                    text_w,
+                    tri_row_h,
+                    tertiary_align,
+                    tertiary_line.and_then(|l| l.language.as_deref()),
+                    tertiary_line.map_or(&[][..], |l| l.language_spans.as_slice()),
+                )?),
+                _ => None,
+            }
+        } else {
+            None
         };
 
         let line_step_dip = (line2_y - line1_y).max(font_size * 0.95);
@@ -3590,6 +3794,56 @@ impl OverlayRenderer {
                             );
                         }
                     }
+                }
+
+                if let Some((tri_layout, tri_shaped)) = tertiary.as_ref() {
+                    let tri_txt = inp.frame.tertiary.unwrap_or("");
+                    let tri_font_sz = (font_size * 0.72).max(13.0);
+                    let tri_sung = if inp.frame.tertiary_is_duet_secondary {
+                        duet_secondary_color(base_sung)
+                    } else {
+                        base_sung
+                    };
+                    let tri_live_lifts = live_lifts.map_or(&[][..], |l| l.tertiary);
+                    let tri_t = live_lifts
+                        .and_then(|l| l.tertiary_word_time_sec)
+                        .unwrap_or(inp.frame.lyric_time_sec);
+                    let cjk_tri = crate::lyrics::cjk_glow_density_scale(tri_txt).clamp(0.68, 1.0);
+                    Self::draw_vocal_line(
+                        rt,
+                        brush,
+                        &VocalDrawParams {
+                            dwrite: &self.dwrite,
+                            layout: tri_layout,
+                            shaped: tri_shaped.as_deref(),
+                            line_text: tri_txt,
+                            words: tertiary_words,
+                            units: tertiary_units,
+                            live_lifts: tri_live_lifts,
+                            motion: inp.style.lyrics_motion,
+                            reduce_motion: inp.style.reduce_motion,
+                            base_xf: identity_xf,
+                            origin: v2(PAD_X, line3_y),
+                            h_dip,
+                            font_size: tri_font_sz,
+                            opacity: opacity.clamp(0.0, 1.0),
+                            sweep: inp.frame.tertiary_sweep,
+                            lyric_time_sec: tri_t,
+                            sung_rgb: tri_sung,
+                            unsung_rgb,
+                            unsung_alpha_mul: 0.90,
+                            sung_alpha_mul: 1.0,
+                            outline_enabled: inp.style.outline_enabled,
+                            outline_r: (outline_r * 0.80).max(1.0),
+                            float_enabled: inp.style.float_enabled,
+                            float_scale: 0.78,
+                            glow_enabled: inp.style.glow_enabled,
+                            glow_intensity,
+                            glow_scale: 0.78,
+                            cjk_glow_factor: cjk_tri,
+                        },
+                    );
+                    rt.SetTransform(&identity_xf);
                 }
             }
 
@@ -5337,6 +5591,8 @@ struct OverlayState {
     last_rendered_line: Option<RenderedLineSnapshot>,
     active_transition: Option<ActiveLineTransition>,
     spring_engine: DesktopLyricsSpringEngine,
+    last_t_line: f64,
+    last_t_line_track_ptr: usize,
 }
 
 thread_local! {
@@ -5561,6 +5817,8 @@ fn run_overlay(shared: &Arc<Shared>, main_hwnd: usize) {
                 last_rendered_line: None,
                 active_transition: None,
                 spring_engine: DesktopLyricsSpringEngine::new(),
+                last_t_line: -1.0,
+                last_t_line_track_ptr: 0,
             });
         });
         with_state(|st| st.tick(Instant::now()));
@@ -5837,6 +6095,14 @@ impl OverlayState {
             self.active_transition = None;
             self.spring_engine.snap_settled();
         }
+        if !snap.style.show_romaji {
+            if let Some(prev) = self.last_rendered_line.as_mut() {
+                prev.romaji = None;
+            }
+            if let Some(tr) = self.active_transition.as_mut() {
+                tr.outgoing.romaji = None;
+            }
+        }
         // Reset monotonic word clamp on explicit track switch or significant backward seek.
         let prev_ptr = self.snap.track.as_deref().map_or(0usize, |t| t.lines.as_ptr() as usize);
         let next_ptr = snap.track.as_deref().map_or(0usize, |t| t.lines.as_ptr() as usize);
@@ -5846,6 +6112,9 @@ impl OverlayState {
         {
             self.spring_engine.max_word_t_primary = -1.0;
             self.spring_engine.max_word_t_secondary = -1.0;
+            self.spring_engine.max_word_t_tertiary = -1.0;
+            self.last_t_line = -1.0;
+            self.last_t_line_track_ptr = next_ptr;
         }
         self.snap = snap;
         self.set_locked_style(locked);
@@ -6001,12 +6270,28 @@ impl OverlayState {
         let t = self.snap.position_at(now);
         // Align line-change trigger headstart (`+0.10s`) with `LyricsAnimator::ANIMATION_HEADSTART_SEC`
         // so the promoted line arrives cleanly on the vocal onset!
-        let t_line = if self.snap.playing {
+        let track = self.snap.track.clone();
+        let cur_track_ptr = track.as_deref().map_or(0usize, |tr| tr.lines.as_ptr() as usize);
+        let raw_t_line = if self.snap.playing {
             t + LyricsAnimator::ANIMATION_HEADSTART_SEC
         } else {
             t
         };
-        let track = self.snap.track.clone();
+        let t_line = if self.last_t_line_track_ptr != cur_track_ptr {
+            self.last_t_line_track_ptr = cur_track_ptr;
+            self.last_t_line = raw_t_line;
+            raw_t_line
+        } else if self.snap.playing
+            && self.last_t_line >= 0.0
+            && raw_t_line < self.last_t_line
+            && (self.last_t_line - raw_t_line) < 0.18
+        {
+            // Ignore tiny SMTC clock resync micro-jitters so overlapping vocal lines never twitch.
+            self.last_t_line
+        } else {
+            self.last_t_line = raw_t_line;
+            raw_t_line
+        };
         let frame = resolve_frame_with_romaji_ex(
             track.as_deref(),
             &self.snap.title_artist,
@@ -6016,8 +6301,6 @@ impl OverlayState {
             self.snap.style.single_line,
             self.snap.style.multi_vocal_enabled,
         );
-
-        let cur_track_ptr = track.as_deref().map_or(0usize, |tr| tr.lines.as_ptr() as usize);
         let font_size = clamp_font_size(self.snap.style.font_size);
         let had_romaji = self
             .last_rendered_line
@@ -6036,18 +6319,31 @@ impl OverlayState {
                 || prev.line_idx != frame.line_idx
                 || (prev.track_ptr != cur_track_ptr && frame.line_idx.is_some())
         });
+        let next_sec_idx = if frame.secondary_kind == SecondaryKind::NextLine {
+            frame.line_idx.map(|i| i + 1)
+        } else {
+            frame.secondary_line_idx
+        };
         let secondary_changed = !line_changed
             && eff_mode != DesktopLyricsLineTransition::Off
             && !self.snap.style.single_line
             && !self.spring_engine.has_outgoing
-            && self
-                .last_rendered_line
-                .as_ref()
-                .is_some_and(|prev| prev.secondary.as_deref() != frame.secondary);
+            && self.last_rendered_line.as_ref().is_some_and(|prev| {
+                if prev.secondary_line_idx == next_sec_idx
+                    && prev.secondary.as_deref() == frame.secondary
+                {
+                    return false;
+                }
+                prev.secondary.as_deref() != frame.secondary
+            });
         if line_changed {
             if let Some(prev) = self.last_rendered_line.take() {
                 if eff_mode != DesktopLyricsLineTransition::Off && !prev.primary.trim().is_empty() {
                     let same_track = prev.track_ptr == cur_track_ptr;
+                    let keep_secondary_steady = same_track
+                        && frame.secondary_kind == SecondaryKind::DuetVocal
+                        && prev.secondary_line_idx.is_some()
+                        && prev.secondary_line_idx == frame.secondary_line_idx;
                     let direction = if eff_mode == DesktopLyricsLineTransition::Crossfade || !same_track {
                         0
                     } else {
@@ -6059,6 +6355,7 @@ impl OverlayState {
                     let promote_from_secondary = same_track
                         && direction > 0
                         && eff_mode == DesktopLyricsLineTransition::SlideFade
+                        && !keep_secondary_steady
                         && prev.secondary.as_deref().is_some_and(|s| !s.trim().is_empty())
                         && ((prev.secondary_line_idx.is_some()
                             && prev.secondary_line_idx == frame.line_idx)
@@ -6073,6 +6370,12 @@ impl OverlayState {
                         font_size,
                         self.snap.style.reduce_motion,
                     );
+                    if keep_secondary_steady {
+                        self.spring_engine.sec_y.snap(0.0);
+                        self.spring_engine.sec_pending_y = 0.0;
+                        self.spring_engine.sec_stagger_rem = 0.0;
+                        self.spring_engine.sec_alpha.snap(1.0);
+                    }
                     self.spring_engine.carry_outgoing_lift(lift);
                     if promote_from_secondary {
                         let text_w = (self.width_dip() - PAD_X * 2.0).max(40.0);
@@ -6106,11 +6409,6 @@ impl OverlayState {
                 });
             }
         }
-        let next_sec_idx = if frame.secondary_kind == SecondaryKind::NextLine {
-            frame.line_idx.map(|i| i + 1)
-        } else {
-            frame.secondary_line_idx
-        };
         let next_was_sung = !matches!(frame.sweep, Sweep::None);
         let need_snapshot_update = self.last_rendered_line.as_ref().is_none_or(|prev| {
             prev.track_ptr != cur_track_ptr
@@ -6206,6 +6504,25 @@ impl OverlayState {
             self.snap.style.reduce_motion,
             anim_dt,
         );
+        let tertiary_units: &[LyricCharUnit] = track
+            .as_deref()
+            .zip(frame.tertiary_line_idx)
+            .and_then(|(tr, i)| tr.lines.get(i))
+            .map(|l| l.units_for_mode(by_word))
+            .unwrap_or(&[]);
+        let tertiary_key = frame
+            .tertiary_line_idx
+            .map(|i| (cur_track_ptr, i, usize::from(by_word)));
+        let tertiary_word_t = self.spring_engine.step_tertiary_word_lifts(
+            tertiary_key,
+            tertiary_units,
+            t,
+            (font_size * 0.72).max(13.0),
+            lift_scale,
+            self.snap.style.float_enabled,
+            self.snap.style.reduce_motion,
+            anim_dt,
+        );
 
         let primary_words: &[DesktopLyricWord] = track
             .as_deref()
@@ -6243,6 +6560,15 @@ impl OverlayState {
         let secondary_word_anim = matches!(frame.secondary_sweep, Sweep::Words { .. })
             && (has_spring_motion
                 || words_animating(secondary_units, secondary_words, secondary_word_t));
+        let tertiary_words: &[DesktopLyricWord] = track
+            .as_deref()
+            .zip(frame.tertiary_line_idx)
+            .and_then(|(tr, i)| tr.lines.get(i))
+            .map(|l| l.words.as_slice())
+            .unwrap_or(&[]);
+        let tertiary_word_anim = matches!(frame.tertiary_sweep, Sweep::Words { .. })
+            && (has_spring_motion
+                || words_animating(tertiary_units, tertiary_words, tertiary_word_t));
 
         let key = self.visual_key(
             &frame,
@@ -6250,6 +6576,7 @@ impl OverlayState {
             Some(spring_kin),
             primary_word_anim.then_some(primary_word_t),
             secondary_word_anim.then_some(secondary_word_t),
+            tertiary_word_anim.then_some(tertiary_word_t),
         );
         if !self.dirty && self.last_visual_key == Some(key) {
             if fading {
@@ -6299,11 +6626,14 @@ impl OverlayState {
         });
         let primary_lifts_buf = self.spring_engine.primary_lift_values();
         let secondary_lifts_buf = self.spring_engine.secondary_lift_values();
+        let tertiary_lifts_buf = self.spring_engine.tertiary_lift_values();
         let live_lifts = LiveWordLiftValues {
             primary: &primary_lifts_buf,
             secondary: &secondary_lifts_buf,
+            tertiary: &tertiary_lifts_buf,
             primary_word_time_sec: Some(primary_word_t),
             secondary_word_time_sec: Some(secondary_word_t),
+            tertiary_word_time_sec: Some(tertiary_word_t),
         };
         if let Err(e) =
             self.renderer
@@ -6323,11 +6653,16 @@ impl OverlayState {
         spring_kin: Option<LineTransitionKinematics>,
         primary_word_t: Option<f64>,
         secondary_word_t: Option<f64>,
+        tertiary_word_t: Option<f64>,
     ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         fnv_mix(&mut h, frame.primary.as_bytes());
         fnv_mix(&mut h, &[0xfe]);
         fnv_mix(&mut h, frame.secondary.unwrap_or("").as_bytes());
+        if let Some(tri) = frame.tertiary {
+            fnv_mix(&mut h, &[0xfa]);
+            fnv_mix(&mut h, tri.as_bytes());
+        }
         if let Some(rom) = frame.romaji {
             fnv_mix(&mut h, &[0xfd]);
             fnv_mix(&mut h, rom.as_bytes());
@@ -6363,11 +6698,15 @@ impl OverlayState {
         };
         mix_sweep(&mut h, frame.sweep);
         mix_sweep(&mut h, frame.secondary_sweep);
+        mix_sweep(&mut h, frame.tertiary_sweep);
         if let Some(pwt) = primary_word_t {
             fnv_mix(&mut h, &((pwt * 240.0).round() as i64).to_le_bytes());
         }
         if let Some(swt) = secondary_word_t {
             fnv_mix(&mut h, &((swt * 240.0).round() as i64).to_le_bytes());
+        }
+        if let Some(twt) = tertiary_word_t {
+            fnv_mix(&mut h, &((twt * 240.0).round() as i64).to_le_bytes());
         }
         fnv_mix(
             &mut h,
@@ -6376,6 +6715,7 @@ impl OverlayState {
                 frame.secondary_kind as u8,
                 frame.primary_is_duet_secondary as u8,
                 frame.secondary_is_duet_secondary as u8,
+                frame.tertiary_is_duet_secondary as u8,
             ],
         );
         if self.snap.style.float_enabled {
@@ -6385,6 +6725,11 @@ impl OverlayState {
                 }
             }
             for sp in &self.spring_engine.secondary_lifts {
+                if sp.value.abs() >= 0.015 {
+                    fnv_mix(&mut h, &((sp.value * 128.0).round() as i32).to_le_bytes());
+                }
+            }
+            for sp in &self.spring_engine.tertiary_lifts {
                 if sp.value.abs() >= 0.015 {
                     fnv_mix(&mut h, &((sp.value * 128.0).round() as i32).to_le_bytes());
                 }
@@ -8302,6 +8647,33 @@ mod tests {
     }
 
     #[test]
+    fn desktop_lyrics_strips_kong_er_and_highlights_three_overlapping_lines_in_order() {
+        let mut l1 = word_line(0.0, &[("밤은 깊어져 가고 비워낸", 0.0, 4.0)], Some("夜深人静"));
+        l1.romaji = Some("半们 gip破叫 嘎够 比喔内".to_string());
+        l1.is_duet_secondary = true;
+        let mut l2 = word_line(1.0, &[("第二声部紧接着唱", 1.0, 4.2)], None);
+        l2.is_duet_secondary = false;
+        let mut l3 = word_line(2.0, &[("第三声部同时合唱", 2.0, 4.5)], None);
+        l3.is_duet_secondary = true;
+        let parsed = ParsedLyrics {
+            lines: vec![l1, l2, l3],
+            ..Default::default()
+        };
+        let track = DesktopLyricsTrack::from_parsed(&parsed);
+        assert_eq!(track.lines[0].romaji, None);
+        assert_eq!(track.lines[0].translation.as_deref(), Some("夜深人静"));
+
+        let f = resolve_frame_with_romaji_ex(Some(&track), "t", 2.5, true, true, false, true);
+        assert_eq!(f.line_idx, Some(0), "existing singer on Row 1 must stay on Row 1");
+        assert_eq!(f.secondary_line_idx, Some(1));
+        assert_eq!(f.secondary_kind, SecondaryKind::DuetVocal);
+        assert_eq!(f.tertiary_line_idx, Some(2));
+        assert!(matches!(f.sweep, Sweep::Words { .. }));
+        assert!(matches!(f.secondary_sweep, Sweep::Words { .. }));
+        assert!(matches!(f.tertiary_sweep, Sweep::Words { .. }));
+    }
+
+    #[test]
     fn desktop_lyrics_spring_engine_aligns_with_lyrics_page_lift_and_cascade() {
         let parsed = ParsedLyrics {
             lines: vec![
@@ -8502,8 +8874,10 @@ mod tests {
         let live_lifts = LiveWordLiftValues {
             primary: &lifts,
             secondary: &[],
+            tertiary: &[],
             primary_word_time_sec: Some(last_tw),
             secondary_word_time_sec: None,
+            tertiary_word_time_sec: None,
         };
         renderer
             .render_with_motion(
