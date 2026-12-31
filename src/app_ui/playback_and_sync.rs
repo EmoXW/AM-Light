@@ -1251,10 +1251,101 @@ impl AppUi {
         if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
             return !self.bili_video_stage.active_bvid.is_empty();
         }
-        if Self::is_netease_track_id(aid) {
+        if self.is_netease_track(aid, None, true) {
             return !self.settings.netease_cookie.trim().is_empty();
         }
         !Self::is_foreign_am_track_id(aid) && non_empty_opt(&self.settings.user_token).is_some()
+    }
+
+    /// Returns whether `id`/`kind` belongs to NetEase Cloud Music without colliding with numeric
+    /// Apple Music catalog IDs.
+    pub(in crate::app_ui) fn is_netease_track(
+        &self,
+        id: &str,
+        kind: Option<&str>,
+        for_now_playing: bool,
+    ) -> bool {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.starts_with("ne:") || kind == Some("ne-song") {
+            return true;
+        }
+        if !trimmed.contains(':') && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            let be = if for_now_playing {
+                self.effective_playing_backend()
+            } else {
+                self.settings.playback_backend
+            };
+            return be == PlaybackBackend::NetEase;
+        }
+        false
+    }
+
+    pub(in crate::app_ui) fn can_like_current_netease_track(&self) -> bool {
+        let Some(aid) = self
+            .smtc
+            .adam_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
+            return false;
+        }
+        self.is_netease_track(aid, None, true)
+    }
+
+    pub(in crate::app_ui) fn is_netease_song_liked(&self, raw_id: &str) -> bool {
+        let clean = raw_id.trim().strip_prefix("ne:").unwrap_or(raw_id.trim());
+        !clean.is_empty() && self.netease_liked_ids.contains(clean)
+    }
+
+    /// Toggles NetEase Red-Heart ("喜欢") state for any NetEase track ID with optimistic UI update
+    /// and rollback via `AsyncMsg::NetEaseLikeFailed` if the request fails.
+    pub(in crate::app_ui) fn toggle_netease_like_by_id(&mut self, raw_id: &str) {
+        let Some(cookie) = non_empty_opt(&self.settings.netease_cookie) else {
+            self.set_banner("请先登录网易云音乐账号".to_string(), true);
+            return;
+        };
+        let clean = raw_id
+            .trim()
+            .strip_prefix("ne:")
+            .unwrap_or(raw_id.trim())
+            .to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let next_liked = !self.netease_liked_ids.contains(&clean);
+        if next_liked {
+            self.netease_liked_ids.insert(clean.clone());
+        } else {
+            self.netease_liked_ids.remove(&clean);
+        }
+        if self.wake_hwnd == 0 {
+            return;
+        }
+        let tx = self.tx.clone();
+        let hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            match netease_api::set_song_liked(&clean, next_liked, &cookie).await {
+                Ok(()) => {
+                    let msg = if next_liked { "已喜欢" } else { "已取消喜欢" };
+                    let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
+                }
+                Err(error) => {
+                    let _ = tx.send(AsyncMsg::NetEaseLikeFailed {
+                        song_id: clean,
+                        revert_to: !next_liked,
+                        error,
+                    });
+                }
+            }
+            Self::post_ui_wake(hwnd);
+        });
     }
 
     /// Returns the known liked state of the currently playing track (honest optimistic state).
@@ -1265,8 +1356,10 @@ impl AppUi {
         if self.is_playing_bilibili_track() || aid.starts_with("bili:") {
             return self.bili_video_stage.liked;
         }
-        let key = aid.strip_prefix("ne:").unwrap_or(aid);
-        self.liked_track_ids_optimistic.contains(key)
+        if self.is_netease_track(aid, None, true) {
+            return self.is_netease_song_liked(aid);
+        }
+        self.liked_track_ids_optimistic.contains(aid)
     }
 
     /// Toggles like/favorite for the currently playing track across Apple Music, NetEase, and Bilibili.
@@ -1279,35 +1372,8 @@ impl AppUi {
             self.execute_action(UiAction::ToggleBiliVideoLike);
             return;
         }
-        if Self::is_netease_track_id(&aid) {
-            let Some(cookie) = non_empty_opt(&self.settings.netease_cookie) else {
-                self.set_banner("请先登录网易云音乐账号".to_string(), true);
-                return;
-            };
-            let clean = aid.strip_prefix("ne:").unwrap_or(&aid).to_string();
-            let next_liked = !self.liked_track_ids_optimistic.contains(&clean);
-            if next_liked {
-                self.liked_track_ids_optimistic.insert(clean.clone());
-            } else {
-                self.liked_track_ids_optimistic.remove(&clean);
-            }
-            if self.wake_hwnd == 0 {
-                return;
-            }
-            let tx = self.tx.clone();
-            let hwnd = self.wake_hwnd;
-            self.rt.spawn(async move {
-                match netease_api::set_song_liked(&clean, next_liked, &cookie).await {
-                    Ok(()) => {
-                        let msg = if next_liked { "已喜欢" } else { "已取消喜欢" };
-                        let _ = tx.send(AsyncMsg::BannerNotice(msg.to_string()));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(AsyncMsg::BannerError(e));
-                    }
-                }
-                Self::post_ui_wake(hwnd);
-            });
+        if self.is_netease_track(&aid, None, true) {
+            self.toggle_netease_like_by_id(&aid);
             return;
         }
         if !Self::is_foreign_am_track_id(&aid) {

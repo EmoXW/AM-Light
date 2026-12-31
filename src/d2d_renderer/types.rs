@@ -1499,6 +1499,8 @@ pub enum SfIcon {
     NetEaseCloud,
     UploadCloud,
     ListenTogetherPeople,
+    Heart,
+    HeartFilled,
     Heartbeat,
     /// Speech bubble with tail and two text lines (song comments).
     Comment,
@@ -1606,6 +1608,7 @@ pub(in crate::d2d_renderer) enum IconGeomKind {
     NetEaseSwirl,
     ListenTogetherPeople,
     HeartOutline,
+    HeartFill,
     HeartbeatPulse,
     HiResWaveMark,
     MoonCrescent,

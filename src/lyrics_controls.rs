@@ -14,6 +14,7 @@ pub(crate) enum LyricsControl {
     WinMaximize,
     WinClose,
     More,
+    Like,
     Shuffle,
     Prev,
     Play,
@@ -29,7 +30,7 @@ pub(crate) enum LyricsControl {
 }
 
 impl LyricsControl {
-    const COUNT: usize = 18;
+    const COUNT: usize = 19;
 
     pub(super) fn of(action: &LyricsHitAction) -> Option<Self> {
         Some(match action {
@@ -39,6 +40,7 @@ impl LyricsControl {
             LyricsHitAction::WinToggleMaximize => Self::WinMaximize,
             LyricsHitAction::WinClose => Self::WinClose,
             LyricsHitAction::OpenMoreMenu(_) => Self::More,
+            LyricsHitAction::ToggleLikeCurrentTrack => Self::Like,
             LyricsHitAction::ToggleShuffle => Self::Shuffle,
             LyricsHitAction::PrevTrack => Self::Prev,
             LyricsHitAction::TogglePlayPause => Self::Play,

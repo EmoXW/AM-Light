@@ -703,6 +703,28 @@ pub fn resolve_frame_ex<'a>(
     single_line: bool,
     multi_vocal: bool,
 ) -> DisplayFrame<'a> {
+    resolve_frame_with_romaji_ex(
+        track,
+        title_artist,
+        t,
+        show_translation,
+        true,
+        single_line,
+        multi_vocal,
+    )
+}
+
+/// Resolves what the overlay shows at lyric time `t`, including whether pronunciation (`romaji`)
+/// should be shown alongside the lyrics.
+pub fn resolve_frame_with_romaji_ex<'a>(
+    track: Option<&'a DesktopLyricsTrack>,
+    title_artist: &'a str,
+    t: f64,
+    show_translation: bool,
+    show_romaji: bool,
+    single_line: bool,
+    multi_vocal: bool,
+) -> DisplayFrame<'a> {
     let title_only = DisplayFrame {
         line_idx: None,
         primary: title_artist,
@@ -763,7 +785,7 @@ pub fn resolve_frame_ex<'a>(
                 primary: top.text.as_str(),
                 primary_is_duet_secondary: top.is_duet_secondary,
                 primary_is_rtl: top.is_rtl,
-                romaji: top.romaji.as_deref(),
+                romaji: show_romaji.then_some(top.romaji.as_deref()).flatten(),
                 secondary: Some(bot.text.as_str()),
                 secondary_is_translation: false,
                 secondary_kind: SecondaryKind::DuetVocal,
@@ -828,7 +850,7 @@ pub fn resolve_frame_ex<'a>(
             primary: line.text.as_str(),
             primary_is_duet_secondary: line.is_duet_secondary,
             primary_is_rtl: line.is_rtl,
-            romaji: line.romaji.as_deref(),
+            romaji: show_romaji.then_some(line.romaji.as_deref()).flatten(),
             secondary: bg_txt,
             secondary_is_translation: false,
             secondary_kind: SecondaryKind::BackgroundVocal,
@@ -859,7 +881,7 @@ pub fn resolve_frame_ex<'a>(
         primary: line.text.as_str(),
         primary_is_duet_secondary: line.is_duet_secondary,
         primary_is_rtl: line.is_rtl,
-        romaji: line.romaji.as_deref(),
+        romaji: show_romaji.then_some(line.romaji.as_deref()).flatten(),
         secondary,
         secondary_is_translation,
         secondary_kind,
@@ -1061,6 +1083,7 @@ pub struct DesktopLyricsStyle {
     pub font_weight: u16,
     pub opacity: f32,
     pub show_translation: bool,
+    pub show_romaji: bool,
     pub single_line: bool,
     pub align: DesktopLyricsAlign,
     pub locked: bool,
@@ -1087,6 +1110,7 @@ impl Default for DesktopLyricsStyle {
             font_weight: FONT_WEIGHT_DEFAULT,
             opacity: OPACITY_DEFAULT,
             show_translation: true,
+            show_romaji: true,
             single_line: false,
             align: DesktopLyricsAlign::Center,
             locked: false,
@@ -2964,7 +2988,7 @@ impl OverlayRenderer {
         let line1_h = primary_line_h(font_size);
         let mut line2_h = secondary_font_size(font_size) * 1.5;
         let line1_y = CONTROL_STRIP_H;
-        let romaji_text = if inp.style.single_line {
+        let romaji_text = if inp.style.single_line || !inp.style.show_romaji {
             None
         } else {
             inp.frame.romaji.map(str::trim).filter(|s| !s.is_empty())
@@ -3154,7 +3178,7 @@ impl OverlayRenderer {
             } else {
                 None
             };
-            let out_rom = if !inp.style.single_line {
+            let out_rom = if !inp.style.single_line && inp.style.show_romaji {
                 tr.outgoing_romaji
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -5983,11 +6007,12 @@ impl OverlayState {
             t
         };
         let track = self.snap.track.clone();
-        let frame = resolve_frame_ex(
+        let frame = resolve_frame_with_romaji_ex(
             track.as_deref(),
             &self.snap.title_artist,
             t_line,
             self.snap.style.show_translation,
+            self.snap.style.show_romaji,
             self.snap.style.single_line,
             self.snap.style.multi_vocal_enabled,
         );
@@ -8525,5 +8550,100 @@ mod tests {
         if com_ok {
             unsafe { CoUninitialize(); }
         }
+    }
+
+    #[test]
+    fn desktop_lyrics_respects_show_romaji_flag_across_modes() {
+        let track = DesktopLyricsTrack {
+            has_duet: true,
+            lines: vec![
+                DesktopLyricLine {
+                    start_sec: 1.0,
+                    end_sec: 5.0,
+                    text: "夜に駆ける".to_string(),
+                    language: None,
+                    language_spans: Vec::new(),
+                    translation_language: None,
+                    translation: Some("奔向夜晚".to_string()),
+                    romaji: Some("yo ru ni ka ke ru".to_string()),
+                    words: Vec::new(),
+                    word_units: Vec::new(),
+                    char_units: Vec::new(),
+                    bg_text: None,
+                    bg_words: Vec::new(),
+                    bg_word_units: Vec::new(),
+                    bg_char_units: Vec::new(),
+                    bg_start_sec: 1.0,
+                    bg_end_sec: 5.0,
+                    is_duet_secondary: false,
+                    is_rtl: false,
+                },
+                DesktopLyricLine {
+                    start_sec: 3.0,
+                    end_sec: 6.0,
+                    text: "騒がしい".to_string(),
+                    language: None,
+                    language_spans: Vec::new(),
+                    translation_language: None,
+                    translation: None,
+                    romaji: Some("sa wa ga shii".to_string()),
+                    words: Vec::new(),
+                    word_units: Vec::new(),
+                    char_units: Vec::new(),
+                    bg_text: None,
+                    bg_words: Vec::new(),
+                    bg_word_units: Vec::new(),
+                    bg_char_units: Vec::new(),
+                    bg_start_sec: 3.0,
+                    bg_end_sec: 6.0,
+                    is_duet_secondary: true,
+                    is_rtl: false,
+                },
+                DesktopLyricLine {
+                    start_sec: 8.0,
+                    end_sec: 12.0,
+                    text: "光の中".to_string(),
+                    language: None,
+                    language_spans: Vec::new(),
+                    translation_language: None,
+                    translation: Some("光芒之中".to_string()),
+                    romaji: Some("hi ka ri no na ka".to_string()),
+                    words: Vec::new(),
+                    word_units: Vec::new(),
+                    char_units: Vec::new(),
+                    bg_text: Some("oh oh".to_string()),
+                    bg_words: Vec::new(),
+                    bg_word_units: Vec::new(),
+                    bg_char_units: Vec::new(),
+                    bg_start_sec: 8.5,
+                    bg_end_sec: 11.5,
+                    is_duet_secondary: false,
+                    is_rtl: false,
+                },
+            ],
+        };
+
+        // Normal line
+        let shown = resolve_frame_with_romaji_ex(Some(&track), "T - A", 1.5, true, true, false, true);
+        let hidden = resolve_frame_with_romaji_ex(Some(&track), "T - A", 1.5, true, false, false, true);
+        assert_eq!(shown.romaji, Some("yo ru ni ka ke ru"));
+        assert_eq!(hidden.romaji, None);
+
+        // Overlapping duet line
+        let duet_shown = resolve_frame_with_romaji_ex(Some(&track), "T - A", 3.5, true, true, false, true);
+        let duet_hidden = resolve_frame_with_romaji_ex(Some(&track), "T - A", 3.5, true, false, false, true);
+        assert_eq!(duet_shown.secondary_kind, SecondaryKind::DuetVocal);
+        assert_eq!(duet_shown.romaji, Some("yo ru ni ka ke ru"));
+        assert_eq!(duet_hidden.romaji, None);
+
+        // Background-vocal line
+        let bg_shown = resolve_frame_with_romaji_ex(Some(&track), "T - A", 9.0, true, true, false, true);
+        let bg_hidden = resolve_frame_with_romaji_ex(Some(&track), "T - A", 9.0, true, false, false, true);
+        assert_eq!(bg_shown.secondary_kind, SecondaryKind::BackgroundVocal);
+        assert_eq!(bg_shown.romaji, Some("hi ka ri no na ka"));
+        assert_eq!(bg_hidden.romaji, None);
+
+        // Spacing shrinks when romaji is hidden
+        assert!(second_row_distance(32.0, false) < second_row_distance(32.0, true));
     }
 }

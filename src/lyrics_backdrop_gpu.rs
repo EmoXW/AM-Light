@@ -1276,7 +1276,10 @@ impl LyricsBackdropGpu {
             }
 
             // Advance double-slot crossfade on cover artwork switch.
-            if params.cover_changed {
+            if params.reduce_motion {
+                self.has_prev_slot = false;
+                self.crossfade_started = None;
+            } else if params.cover_changed {
                 let had_cur = self.crossfade_started.is_some() || self.has_prev_slot;
                 if had_cur {
                     self.cur_slot_idx = 1 - self.cur_slot_idx;
@@ -1296,6 +1299,7 @@ impl LyricsBackdropGpu {
             let crossfade_t = 1.0 - inv_cf * inv_cf * inv_cf;
             if crossfade_t >= 0.999 && self.has_prev_slot {
                 self.has_prev_slot = false;
+                self.crossfade_started = None;
             }
 
             let bands = if params.reduce_motion {

@@ -285,7 +285,7 @@ mod modals;
 mod motion;
 use motion::*;
 mod navigation;
-mod native_am_login;
+pub(crate) mod native_am_login;
 mod netease_inbox;
 pub mod cache_stats;
 pub use cache_stats::{CacheMemCounts, CacheOverviewSnapshot, PlatformCacheEntry};
@@ -310,7 +310,7 @@ mod queue_popover;
 use queue_popover::QueueFx;
 mod queue_session;
 mod render_loop;
-mod runtime_ctx;
+pub(crate) mod runtime_ctx;
 mod scrollbar;
 mod settings_home;
 mod settings_model;
@@ -1087,6 +1087,7 @@ pub struct AppUi {
     pub last_nonzero_volume: f64,
     pub prev_lyr_open_visible: bool,
     pub liked_track_ids_optimistic: std::collections::HashSet<String>,
+    pub(in crate::app_ui) netease_liked_ids: std::collections::HashSet<String>,
     // NetEase Infinite Personal FM rolling deduplication & auto-refill state
     pub netease_personal_fm_active: bool,
     pub netease_personal_fm_seen_ids: std::collections::VecDeque<String>,

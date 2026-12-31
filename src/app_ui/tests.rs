@@ -25376,3 +25376,101 @@ fn dev_051_menus_backdrop_audiolink_perf_hud_proof() {
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
 }
+
+#[test]
+fn apple_music_backends_expose_download_buttons_and_exclude_local_and_pending() {
+    let mut ui = AppUi::new(0);
+    let am_track = AgentTrackInput {
+        id: "1440857781".to_string(),
+        catalog_id: Some("1440857781".to_string()),
+        name: "AM Song".to_string(),
+        artist_name: "Artist".to_string(),
+        ..Default::default()
+    };
+    let local_track = AgentTrackInput {
+        id: "local:C:\\music\\a.flac".to_string(),
+        name: "Local".to_string(),
+        ..Default::default()
+    };
+    let pending_track = AgentTrackInput {
+        id: "1440857782".to_string(),
+        name: "Pending".to_string(),
+        audio_traits: vec!["am-pending-sync".to_string()],
+        ..Default::default()
+    };
+    let ne_inline = AgentTrackInput {
+        id: "ne:1901371647".to_string(),
+        kind: Some("ne-song".to_string()),
+        name: "NE Inline".to_string(),
+        ..Default::default()
+    };
+
+    for be in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {
+        ui.settings.playback_backend = be;
+        assert!(ui.is_track_downloadable(&am_track));
+        assert!(ui.lists_quick_button(std::slice::from_ref(&am_track)));
+        assert!(ui.lists_quick_button(std::slice::from_ref(&ne_inline)));
+        assert!(!ui.is_track_downloadable(&local_track));
+        assert!(!ui.is_track_downloadable(&pending_track));
+        assert!(!ui.lists_quick_button(&[local_track.clone(), pending_track.clone()]));
+    }
+}
+
+#[test]
+fn netease_like_ids_hydrate_rollback_and_do_not_collide_with_apple_music() {
+    use windows::core::w;
+    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightNetEaseLikeTest"));
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    ui.smtc.adam_id = Some("123456".to_string());
+    ui.netease_liked_ids.insert("123456".to_string());
+    assert!(
+        !ui.can_like_current_netease_track(),
+        "Apple Music numeric adam_id must not be misclassified as NetEase"
+    );
+    assert!(
+        !ui.is_current_track_liked(),
+        "NetEase liked set must not bleed into Apple Music tracks with the same numeric ID"
+    );
+
+    // Switch to NetEase with cookie and verify hydration + optimistic toggle + rollback
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.settings.netease_cookie = "MUSIC_U=test".to_string();
+    ui.smtc.adam_id = Some("ne:123456".to_string());
+    assert!(ui.can_like_current_netease_track());
+    assert!(ui.is_current_track_liked());
+
+    // Simulate API failure rolling back unlike -> liked
+    let _ = ui.tx.send(AsyncMsg::NetEaseLikeFailed {
+        song_id: "123456".to_string(),
+        revert_to: true,
+        error: "network failed".to_string(),
+    });
+    ui.netease_liked_ids.remove("123456");
+    assert!(!ui.is_current_track_liked());
+    ui.drain_messages(&mut r);
+    assert!(ui.is_current_track_liked());
+
+    // Replace liked set via NetEaseLikedIdsLoaded
+    let mut fresh = std::collections::HashSet::new();
+    fresh.insert("999".to_string());
+    let _ = ui.tx.send(AsyncMsg::NetEaseLikedIdsLoaded(fresh));
+    ui.drain_messages(&mut r);
+    assert!(!ui.is_netease_song_liked("123456"));
+    assert!(ui.is_netease_song_liked("ne:999"));
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
+fn toggle_lyrics_show_romaji_updates_lyrics_and_setting_cleanly() {
+    let mut ui = AppUi::new(0);
+    assert!(ui.settings.lyrics_show_romaji);
+    ui.execute_action(UiAction::ToggleLyricsShowRomaji);
+    assert!(!ui.settings.lyrics_show_romaji);
+    assert!(!ui.lyrics_view.show_romaji);
+    ui.execute_action(UiAction::ToggleLyricsShowRomaji);
+    assert!(ui.settings.lyrics_show_romaji);
+    assert!(ui.lyrics_view.show_romaji);
+}

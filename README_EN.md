@@ -92,6 +92,10 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Add Audio Reactivity (AudioLink) toggle in Lyrics settings and the Display menu.
 - Add streaming WAV/RF64 decoder supporting 600 MB+ and 4 GB+ audio files.
 - Add opt-in standalone Performance Monitor Window (draggable, pinnable) under Advanced Settings tracking AM-Light process frame spikes, CPU/GPU, RAM/VRAM, and Disk/Net charts.
+- Add LyricsBlossom spring lift, emphasis wave, echo, and lit-only glow motion options for Lyrics.
+- Merge pure-Rust Apple Music Web engine, Dolby Atmos binaural / 7.1.4 speaker / HDMI passthrough output, and interactive 2D/3D Dolby soundstage visualizer.
+- Add download buttons for Apple Music Native and Web tracks (track row quick button and menus) powered by Apple Music Web sign-in or an active custom source.
+- Add in-app NetEase Cloud Music like/unlike heart buttons (player bar, Lyrics page, and track menus) synced with the account's liked list.
 - And many more improvements.
 
 ### Bug Fixes
@@ -109,6 +113,7 @@ Cumulative development changes after `v0.5.0` (current target `v0.5.1-dev`); pre
 - Fix Local / NAS backend merging local and WebDAV folder cards into sidebar, library, and search playlists.
 - Fix intermittent NetEase Cloud audio stream fetch failures (e.g. m801 CDN nodes) by adding TLS 1.2/HTTP 1.1 fresh-socket retry, HTTP fallback, and stream URL re-resolution.
 - Fix duplicate error banner overlapping behind the main toast when embedded Settings is open.
+- Fix Desktop Lyrics still showing pronunciation text after turning off Show Pronunciation in Lyrics settings.
 
 ### Other Changes
 - Enlarge inline Settings login QR codes and refine dark module rendering.

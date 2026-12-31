@@ -1754,6 +1754,7 @@ impl AppUi {
                 self.settings.netease_vip_label.clear();
                 self.settings.netease_vip_level = 0;
                 self.settings.netease_is_vip = false;
+                self.netease_liked_ids.clear();
                 self.bump_sidebar_epoch();
                 self.save_settings();
                 self.netease_qr = None;
@@ -2944,6 +2945,9 @@ impl AppUi {
             UiAction::LikeCurrentTrack => {
                 self.toggle_like_current_track();
             }
+            UiAction::ToggleNetEaseTrackLike(tr) => {
+                self.toggle_netease_like_by_id(&tr.id);
+            }
             UiAction::ToggleMainWindowVisibility => {
                 if self.wake_hwnd != 0 {
                     Self::post_win_msg(self.wake_hwnd, WM_APP_TRAY_TOGGLE_WINDOW);
@@ -3600,6 +3604,7 @@ impl AppUi {
                 self.lyrics_view.show_romaji = self.settings.lyrics_show_romaji;
                 self.settled_home_baseline_valid = false;
                 self.backdrop_fp.valid = false;
+                self.sync_desktop_lyrics();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
                 }

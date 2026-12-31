@@ -189,8 +189,8 @@ fn test_com_security_init_order_and_playback_delegate_events() {
     );
     assert_eq!(com_security_init_hr(), 0);
 
-    // Verify startup order in src/lib.rs: init_process_com_security() runs before restore_stale_routing_on_startup,
-    // D2DRenderer::new, and AppUi::new.
+    // Verify startup order in src/lib.rs: init_process_com_security() runs before
+    // restore_legacy_routing_on_startup, D2DRenderer::new, and AppUi::new.
     let lib_src = std::fs::read_to_string("src/lib.rs").expect("read src/lib.rs");
     let fn_start = lib_src
         .find("pub fn run_native_app()")
@@ -200,8 +200,8 @@ fn test_com_security_init_order_and_playback_delegate_events() {
         .find("init_process_com_security()")
         .expect("init_process_com_security call");
     let restore_pos = run_body
-        .find("restore_stale_routing_on_startup()")
-        .expect("restore_stale_routing_on_startup call");
+        .find("restore_legacy_routing_on_startup()")
+        .expect("restore_legacy_routing_on_startup call");
     let d2d_pos = run_body
         .find("D2DRenderer::new")
         .expect("D2DRenderer::new call");

@@ -140,6 +140,7 @@ impl AppUi {
             || id.starts_with("webdav:")
             || id.starts_with("subsonic:")
             || id.starts_with(am_import::AM_PENDING_ID_PREFIX)
+            || tr.audio_traits.iter().any(|a| a == "am-pending-sync")
         {
             return false;
         }
@@ -152,7 +153,9 @@ impl AppUi {
             || id.starts_with("https://")
             || matches!(
                 self.settings.playback_backend,
-                PlaybackBackend::CustomSource
+                PlaybackBackend::AppleMusicNative
+                    | PlaybackBackend::AppleMusicWeb
+                    | PlaybackBackend::CustomSource
                     | PlaybackBackend::NetEase
                     | PlaybackBackend::QQMusic
                     | PlaybackBackend::KuGou

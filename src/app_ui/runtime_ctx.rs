@@ -240,7 +240,7 @@ pub(in crate::app_ui) fn native_am_quality_ask_for_track(
 }
 
 /// Prefetch must not consume a pending playback fallback for the track.
-pub(in crate::app_ui) fn native_am_quality_ask_for_prefetch(
+pub(crate) fn native_am_quality_ask_for_prefetch(
     track_id: &str,
 ) -> crate::am_native::engine::QualityAsk {
     native_am_quality_ask_internal(track_id, false)

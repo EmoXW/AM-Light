@@ -912,6 +912,7 @@ impl AppUi {
             last_nonzero_volume: 0.8,
             prev_lyr_open_visible: false,
             liked_track_ids_optimistic: std::collections::HashSet::new(),
+            netease_liked_ids: std::collections::HashSet::new(),
             netease_personal_fm_active: false,
             netease_personal_fm_seen_ids: std::collections::VecDeque::new(),
             netease_personal_fm_refilling: false,

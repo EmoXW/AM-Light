@@ -654,6 +654,19 @@ impl AppUi {
                         }
                         if identity_changed {
                             self.search_cache.clear();
+                            self.netease_liked_ids.clear();
+                        }
+                        if info.uid > 0 && (identity_changed || self.netease_liked_ids.is_empty()) {
+                            let tx = self.tx.clone();
+                            let hwnd = self.wake_hwnd;
+                            let ck = cookie.clone();
+                            let uid = info.uid;
+                            self.rt.spawn(async move {
+                                if let Ok(ids) = netease_api::fetch_liked_song_ids(uid, &ck).await {
+                                    let _ = tx.send(AsyncMsg::NetEaseLikedIdsLoaded(ids));
+                                    Self::post_ui_wake(hwnd);
+                                }
+                            });
                         }
                         if self.settings.playback_backend == PlaybackBackend::NetEase {
                             let missing_sidebar = self.sidebar_playlists.is_empty();
@@ -666,6 +679,8 @@ impl AppUi {
                                 self.fetch_home_charts();
                             }
                         }
+                    } else {
+                        self.netease_liked_ids.clear();
                     }
                     self.netease_account = info;
                     if self.listen_together.in_room {
@@ -2012,6 +2027,14 @@ impl AppUi {
                                 &self.route,
                                 PageRoute::ContainerDetail { id, .. } if id == &expected_id
                             );
+                        if data.kind == "ne-liked" {
+                            for tr in &data.tracks {
+                                let clean = tr.id.trim().strip_prefix("ne:").unwrap_or(tr.id.trim());
+                                if !clean.is_empty() {
+                                    self.netease_liked_ids.insert(clean.to_string());
+                                }
+                            }
+                        }
                         if is_current {
                             self.artist_release_tab =
                                 self.artist_release_tab.min(data.release_sections.len());
@@ -2677,6 +2700,10 @@ impl AppUi {
                     }
                     let be = self.settings.playback_backend;
                     if let Some(ref k) = invalid_kind {
+                        if k == "ne-liked" {
+                            let clean = track_id.trim().strip_prefix("ne:").unwrap_or(track_id.trim());
+                            self.netease_liked_ids.remove(clean);
+                        }
                         self.invalidate_container_detail_cache(be, k, &playlist_id);
                     }
                     self.set_banner(format!("已从“{playlist_name}”移除"), false);
@@ -3386,6 +3413,21 @@ impl AppUi {
                             self.set_banner(format!("创建歌单失败：{e}"), true);
                         }
                     }
+                }
+                AsyncMsg::NetEaseLikedIdsLoaded(ids) => {
+                    self.netease_liked_ids = ids;
+                }
+                AsyncMsg::NetEaseLikeFailed {
+                    song_id,
+                    revert_to,
+                    error,
+                } => {
+                    if revert_to {
+                        self.netease_liked_ids.insert(song_id);
+                    } else {
+                        self.netease_liked_ids.remove(&song_id);
+                    }
+                    self.set_banner(error, true);
                 }
                 AsyncMsg::AmAutoAddPendingCountUpdated(cnt) => {
                     self.am_auto_add_pending_count = cnt;

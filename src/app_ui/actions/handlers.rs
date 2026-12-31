@@ -3166,6 +3166,7 @@ impl AppUi {
                 font_weight: clamp_font_weight(self.settings.desktop_lyrics_font_weight),
                 opacity: clamp_opacity(self.settings.desktop_lyrics_opacity),
                 show_translation,
+                show_romaji: self.settings.lyrics_show_romaji,
                 single_line: self.settings.desktop_lyrics_single_line,
                 align: self.settings.desktop_lyrics_align,
                 locked: self.settings.desktop_lyrics_locked,

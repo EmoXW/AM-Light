@@ -52,6 +52,7 @@ const EXCLUSIVE: &[Need] = &[
     AM_NATIVE_ONLY,
     On("WASAPI 独占输出 (绕过 SRC)", |ui| ui.settings.am_exclusive_enabled),
 ];
+const DOLBY_ON: &[Need] = &[On("杜比双耳渲染", |ui| ui.settings.web_am_dolby_binaural)];
 const BITPERFECT: &[Need] = &[Only("不适用于当前音源", |ui| {
     ui.settings.playback_backend.uses_native_stream_player()
 })];
@@ -195,7 +196,7 @@ index! {
     Audio (SpatialAudio) => {
         "空间音频", "空间音频与声场选项 音效 环绕 耳机",
         "杜比双耳渲染", "Dolby Atmos 杜比全景声 双耳 HRTF 空间音频 网页版" => ToggleWebAmDolbyBinaural,
-        "杜比输出模式", "双耳渲染 扬声器 7.1.4 直通 HDMI 杜比全景声" => SetDolbyOutputMode(_),
+        "杜比输出模式", "双耳渲染 扬声器 7.1.4 直通 HDMI 杜比全景声" [DOLBY_ON] => SetDolbyOutputMode(_),
     }
     Library () => {
         "资料库", "曲库",

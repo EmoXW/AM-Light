@@ -383,6 +383,25 @@ impl AppUi {
                     ));
                 }
             }
+            let np_tr = AgentTrackInput {
+                id: self.smtc.adam_id.clone().unwrap_or_default(),
+                catalog_id: self.smtc.adam_id.clone(),
+                kind: None,
+                name: self.smtc.title.clone(),
+                artist_name: self.smtc.artist.clone(),
+                album_name: self.smtc.album.clone(),
+                duration_sec: self.smtc.duration_sec,
+                artwork_url: self.smtc.artwork_url.clone(),
+                audio_traits: Vec::new(),
+            };
+            if self.is_track_downloadable(&np_tr) {
+                extra_items.push((
+                    SfIcon::DownloadCircle,
+                    "下载歌曲".to_string(),
+                    UiAction::DownloadTrack(np_tr),
+                    false,
+                ));
+            }
         }
         let extra_rows = extra_items.len();
         let show_am_exclusive = self.is_am_exclusive_ui_eligible();
@@ -2211,6 +2230,17 @@ impl AppUi {
                     let is_local_track = tr.id.starts_with("local:")
                         || tr.id.starts_with("webdav:")
                         || tr.id.starts_with("subsonic:");
+                    if !is_pending_sync && self.is_netease_track(&tr.id, tr.kind.as_deref(), false) {
+                        let liked = self.is_netease_song_liked(&tr.id);
+                        items.push(CtxMenuItem::Action {
+                            label: if liked {
+                                "取消喜欢".to_string()
+                            } else {
+                                "喜欢".to_string()
+                            },
+                            action: UiAction::ToggleNetEaseTrackLike(tr.clone()),
+                        });
+                    }
                     if self.can_queue(tr) {
                         items.push(CtxMenuItem::Action {
                             label: "下一首播放".to_string(),
@@ -2719,6 +2749,35 @@ impl AppUi {
                         && self.settings.playback_backend.is_apple_music()
                         && !is_non_am_track_id(aid)
                 });
+                if self.can_like_current_netease_track() {
+                    let liked = self.is_current_track_liked();
+                    items.push(CtxMenuItem::IconAction {
+                        icon: if liked { SfIcon::HeartFilled } else { SfIcon::Heart },
+                        label: if liked {
+                            "取消喜欢".to_string()
+                        } else {
+                            "喜欢".to_string()
+                        },
+                        action: Some(UiAction::LikeCurrentTrack),
+                        accent: liked,
+                        toggle_state: None,
+                        disabled: false,
+                    });
+                    had_track_rows = true;
+                }
+                if let Some(ref tr) = playlist_track_opt {
+                    if self.is_track_downloadable(tr) {
+                        items.push(CtxMenuItem::IconAction {
+                            icon: SfIcon::DownloadCircle,
+                            label: "下载歌曲".to_string(),
+                            action: Some(UiAction::DownloadTrack(tr.clone())),
+                            accent: false,
+                            toggle_state: None,
+                            disabled: false,
+                        });
+                        had_track_rows = true;
+                    }
+                }
                 if playlist_track_opt.is_some() || add_to_lib_aid.is_some() {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::PlaylistNote,

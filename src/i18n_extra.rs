@@ -2930,6 +2930,10 @@ static ROWS: &[Row] = &[
     ("拖动圆点旋转头部", ["拖曳圓點旋轉頭部", "Drag the dot to rotate your head", "ドットをドラッグして頭を回転", "점을 드래그해 머리 회전"]),
     ("点击对象独听 · Ctrl 多选 · 拖动圆点转头", ["點擊物件獨聽 · Ctrl 多選 · 拖曳圓點轉頭", "Click an object to solo · Ctrl multi-select · drag dot to turn head", "オブジェクトをクリックしてソロ・Ctrl で複数選択・ドットをドラッグして頭を回転", "객체 클릭으로 단독 듣기 · Ctrl 다중 선택 · 점 드래그로 머리 회전"]),
     ("当前曲目未提供动态对象元数据", ["目前曲目未提供動態物件中繼資料", "This track has no dynamic object metadata", "この曲には動的オブジェクトメタデータがありません", "이 곡에는 동적 객체 메타데이터가 없습니다"]),
+    ("取消喜欢", ["取消喜歡", "Unlike", "いいねを解除", "좋아요 취소"]),
+    ("复制音频缓存失败: {}", ["複製音訊快取失敗: {}", "Failed to copy cached audio: {}", "音声キャッシュのコピーに失敗しました: {}", "오디오 캐시 복사 실패: {}"]),
+    ("下载 Apple Music 歌曲需先在设置中登录 Apple Music 网页版账号，或启用自定义音源", ["下載 Apple Music 歌曲需先在設定中登入 Apple Music 網頁版帳號，或啟用自訂音源", "To download Apple Music songs, sign in to Apple Music Web in Settings or enable a custom source.", "Apple Music の曲をダウンロードするには、設定で Apple Music ウェブ版にサインインするかカスタム音源を有効にしてください。", "Apple Music 곡을 다운로드하려면 설정에서 Apple Music 웹 계정에 로그인하거나 사용자 지정 음원을 활성화하세요."]),
+    ("解密后的音频为空", ["解密後的音訊為空", "Decrypted audio is empty", "復号後の音声が空です", "복호화된 오디오가 비어 있습니다"]),
 ];
 
 /// Everyday words that are also real song, album or creator names. `draw_text` translates every

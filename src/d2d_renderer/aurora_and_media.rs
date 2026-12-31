@@ -1015,11 +1015,16 @@ impl D2DRenderer {
                 if self.mesh_last_art_stem != stem {
                     // The old cover is worth blending from only if it is what the page shows now.
                     let on_screen = !need_alloc && !self.mesh_last_art_stem.is_empty();
-                    fade.from = fade.cur.take().filter(|_| on_screen);
-                    fade.started = fade.from.is_some().then(std::time::Instant::now);
+                    if reduce_motion {
+                        fade.from = None;
+                        fade.started = None;
+                    } else {
+                        fade.from = fade.cur.take().filter(|_| on_screen);
+                        fade.started = fade.from.is_some().then(std::time::Instant::now);
+                    }
                 }
                 fade.cur = Some(cover.clone());
-                let fade_t = fade.progress();
+                let fade_t = if reduce_motion { 1.0 } else { fade.progress() };
                 let fade_from = fade.from.clone();
                 if fade_t >= 1.0 {
                     fade.from = None;
@@ -1349,8 +1354,16 @@ impl D2DRenderer {
                 let fade = &mut self.mesh_cover_fade;
                 if self.mesh_last_art_stem != stem {
                     let on_screen = !self.mesh_last_art_stem.is_empty();
-                    fade.from = fade.cur.take().filter(|_| on_screen);
-                    fade.started = fade.from.is_some().then(std::time::Instant::now);
+                    if reduce_motion {
+                        fade.from = None;
+                        fade.started = None;
+                    } else {
+                        fade.from = fade.cur.take().filter(|_| on_screen);
+                        fade.started = fade.from.is_some().then(std::time::Instant::now);
+                    }
+                } else if reduce_motion {
+                    fade.from = None;
+                    fade.started = None;
                 }
                 fade.cur = Some(cover.clone());
 
@@ -1420,6 +1433,15 @@ impl D2DRenderer {
                 };
 
                 self.mesh_last_bake_at = Some(std::time::Instant::now());
+                let still_fading = !reduce_motion
+                    && self
+                        .lyrics_backdrop_gpu
+                        .as_ref()
+                        .is_some_and(|g| g.is_crossfading());
+                if !still_fading {
+                    self.mesh_cover_fade.from = None;
+                    self.mesh_cover_fade.started = None;
+                }
                 if self.mesh_last_art_stem != stem {
                     self.mesh_last_art_stem.clear();
                     self.mesh_last_art_stem.push_str(stem);
@@ -1449,6 +1471,15 @@ impl D2DRenderer {
             }
 
             if let Some(bmp) = blit_bmp_opt {
+                let still_fading = !reduce_motion
+                    && self
+                        .lyrics_backdrop_gpu
+                        .as_ref()
+                        .is_some_and(|g| g.is_crossfading());
+                if !still_fading {
+                    self.mesh_cover_fade.from = None;
+                    self.mesh_cover_fade.started = None;
+                }
                 self.last_lyrics_backdrop_src = Some(LastLyricsBackdropSource {
                     bmp: bmp.clone(),
                     src_rect: None,
@@ -4222,6 +4253,30 @@ impl D2DRenderer {
                     });
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 }
+                IconGeomKind::HeartFill => {
+                    sink.BeginFigure(pt2(0.0, -0.34), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.16, -0.76),
+                        point2: pt2(0.74, -0.72),
+                        point3: pt2(0.74, -0.18),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(0.74, 0.26),
+                        point2: pt2(0.32, 0.50),
+                        point3: pt2(0.0, 0.68),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.32, 0.50),
+                        point2: pt2(-0.74, 0.26),
+                        point3: pt2(-0.74, -0.18),
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt2(-0.74, -0.72),
+                        point2: pt2(-0.16, -0.76),
+                        point3: pt2(0.0, -0.34),
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                }
                 IconGeomKind::HeartbeatPulse => {
                     // Crisp inner ECG pulse waveform centered inside HeartOutline
                     add_poly(
@@ -4710,6 +4765,13 @@ impl D2DRenderer {
                     color,
                     sw_p,
                 );
+            }
+            SfIcon::Heart => {
+                let sw_h = (s * 0.165).clamp(1.30, 2.05);
+                self.stroke_cached_icon_geom(IconGeomKind::HeartOutline, cx, cy, s, color, sw_h);
+            }
+            SfIcon::HeartFilled => {
+                self.fill_cached_icon_geom(IconGeomKind::HeartFill, cx, cy, s, color);
             }
             SfIcon::Heartbeat => {
                 // Heart outline with subtle internal ECG waveform (NetEase 心动模式)

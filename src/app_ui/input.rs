@@ -3895,6 +3895,9 @@ impl AppUi {
                     );
                 }
             }
+            LyricsHitAction::ToggleLikeCurrentTrack => {
+                self.execute_action(UiAction::LikeCurrentTrack);
+            }
             LyricsHitAction::OpenListenTogether => {
                 self.execute_action(UiAction::OpenListenTogetherModal);
             }

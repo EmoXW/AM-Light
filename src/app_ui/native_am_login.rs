@@ -148,7 +148,7 @@ struct NativeAmRuntime {
 
 /// Shared pure-Rust Store runtime used by both the login modal and the native
 /// Apple Music stream resolver.
-pub(in crate::app_ui) fn shared_store_runtime() -> Result<Arc<RuntimeStoreAuth>, String> {
+pub(crate) fn shared_store_runtime() -> Result<Arc<RuntimeStoreAuth>, String> {
     runtime().map(|runtime| Arc::clone(&runtime.backend))
 }
 

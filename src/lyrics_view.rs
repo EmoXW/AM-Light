@@ -880,6 +880,7 @@ pub enum LyricsHitAction {
     ToggleFreeBlur,
     ToggleImmersiveMode,
     OpenMoreMenu(RectF),
+    ToggleLikeCurrentTrack,
     OpenListenTogether,
     GoToArtist,
     NudgeLyricsOffset(f64),
@@ -1605,6 +1606,8 @@ pub struct LyricsViewState {
     pub translation_track_override: Option<(String, bool)>,
     pub show_lyrics: bool,
     pub show_queue: bool,
+    pub show_like_btn: bool,
+    pub is_track_liked: bool,
     pub repeat_mode: crate::backends::RepeatMode,
     pub queue_tracks: Vec<crate::am_agent::AgentTrackInput>,
     pub queue_scroll_y: f32,
@@ -1800,6 +1803,8 @@ impl Default for LyricsViewState {
             translation_track_override: None,
             show_lyrics: true,
             show_queue: false,
+            show_like_btn: false,
+            is_track_liked: false,
             repeat_mode: crate::backends::RepeatMode::Off,
             queue_tracks: Vec::new(),
             queue_scroll_y: 0.0,
@@ -3805,16 +3810,70 @@ impl LyricsViewState {
         let meta_x = stage.meta_x;
         let meta_w = stage.meta_w;
 
+        let dots_btn = stage.dots_btn;
+        let title_rect = if self.show_like_btn {
+            RectF::new(
+                stage.title_rect.x,
+                stage.title_rect.y,
+                (stage.title_rect.w - dots_btn.w - 4.0).max(40.0),
+                stage.title_rect.h,
+            )
+        } else {
+            stage.title_rect
+        };
+        let artist_rect = if self.show_like_btn {
+            RectF::new(
+                stage.artist_rect.x,
+                stage.artist_rect.y,
+                (stage.artist_rect.w - dots_btn.w - 4.0).max(40.0),
+                stage.artist_rect.h,
+            )
+        } else {
+            stage.artist_rect
+        };
+
         self.draw_stage_title(
             r,
             &smtc.title,
-            stage.title_rect,
+            title_rect,
             stage.title_sz,
             1.0,
             reduce_motion,
         );
+        if self.show_like_btn {
+            let like_btn = RectF::new(dots_btn.x - dots_btn.w - 4.0, dots_btn.y, dots_btn.w, dots_btn.h);
+            let like_h = self.controls.hover(LyricsControl::Like);
+            let like_plate = self.controls.plate_alpha(LyricsControl::Like, 0.10, 0.0, 0.20);
+            if like_plate > 0.004 {
+                r.fill_rounded_rect(
+                    like_btn,
+                    like_btn.h * 0.5,
+                    Color::rgba(255, 255, 255, like_plate),
+                );
+            }
+            let (like_icon, like_col) = if self.is_track_liked {
+                (
+                    SfIcon::HeartFilled,
+                    Color::rgba(255, 55, 95, 0.92 + 0.08 * like_h),
+                )
+            } else {
+                (SfIcon::Heart, Color::rgba(255, 255, 255, 0.68 + 0.32 * like_h))
+            };
+            r.draw_icon(
+                like_icon,
+                centered_square(
+                    like_btn,
+                    like_btn.w * 0.54 * self.controls.glyph_scale(LyricsControl::Like),
+                ),
+                like_col,
+            );
+            self.hit_zones.push(LyricsHitZone {
+                rect: min_target(like_btn, 32.0),
+                action: LyricsHitAction::ToggleLikeCurrentTrack,
+                line_idx: None,
+            });
+        }
         // Clean borderless `•••` icon centered vertically with title/artist block
-        let dots_btn = stage.dots_btn;
         self.last_draw_dots_btn_rect = dots_btn;
         let dots_h = self.controls.hover(LyricsControl::More);
         let dots_plate = self.controls.plate_alpha(LyricsControl::More, 0.10, 0.0, 0.20);
@@ -3843,7 +3902,7 @@ impl LyricsViewState {
             r,
             &smtc.artist,
             playback_loading,
-            stage.artist_rect,
+            artist_rect,
             stage.artist_sz,
             0.66,
             reduce_motion,
@@ -4574,7 +4633,37 @@ impl LyricsViewState {
         // Center cover thumbnail, track title/artist, and scrubbable hairline progress bar
         let art_r = RectF::new(cx, cy - 20.0, 40.0, 40.0);
         let meta_x = art_r.right() + 12.0;
-        let meta_w = (tr_r.x - 18.0 - meta_x).max(60.0);
+        let show_compact_like = self.show_like_btn && (tr_r.x - 18.0 - meta_x) >= 120.0;
+        let right_edge_x = if show_compact_like {
+            let like_r = RectF::new(tr_r.x - util_gap - util_sz, cy - util_sz * 0.5, util_sz, util_sz);
+            let hov = like_r.contains(hovered_pt.0, hovered_pt.1);
+            if hov {
+                let fa = if mouse_down { 0.22 } else { 0.14 };
+                r.fill_circle(like_r.center_x(), like_r.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, fa));
+            }
+            let (icon, ic_col) = if self.is_track_liked {
+                (SfIcon::HeartFilled, Color::rgba(255, 55, 95, 0.96))
+            } else {
+                (
+                    SfIcon::Heart,
+                    if hov {
+                        Color::rgba(255, 255, 255, 0.96)
+                    } else {
+                        Color::rgba(255, 255, 255, 0.68)
+                    },
+                )
+            };
+            r.draw_icon(icon, like_r.inset(6.8, 6.8), ic_col);
+            self.hit_zones.push(LyricsHitZone {
+                rect: like_r,
+                action: LyricsHitAction::ToggleLikeCurrentTrack,
+                line_idx: None,
+            });
+            like_r.x
+        } else {
+            tr_r.x
+        };
+        let meta_w = (right_edge_x - 18.0 - meta_x).max(60.0);
         let effective_art_key = artwork_key.filter(|k| !r.is_artwork_near_black(k, false));
         let drew_cov = r.draw_rounded_artwork_with_underlay(
             effective_art_key,

@@ -5688,6 +5688,8 @@ impl AppUi {
         // What fits: the title keeps `MINI_META_MIN_W`, extras give way one after another.
         let sleep_badge_opt = self.sleep_timer.short_badge();
         let show_bili_video_pill = self.is_playing_bilibili_track();
+        let show_like_btn = self.can_like_current_netease_track();
+        let like_pill_w = if show_like_btn { 36.0 } else { 0.0 };
         let volume_expanded = self.settings.player_bar_volume_expanded;
         let volume_slot_w = if volume_expanded {
             MINI_VOLUME_SLOT_W
@@ -5722,7 +5724,7 @@ impl AppUi {
         }
         let cover_w = if layout.player_bar.hide_cover { 0.0 } else { 54.0 };
         // 12 + 4 at the left end, 18 at the right one.
-        let room = pill.w - 34.0 - slots_w - cover_w;
+        let room = pill.w - 34.0 - slots_w - cover_w - like_pill_w;
         let sleep_full_w = sleep_badge_opt
             .as_ref()
             .map_or(0.0, |b| (b.chars().count() as f32 * 8.2 + 16.0).clamp(64.0, 96.0));
@@ -5741,15 +5743,17 @@ impl AppUi {
             (true, true) => 58.0,
             (true, false) => 30.0,
         };
-        let extra_pills_w = (if sleep_badge_w > 0.0 {
-            sleep_badge_w + 10.0
-        } else {
-            0.0
-        }) + (if bili_video_pill_w > 0.0 {
-            bili_video_pill_w + 8.0
-        } else {
-            0.0
-        });
+        let extra_pills_w = like_pill_w
+            + (if sleep_badge_w > 0.0 {
+                sleep_badge_w + 10.0
+            } else {
+                0.0
+            })
+            + (if bili_video_pill_w > 0.0 {
+                bili_video_pill_w + 8.0
+            } else {
+                0.0
+            });
 
         // Left Transport Cluster (slot-ordered, 4 DIP gap preserves exact default 180 DIP span!)
         let mut left_x = pill.x + 12.0;
@@ -6163,6 +6167,31 @@ impl AppUi {
 
         // Optional subtle Sleep Timer countdown indicator pill right beside `•••`
         let mut pill_cursor_right = right_cluster_start - 8.0;
+        if show_like_btn {
+            let liked = self.is_current_track_liked();
+            let like_r = RectF::new(pill_cursor_right - 32.0, cy - 16.0, 32.0, 32.0);
+            let hov_t = self.draw_bar_button_plate(
+                r,
+                like_r,
+                "like",
+                GlassBtnVariant::Subtle,
+                0.0,
+            );
+            let (icon, col) = if liked {
+                (SfIcon::HeartFilled, Theme::accent())
+            } else {
+                (
+                    SfIcon::Heart,
+                    Theme::text_secondary().lerp(Theme::text_primary(), hov_t),
+                )
+            };
+            r.draw_icon(icon, like_r.inset(7.5, 7.5), col);
+            self.hit_regions.push(HitRegion {
+                rect: like_r,
+                action: UiAction::LikeCurrentTrack,
+            });
+            pill_cursor_right = like_r.x - 4.0;
+        }
         if let Some(ref badge) = sleep_badge_opt {
             let sr = RectF::new(
                 pill_cursor_right - sleep_badge_w,

@@ -1099,7 +1099,9 @@ impl AppUi {
                     let show_quick_download = !is_ne_inline
                         && matches!(
                             self.settings.playback_backend,
-                            PlaybackBackend::CustomSource
+                            PlaybackBackend::AppleMusicNative
+                                | PlaybackBackend::AppleMusicWeb
+                                | PlaybackBackend::CustomSource
                                 | PlaybackBackend::NetEase
                                 | PlaybackBackend::QQMusic
                                 | PlaybackBackend::KuGou

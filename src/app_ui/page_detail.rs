@@ -2480,8 +2480,9 @@ impl AppUi {
             b => {
                 b.is_apple_music()
                     && tracks.iter().take(40).any(|t| {
-                        (t.id.starts_with("ne:") || t.kind.as_deref() == Some("ne-song"))
-                            && !t.audio_traits.iter().any(|a| a == "am-pending-sync")
+                        ((t.id.starts_with("ne:") || t.kind.as_deref() == Some("ne-song"))
+                            && !t.audio_traits.iter().any(|a| a == "am-pending-sync"))
+                            || self.is_track_downloadable(t)
                     })
             }
         }
@@ -2546,7 +2547,9 @@ impl AppUi {
         let show_download = !is_ne_inline
             && matches!(
                 self.settings.playback_backend,
-                PlaybackBackend::CustomSource
+                PlaybackBackend::AppleMusicNative
+                    | PlaybackBackend::AppleMusicWeb
+                    | PlaybackBackend::CustomSource
                     | PlaybackBackend::NetEase
                     | PlaybackBackend::QQMusic
                     | PlaybackBackend::KuGou

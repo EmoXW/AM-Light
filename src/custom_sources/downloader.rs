@@ -347,6 +347,200 @@ fn update_task_status(
     update_task_status_ex(task_id, status, file_name, None);
 }
 
+fn is_apple_music_candidate_track(track: &AgentTrackInput) -> bool {
+    let id = track.id.trim();
+    if id.starts_with("http://")
+        || id.starts_with("https://")
+        || id.starts_with("cs:")
+        || id.starts_with("ne:")
+        || id.starts_with("qq:")
+        || id.starts_with("kg:")
+        || id.starts_with("bili:")
+        || id.starts_with("local:")
+        || id.starts_with("webdav:")
+        || id.starts_with("subsonic:")
+        || id.starts_with("sp:")
+        || id.starts_with(crate::am_import::AM_PENDING_ID_PREFIX)
+        || matches!(
+            track.kind.as_deref(),
+            Some("ne-song" | "qq-song" | "kg-song" | "bili-audio")
+        )
+    {
+        return false;
+    }
+    let adam_id = track.effective_adam_id_str().trim();
+    !adam_id.is_empty() && adam_id.bytes().all(|b| b.is_ascii_digit())
+}
+
+enum AppleMusicDownloadAttempt {
+    Downloaded((PathBuf, PathBuf)),
+    Cancelled,
+    Fallback(String),
+}
+
+async fn try_download_apple_music_native_to_part(
+    track: &AgentTrackInput,
+    target_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    task_id: u64,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) -> AppleMusicDownloadAttempt {
+    if cancel.load(Ordering::Acquire) {
+        return AppleMusicDownloadAttempt::Cancelled;
+    }
+    let adam_id = track.effective_adam_id_str().trim();
+    let runtime = match crate::app_ui::native_am_login::shared_store_runtime() {
+        Ok(rt) => rt,
+        Err(e) => return AppleMusicDownloadAttempt::Fallback(e),
+    };
+    if let Err(e) = runtime.session_state_for(None).await {
+        return AppleMusicDownloadAttempt::Fallback(e.user_message());
+    }
+    let ask = crate::app_ui::runtime_ctx::native_am_quality_ask_for_prefetch(&track.id);
+    let stereo_fallback_ask = crate::am_native::engine::QualityAsk {
+        level: ask.level,
+        atmos: crate::am_native::engine::AtmosMode::Off,
+        binaural: false,
+    };
+    let high_fallback_ask = crate::am_native::engine::QualityAsk {
+        level: crate::am_native::engine::QualityLevel::High,
+        atmos: crate::am_native::engine::AtmosMode::Off,
+        binaural: false,
+    };
+    let resolved = match crate::am_native::store_playback::resolve_stream(
+        &runtime, None, adam_id, ask,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(first_err)
+            if ask.binaural
+                || matches!(
+                    ask.level,
+                    crate::am_native::engine::QualityLevel::Lossless
+                        | crate::am_native::engine::QualityLevel::HiRes
+                ) =>
+        {
+            match crate::am_native::store_playback::resolve_stream(
+                &runtime,
+                None,
+                adam_id,
+                stereo_fallback_ask,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => return AppleMusicDownloadAttempt::Fallback(first_err.user_message()),
+            }
+        }
+        Err(e) => return AppleMusicDownloadAttempt::Fallback(e.user_message()),
+    };
+    if cancel.load(Ordering::Acquire) {
+        return AppleMusicDownloadAttempt::Cancelled;
+    }
+    let cache_dir = crate::paths::stream_cache_dir().join("native_am");
+    let song_cache = crate::am_native::cache::SongCache::new(cache_dir, 1024 * 1024 * 1024);
+    let cancel_flag = Arc::clone(&cancel);
+    let cancel_cb: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || cancel_flag.load(Ordering::Acquire));
+
+    let cached_path = match crate::am_native::store_playback::download_to_cache(
+        &runtime,
+        None,
+        &resolved,
+        &song_cache,
+        Some(Arc::clone(&cancel_cb)),
+    )
+    .await
+    {
+        Ok((path, _meta)) => path,
+        Err(first_err) => {
+            if cancel.load(Ordering::Acquire) {
+                return AppleMusicDownloadAttempt::Cancelled;
+            }
+            let can_fallback = matches!(
+                resolved.audio_codec,
+                crate::am_native::hls::AudioCodec::Alac
+                    | crate::am_native::hls::AudioCodec::Ec3
+                    | crate::am_native::hls::AudioCodec::Ac3
+            );
+            if !can_fallback {
+                return AppleMusicDownloadAttempt::Fallback(first_err.user_message());
+            }
+            let fb_ask = if matches!(
+                resolved.audio_codec,
+                crate::am_native::hls::AudioCodec::Ec3 | crate::am_native::hls::AudioCodec::Ac3
+            ) {
+                stereo_fallback_ask
+            } else {
+                high_fallback_ask
+            };
+            let fb_stream = match crate::am_native::store_playback::resolve_stream(
+                &runtime, None, adam_id, fb_ask,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => return AppleMusicDownloadAttempt::Fallback(first_err.user_message()),
+            };
+            match crate::am_native::store_playback::download_to_cache(
+                &runtime,
+                None,
+                &fb_stream,
+                &song_cache,
+                Some(cancel_cb),
+            )
+            .await
+            {
+                Ok((path, _meta)) => path,
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return AppleMusicDownloadAttempt::Cancelled;
+                    }
+                    return AppleMusicDownloadAttempt::Fallback(e.user_message());
+                }
+            }
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return AppleMusicDownloadAttempt::Cancelled;
+    }
+    if let Err(e) = fs::create_dir_all(target_dir) {
+        return AppleMusicDownloadAttempt::Fallback(format!("无法创建下载目录: {e}"));
+    }
+    let final_path = allocate_unique_download_path(target_dir, &track.artist_name, &track.name, "m4a");
+    let part_path = part_path_for(&final_path);
+    let src_copy = cached_path;
+    let dst_copy = part_path.clone();
+    let copy_res = tokio::task::spawn_blocking(move || fs::copy(&src_copy, &dst_copy)).await;
+    match copy_res {
+        Ok(Ok(bytes)) if bytes > 0 => {
+            update_task_status(
+                task_id,
+                DownloadTaskStatus::Downloading {
+                    received_bytes: bytes,
+                    total_bytes: Some(bytes),
+                },
+                None,
+            );
+            notify();
+            AppleMusicDownloadAttempt::Downloaded((part_path, final_path))
+        }
+        Ok(Ok(_)) => {
+            let _ = fs::remove_file(&part_path);
+            AppleMusicDownloadAttempt::Fallback("解密后的音频为空".to_string())
+        }
+        Ok(Err(e)) => {
+            let _ = fs::remove_file(&part_path);
+            AppleMusicDownloadAttempt::Fallback(format!("写入本地文件失败: {e}"))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            AppleMusicDownloadAttempt::Fallback(format!("复制音频缓存失败: {e}"))
+        }
+    }
+}
+
 /// Resolves a direct stream for any supported track backend (`cs:`, `ne:`, `qq:`, `bili:`, or `http(s)://`).
 async fn resolve_download_stream(
     track: &AgentTrackInput,
@@ -781,48 +975,106 @@ where
         );
         notify();
 
-        let stream = match resolve_download_stream(&track, &spec).await {
-            Ok(s) => s,
-            Err(err) => {
-                update_task_status(
-                    task_id,
-                    DownloadTaskStatus::Failed { error: err },
-                    None,
-                );
-                notify();
-                return;
+        let is_am_track = matches!(&spec, DownloadStreamSpec::ResolveByTrack { .. })
+            && is_apple_music_candidate_track(&track);
+        let part_res: Result<(PathBuf, PathBuf), String> = if is_am_track {
+            match try_download_apple_music_native_to_part(
+                &track,
+                &target_dir,
+                Arc::clone(&cancel),
+                task_id,
+                Arc::clone(&notify) as Arc<dyn Fn() + Send + Sync>,
+            )
+            .await
+            {
+                AppleMusicDownloadAttempt::Downloaded(pair) => Ok(pair),
+                AppleMusicDownloadAttempt::Cancelled => Err("CANCELLED".to_string()),
+                AppleMusicDownloadAttempt::Fallback(_reason) => {
+                    match super::try_resolve_with_active_custom_source(&track, &quality).await {
+                        Ok(stream) => {
+                            let mut last_notify =
+                                std::time::Instant::now() - std::time::Duration::from_secs(1);
+                            let notify_prog = Arc::clone(&notify);
+                            download_stream_to_part(
+                                &stream,
+                                &track.artist_name,
+                                &track.name,
+                                &target_dir,
+                                Arc::clone(&cancel),
+                                move |received, total| {
+                                    let now = std::time::Instant::now();
+                                    let is_done = total.is_some_and(|t| received >= t);
+                                    if received == 0
+                                        || is_done
+                                        || now.duration_since(last_notify)
+                                            >= std::time::Duration::from_millis(60)
+                                    {
+                                        last_notify = now;
+                                        update_task_status(
+                                            task_id,
+                                            DownloadTaskStatus::Downloading {
+                                                received_bytes: received,
+                                                total_bytes: total,
+                                            },
+                                            None,
+                                        );
+                                        notify_prog();
+                                    }
+                                },
+                            )
+                            .await
+                        }
+                        Err(_) => Err(
+                            "下载 Apple Music 歌曲需先在设置中登录 Apple Music 网页版账号，或启用自定义音源"
+                                .to_string(),
+                        ),
+                    }
+                }
             }
-        };
-
-        let mut last_notify = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let notify_prog = Arc::clone(&notify);
-        let part_res = download_stream_to_part(
-            &stream,
-            &track.artist_name,
-            &track.name,
-            &target_dir,
-            Arc::clone(&cancel),
-            move |received, total| {
-                let now = std::time::Instant::now();
-                let is_done = total.is_some_and(|t| received >= t);
-                if received == 0
-                    || is_done
-                    || now.duration_since(last_notify) >= std::time::Duration::from_millis(60)
-                {
-                    last_notify = now;
+        } else {
+            let stream = match resolve_download_stream(&track, &spec).await {
+                Ok(s) => s,
+                Err(err) => {
                     update_task_status(
                         task_id,
-                        DownloadTaskStatus::Downloading {
-                            received_bytes: received,
-                            total_bytes: total,
-                        },
+                        DownloadTaskStatus::Failed { error: err },
                         None,
                     );
-                    notify_prog();
+                    notify();
+                    return;
                 }
-            },
-        )
-        .await;
+            };
+
+            let mut last_notify = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let notify_prog = Arc::clone(&notify);
+            download_stream_to_part(
+                &stream,
+                &track.artist_name,
+                &track.name,
+                &target_dir,
+                Arc::clone(&cancel),
+                move |received, total| {
+                    let now = std::time::Instant::now();
+                    let is_done = total.is_some_and(|t| received >= t);
+                    if received == 0
+                        || is_done
+                        || now.duration_since(last_notify) >= std::time::Duration::from_millis(60)
+                    {
+                        last_notify = now;
+                        update_task_status(
+                            task_id,
+                            DownloadTaskStatus::Downloading {
+                                received_bytes: received,
+                                total_bytes: total,
+                            },
+                            None,
+                        );
+                        notify_prog();
+                    }
+                },
+            )
+            .await
+        };
 
         let (part_path, final_path) = match part_res {
             Ok(pair) => pair,
@@ -966,5 +1218,39 @@ pub fn open_download_directory(configured: &str) -> Result<String, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Err("仅支持 Windows 平台".to_string())
+    }
+}
+
+#[cfg(test)]
+mod am_download_tests {
+    use super::*;
+
+    fn mk_track(id: &str, catalog_id: Option<&str>, kind: Option<&str>) -> AgentTrackInput {
+        AgentTrackInput {
+            id: id.to_string(),
+            catalog_id: catalog_id.map(str::to_string),
+            kind: kind.map(str::to_string),
+            name: "Track".to_string(),
+            artist_name: "Artist".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apple_music_candidate_filter_accepts_only_numeric_am_ids() {
+        assert!(is_apple_music_candidate_track(&mk_track("1440857781", None, Some("songs"))));
+        assert!(is_apple_music_candidate_track(&mk_track("i.abc123", Some("1440857781"), Some("library-songs"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("i.abc123", None, Some("library-songs"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("ne:12345", None, Some("ne-song"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("12345", None, Some("ne-song"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("qq:001", None, Some("qq-song"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("kg:abc", None, Some("kg-song"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("bili:BV1", None, Some("bili-audio"))));
+        assert!(!is_apple_music_candidate_track(&mk_track("local:C:\\a.flac", None, None)));
+        assert!(!is_apple_music_candidate_track(&mk_track("webdav:a.flac", None, None)));
+        assert!(!is_apple_music_candidate_track(&mk_track("subsonic:1", None, None)));
+        assert!(!is_apple_music_candidate_track(&mk_track("cs:123", None, None)));
+        assert!(!is_apple_music_candidate_track(&mk_track("https://example.com/a.mp3", None, None)));
+        assert!(!is_apple_music_candidate_track(&mk_track("am-pending:123", None, None)));
     }
 }

@@ -313,6 +313,10 @@ impl AppUi {
             }
             LyricsHitAction::ToggleImmersiveMode => ("沉浸模式", ""),
             LyricsHitAction::OpenMoreMenu(_) => ("更多", ""),
+            LyricsHitAction::ToggleLikeCurrentTrack if self.is_current_track_liked() => {
+                ("取消喜欢", "")
+            }
+            LyricsHitAction::ToggleLikeCurrentTrack => ("喜欢", ""),
             LyricsHitAction::OpenListenTogether => ("一起听", ""),
             LyricsHitAction::ToggleLyricsVisible if self.lyrics_view.show_lyrics => {
                 ("隐藏歌词", "")
@@ -343,6 +347,8 @@ impl AppUi {
             | UiAction::OpenLocalVisibleTrackContextMenu { .. }
             | UiAction::ToggleLocalMoreMenu => ("更多", ""),
             UiAction::ToggleDesktopLyrics => ("桌面悬浮歌词", ""),
+            UiAction::LikeCurrentTrack if self.is_current_track_liked() => ("取消喜欢", ""),
+            UiAction::LikeCurrentTrack => ("喜欢", ""),
             UiAction::ToggleBiliMute => {
                 let keys = if self.bili_video_stage.open { "M" } else { "" };
                 (self.tip_mute().0, keys)
