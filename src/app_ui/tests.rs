@@ -831,6 +831,67 @@ fn listen_together_icon_hides_on_lyrics_overlay_and_non_netease_backends() {
 }
 
 #[test]
+fn listen_together_local_cmd_advances_seq_and_guards_loading_and_failed_retry() {
+    let (hwnd, com_init, mut r) =
+        create_offscreen_test_renderer(windows::core::w!("AMLightLtGuard"));
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.settings.netease_cookie = "MUSIC_U=test".to_string();
+    ui.settings.netease_uid = 100;
+    ui.listen_together.in_room = true;
+    ui.listen_together.room_id = "room1".to_string();
+    ui.listen_together.client_seq = 5;
+    ui.smtc.adam_id = Some("ne:111".to_string());
+    ui.smtc.status = "Playing".to_string();
+
+    ui.report_listen_together_local_control("pause", None);
+    assert_eq!(ui.listen_together.client_seq, 6);
+    assert_eq!(ui.listen_together.last_local_cmd_seq, 6);
+    assert!(ui.listen_together.last_applied_remote_seq >= 6);
+
+    // While `remote_loading_song_id` tracks song `222`, repeated polls must NOT restart the load
+    // even when `playback_loading` is false (track absent from `room_tracks`).
+    ui.playback_loading = false;
+    ui.listen_together.remote_loading_song_id = Some(("222".to_string(), Instant::now()));
+    let poll_222 = listen_together::ListenTogetherStatus {
+        code: 200,
+        in_room: true,
+        room_id: "room1".to_string(),
+        remote_song_id: Some("222".to_string()),
+        remote_play_status: "PLAY".to_string(),
+        remote_client_seq: 9,
+        remote_cmd_user_id: 200,
+        ..Default::default()
+    };
+    ui.apply_listen_together_remote_status(poll_222.clone(), &mut r);
+    assert_eq!(
+        ui.listen_together
+            .remote_loading_song_id
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some("222")
+    );
+    // `last_applied_remote_seq` was not prematurely swallowed while the load is still in flight.
+    assert_eq!(ui.listen_together.last_applied_remote_seq, 6);
+
+    // When a remote load fails, `remote_failed_retry` stops rapid 750ms retries for the same seq.
+    ui.listen_together.remote_loading_song_id = None;
+    ui.listen_together.remote_failed_retry = Some((
+        "222".to_string(),
+        9,
+        Instant::now() + std::time::Duration::from_secs(15),
+    ));
+    ui.apply_listen_together_remote_status(poll_222, &mut r);
+    assert!(
+        ui.listen_together.remote_loading_song_id.is_none(),
+        "failed song must stay in backoff instead of looping"
+    );
+
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com_init);
+}
+
+#[test]
 fn netease_personal_fm_refill_threshold_dedup_and_heartbeat_clear() {
     let mut ui = AppUi::new(0);
     ui.execute_action(UiAction::SetPlaybackBackend(PlaybackBackend::NetEase));
@@ -2702,6 +2763,7 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
 
         // 1. Stale Apple Music messages must be dropped when active backend is Spotify
         let _ = ui.tx.send(AsyncMsg::HomeLoaded {
+            epoch: runtime_ctx::am_account_epoch(),
             albums: vec![MediaCardItem {
                 id: "am-alb-1".to_string(),
                 kind: "albums".to_string(),
@@ -5152,9 +5214,13 @@ fn am_sidebar_cache_refresh_and_auth_clears_isolate_other_backends() {
         "library-playlists",
         "AM 迁移新歌单",
     )];
+    let am_epoch_before = runtime_ctx::am_account_epoch();
     let _ = ui
         .tx
-        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards.clone()));
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed {
+            epoch: am_epoch_before,
+            cards: am_cards.clone(),
+        });
     ui.drain_messages(&mut renderer);
     assert_eq!(ui.sidebar_playlists.len(), 1);
     assert_eq!(ui.sidebar_playlists[0].id, "ne_pl_1");
@@ -5198,7 +5264,10 @@ fn am_sidebar_cache_refresh_and_auth_clears_isolate_other_backends() {
     // Late AmSidebarPlaylistsCacheRefreshed after ClearUserToken must be dropped.
     let _ = ui
         .tx
-        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(am_cards));
+        .send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed {
+            epoch: am_epoch_before,
+            cards: am_cards,
+        });
     ui.drain_messages(&mut renderer);
     assert!(ui
         .playlist_cache
@@ -22592,7 +22661,7 @@ fn cached_default_text_settings_draw_the_same_text_as_none() {
     let shot = |r: &mut D2DRenderer, cached: bool| {
         r.begin_draw(Color::rgb(250, 250, 250));
         if cached {
-            r.set_lyrics_subpixel_text_mode(false);
+            r.apply_system_default_text_params_for_test();
         } else {
             unsafe { r.dc.SetTextRenderingParams(None::<&IDWriteRenderingParams>) };
         }
@@ -22684,15 +22753,46 @@ fn ui_text_rendering_params_do_not_leak_after_soft_content_row_fx_or_resize() {
     };
 
     r.begin_draw(Color::rgb(250, 250, 250));
+    let expected_ui_sig = unsafe {
+        use windows::Win32::Graphics::DirectWrite::IDWriteRenderingParams2;
+        r.smooth_ui_text_params_for_test().map(|p| {
+            let grid = p
+                .cast::<IDWriteRenderingParams2>()
+                .ok()
+                .map(|p2| p2.GetGridFitMode().0);
+            (
+                p.GetGamma().to_bits(),
+                p.GetEnhancedContrast().to_bits(),
+                p.GetClearTypeLevel().to_bits(),
+                p.GetPixelGeometry().0,
+                p.GetRenderingMode().0,
+                grid,
+            )
+        })
+    };
     let default_ptr = current_params_ptr(&r);
     let default_sig = current_params_sig(&r);
     assert_ne!(default_ptr, 0, "default text rendering params should be populated");
+    assert_eq!(default_sig, expected_ui_sig, "UI default text params must use smooth symmetric params");
     draw_sample_text(&mut r);
     r.end_window_draw_and_present(0.0, true, 0);
     let baseline = r.readback_backbuffer_bgra().expect("baseline readback").2;
 
+    if let Ok(out_dir) = std::env::var("AMLIGHT_TEXT_COMPARE_DIR") {
+        let dir = std::path::PathBuf::from(out_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = r.save_backbuffer_to_png(&dir.join("ui_smooth_light_1x.png"));
+        r.begin_draw(Color::rgb(250, 250, 250));
+        r.apply_system_default_text_params_for_test();
+        draw_sample_text(&mut r);
+        r.end_window_draw_and_present(0.0, true, 0);
+        let _ = r.save_backbuffer_to_png(&dir.join("sys_default_light_1x.png"));
+        let sys_sig = current_params_sig(&r);
+        eprintln!("TEXT_PARAMS ui={expected_ui_sig:?} sys={sys_sig:?}");
+    }
+
     for (aa_enabled, aa_mode, tag) in [
-        (true, d2d_renderer::LyricsAntialiasingMode::Balanced, "balanced"),
+        (true, d2d_renderer::LyricsAntialiasingMode::Low, "low"),
         (false, d2d_renderer::LyricsAntialiasingMode::Low, "aliased"),
     ] {
         r.set_lyrics_antialiasing(aa_enabled, aa_mode);
@@ -22716,6 +22816,13 @@ fn ui_text_rendering_params_do_not_leak_after_soft_content_row_fx_or_resize() {
             .filter(|(a, b)| a != b)
             .count();
         assert!(diff_bytes > 0, "{tag}: lyrics params should differ visually at 1.0x DPI");
+
+        // Exiting lyrics via set_lyrics_subpixel_text_mode(false) must stay on smooth UI params.
+        r.begin_draw(Color::rgb(250, 250, 250));
+        r.apply_lyrics_dc_aa_state();
+        r.set_lyrics_subpixel_text_mode(false);
+        assert_default_dc_state(&r, &default_sig, leaked_ptr, &format!("{tag} after set_lyrics_subpixel_text_mode(false)"));
+        r.end_window_draw_and_present(0.0, true, 0);
 
         // 1. end_soft_content and end_row_fx_bake must restore default UI AA state.
         r.begin_draw(Color::rgb(250, 250, 250));

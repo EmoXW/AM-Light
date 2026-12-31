@@ -1730,7 +1730,7 @@ impl AppUi {
     pub(in crate::app_ui) fn sidebar_footer_platform_name(be: PlaybackBackend) -> &'static str {
         match be {
             PlaybackBackend::AppleMusicNative => "Apple Music",
-            PlaybackBackend::AppleMusicWeb => "AM 网页",
+            PlaybackBackend::AppleMusicWeb => "Apple Music Web",
             PlaybackBackend::NetEase => "网易云音乐",
             PlaybackBackend::QQMusic => "QQ 音乐",
             PlaybackBackend::KuGou => "酷狗音乐",

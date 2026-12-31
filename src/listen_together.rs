@@ -13,6 +13,41 @@ const EAPI_FALLBACK_DOMAIN: &str = "https://interface.music.163.com";
 
 static LT_HTTP: ProxyAwareClient = ProxyAwareClient::listen_together_api();
 static LT_REDIRECT_HTTP: ProxyAwareClient = ProxyAwareClient::listen_together_no_redirect();
+static USE_HEATBEAT_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_HB_WARN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub enum OutboundCmd {
+    SyncListAndPlay {
+        room_id: String,
+        user_id: u64,
+        list_version: i64,
+        song_ids: Vec<String>,
+        target_song_id: String,
+        former_song_id: String,
+        play_status: String,
+        progress_ms: i64,
+        client_seq: i64,
+    },
+    PlayControl {
+        room_id: String,
+        command_type: String,
+        target_song_id: String,
+        former_song_id: String,
+        play_status: String,
+        progress_ms: i64,
+        client_seq: i64,
+    },
+}
+
+fn warn_hb_rate_limited(msg: &str) {
+    let now = now_unix_ms();
+    let prev = LAST_HB_WARN_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 15_000 {
+        LAST_HB_WARN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+        crate::logger::warn("listen_together", msg);
+    }
+}
 
 // ============================================================================
 // Pure Rust RFC 1321 MD5 + FIPS 197 AES-128-ECB (Zero External Dependencies)
@@ -228,15 +263,16 @@ async fn ne_eapi_post(api_path: &str, mut body: Value, cookie: &str) -> Result<V
         return Err("请先在「设置 -> 网易云音乐」扫码或粘贴 Cookie 登录账号".to_string());
     }
     let csrf = extract_cookie_kv(&clean_cookie, "__csrf");
+    let nmtid = extract_cookie_kv(&clean_cookie, "NMTID");
     let now_ms = now_unix_ms();
     let req_id = format!("{}_{:04}", now_ms, (now_ms % 10_000));
     let buildver = (now_ms / 1000).to_string();
 
-    let header_obj = json!({
+    let mut header_obj = json!({
         "osver": "Microsoft-Windows-10-Professional-build-22631-64bit",
         "deviceId": "amlight-win-desktop",
         "os": "pc",
-        "appver": "3.0.18.203152",
+        "appver": "3.1.17.204416",
         "versioncode": "140",
         "mobilename": "",
         "buildver": buildver,
@@ -246,7 +282,13 @@ async fn ne_eapi_post(api_path: &str, mut body: Value, cookie: &str) -> Result<V
         "requestId": req_id,
         "MUSIC_U": music_u,
     });
+    if !nmtid.is_empty() {
+        if let Some(hobj) = header_obj.as_object_mut() {
+            hobj.insert("NMTID".to_string(), Value::String(nmtid));
+        }
+    }
     if let Some(obj) = body.as_object_mut() {
+        obj.insert("e_r".to_string(), Value::Bool(false));
         obj.insert("header".to_string(), header_obj);
     }
     let payload_str = serde_json::to_string(&body).map_err(|e| format!("序列化失败: {e}"))?;
@@ -380,12 +422,14 @@ pub struct ListenTogetherStatus {
     pub remote_play_status: String, // "PLAY" | "PAUSE" | ""
     pub remote_command_type: String, // "PLAY" | "PAUSE" | "GOTO" | "seek" | ...
     pub remote_progress_ms: i64,
+    pub progress_has_timestamp: bool,
     pub remote_client_seq: i64,
     pub remote_list_version: i64,
     pub remote_cmd_user_id: u64,
     pub remote_cmd_time_ms: u64,
     pub remote_playlist_ids: Vec<i64>,
     pub force_resync: bool,
+    pub explicit_not_in_room: bool,
     pub message: String,
 }
 
@@ -653,12 +697,29 @@ fn parse_user_vip_flag(u: &Value) -> (i64, bool) {
 
 fn extract_play_command_into(st: &mut ListenTogetherStatus, root: &Value, now_ms: u64) {
     let data = root.get("data").unwrap_or(root);
+    let parsed_cmd_str: Option<Value> = data
+        .get("playCommand")
+        .or_else(|| data.pointer("/roomInfo/playCommand"))
+        .or_else(|| data.get("commandInfo"))
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object());
     let cmd_src = data
         .get("playCommand")
         .filter(|v| v.is_object())
         .or_else(|| data.pointer("/roomInfo/playCommand").filter(|v| v.is_object()))
+        .or_else(|| data.get("commandInfo").filter(|v| v.is_object()))
+        .or(parsed_cmd_str.as_ref())
         .or_else(|| data.get("playingInfo").filter(|v| v.is_object()))
         .or_else(|| data.get("status").filter(|v| v.is_object()));
+
+    if let Some(top_seq) = parse_i64_field(data, "clientSeq")
+        .or_else(|| parse_i64_field(root, "clientSeq"))
+    {
+        if top_seq > st.remote_client_seq {
+            st.remote_client_seq = top_seq;
+        }
+    }
 
     let Some(cmd) = cmd_src else {
         return;
@@ -708,17 +769,34 @@ fn extract_play_command_into(st: &mut ListenTogetherStatus, root: &Value, now_ms
         st.remote_cmd_user_id = cmd_uid;
     }
 
-    // Compensate elapsed wall-clock time when `playStatus == "PLAY"` and server/command timestamp is present!
-    let cmd_ts = parse_u64_field(cmd, "timestamp")
-        .max(parse_u64_field(cmd, "updateTime"))
-        .max(parse_u64_field(cmd, "commandTime"));
-    let server_ts = parse_u64_field(data, "serverTime")
-        .max(parse_u64_field(root, "serverTime"))
-        .max(now_ms);
+    // Compensate elapsed wall-clock time when `playStatus == "PLAY"` and a real command timestamp
+    // is present. Prefer the server's own `serverTime` (never `.max(now_ms)`) so local PC clock
+    // skew never injects phantom forward jumps that trigger repeated seek loops!
+    let cmd_ts = [
+        "timestamp",
+        "updateTime",
+        "commandTime",
+        "time",
+        "operateTime",
+        "clientTime",
+        "modifyTime",
+    ]
+    .into_iter()
+    .map(|k| parse_u64_field(cmd, k))
+    .max()
+    .unwrap_or(0);
+    let server_ts_opt = {
+        let s = parse_u64_field(data, "serverTime").max(parse_u64_field(root, "serverTime"));
+        (s > 1_600_000_000_000).then_some(s)
+    };
+    let ref_ts = server_ts_opt.unwrap_or(now_ms);
     st.remote_cmd_time_ms = cmd_ts;
-    let adjusted_prog = if st.remote_play_status == "PLAY" && cmd_ts > 1_600_000_000_000 && server_ts >= cmd_ts {
-        let elapsed = (server_ts - cmd_ts).min(360_000) as i64;
-        raw_prog.saturating_add(elapsed)
+    let valid_ts = cmd_ts > 1_600_000_000_000
+        && ref_ts >= cmd_ts
+        && (ref_ts - cmd_ts) <= 1_800_000;
+    st.progress_has_timestamp = valid_ts;
+    let adjusted_prog = if st.remote_play_status == "PLAY" && valid_ts {
+        raw_prog.saturating_add((ref_ts - cmd_ts) as i64)
     } else {
         raw_prog
     };
@@ -791,10 +869,8 @@ pub fn parse_status_json(json: &Value) -> ListenTogetherStatus {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let in_room = data
-        .get("inRoom")
-        .and_then(Value::as_bool)
-        .unwrap_or(!room_id.is_empty());
+    let explicit_in_room = data.get("inRoom").and_then(Value::as_bool);
+    let in_room = explicit_in_room.unwrap_or(!room_id.is_empty());
     let creator_id = parse_u64_field(room_info, "creatorId")
         .max(parse_u64_field(room_info, "inviterId"));
     let room_type = room_info
@@ -848,6 +924,7 @@ pub fn parse_status_json(json: &Value) -> ListenTogetherStatus {
         creator_id,
         room_type,
         users,
+        explicit_not_in_room: explicit_in_room == Some(false),
         message: msg,
         ..Default::default()
     };
@@ -960,12 +1037,28 @@ pub async fn accept_invitation(
         .unwrap_or(room_id)
         .to_string();
     let _ = check_room(&actual_room_id, cookie).await;
-    // Immediately pull BOTH roomUsers (`status/get`) AND live `playCommand` (`sync/playlist/get`)!
-    let mut st = poll_room_sync(&actual_room_id, "0", "PAUSE", 0, true, true, cookie)
-        .await
-        .unwrap_or_else(|_| parse_status_json(&json));
+    // Immediately pull BOTH `status/get` AND `sync/playlist/get` WITHOUT sending a bogus
+    // `heartbeat(songId="0", PAUSE, 0)` that could disturb the partner's active playback!
+    let (pl_res, st_res) = tokio::join!(
+        ne_eapi_post(
+            "/api/listen/together/sync/playlist/get",
+            json!({ "roomId": actual_room_id }),
+            cookie,
+        ),
+        ne_eapi_post("/api/listen/together/status/get", json!({}), cookie)
+    );
+    let mut st = match pl_res {
+        Ok(pl_json) => parse_sync_playlist_json(&actual_room_id, &pl_json, now_unix_ms()),
+        Err(_) => parse_status_json(&json),
+    };
+    if let Ok(st_json) = st_res {
+        let meta = parse_status_json(&st_json);
+        merge_status_meta_into(&mut st, meta);
+    }
     if st.room_id.is_empty() {
         st.room_id = actual_room_id;
+    }
+    if !st.room_closed {
         st.in_room = true;
     }
     st.force_resync = true;
@@ -1009,6 +1102,78 @@ pub async fn fetch_status(cookie: &str) -> Result<ListenTogetherStatus, String> 
     Ok(st)
 }
 
+fn merge_status_meta_into(target: &mut ListenTogetherStatus, meta: ListenTogetherStatus) {
+    if meta.room_closed || (meta.code == 200 && meta.explicit_not_in_room) {
+        target.room_closed = true;
+        target.in_room = false;
+        return;
+    }
+    if !meta.users.is_empty() {
+        target.users = meta.users;
+    }
+    if meta.creator_id != 0 {
+        target.creator_id = meta.creator_id;
+    }
+    if !meta.room_type.is_empty() {
+        target.room_type = meta.room_type;
+    }
+    if target.remote_song_id.is_none() && meta.remote_song_id.is_some()
+        || (meta.remote_song_id.is_some() && meta.remote_client_seq > target.remote_client_seq)
+    {
+        target.remote_song_id = meta.remote_song_id;
+        target.remote_play_status = meta.remote_play_status;
+        target.remote_command_type = meta.remote_command_type;
+        target.remote_progress_ms = meta.remote_progress_ms;
+        target.progress_has_timestamp = meta.progress_has_timestamp;
+        target.remote_cmd_user_id = meta.remote_cmd_user_id;
+        target.remote_cmd_time_ms = meta.remote_cmd_time_ms;
+    }
+    target.remote_client_seq = target.remote_client_seq.max(meta.remote_client_seq);
+    target.remote_list_version = target.remote_list_version.max(meta.remote_list_version);
+    if target.remote_playlist_ids.is_empty() && !meta.remote_playlist_ids.is_empty() {
+        target.remote_playlist_ids = meta.remote_playlist_ids;
+    }
+}
+
+async fn send_heartbeat(
+    room_id: &str,
+    sid_clean: &str,
+    play_status: &str,
+    progress_ms: i64,
+    cookie: &str,
+) -> Result<Value, String> {
+    let body = json!({
+        "roomId": room_id,
+        "songId": sid_clean,
+        "playStatus": play_status,
+        "progress": progress_ms.max(0),
+    });
+    let primary = if USE_HEATBEAT_PATH.load(std::sync::atomic::Ordering::Relaxed) {
+        "/api/listen/together/heatbeat"
+    } else {
+        "/api/listen/together/heartbeat"
+    };
+    let res = ne_eapi_post(primary, body.clone(), cookie).await;
+    if let Err(ref e) = res {
+        if e.contains("HTTP 404") {
+            let alt = if primary.ends_with("heatbeat") {
+                "/api/listen/together/heartbeat"
+            } else {
+                "/api/listen/together/heatbeat"
+            };
+            let alt_res = ne_eapi_post(alt, body, cookie).await;
+            if alt_res.is_ok() {
+                USE_HEATBEAT_PATH.store(
+                    alt.ends_with("heatbeat"),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            return alt_res;
+        }
+    }
+    res
+}
+
 /// High-speed parallel room sync tick (`sync/playlist/get` + `heartbeat` + optional `status/get`):
 /// retrieves the authoritative live `playCommand` (partner track switches, play/pause, seek progress,
 /// and latest `clientSeq` / `version`) in a single RTT!
@@ -1033,16 +1198,7 @@ pub async fn poll_room_sync(
         json!({ "roomId": room_id }),
         cookie,
     );
-    let hb_fut = ne_eapi_post(
-        "/api/listen/together/heartbeat",
-        json!({
-            "roomId": room_id,
-            "songId": sid_clean,
-            "playStatus": play_status,
-            "progress": progress_ms.max(0),
-        }),
-        cookie,
-    );
+    let hb_fut = send_heartbeat(room_id, &sid_clean, play_status, progress_ms, cookie);
     let st_fut = async {
         if fetch_users {
             Some(ne_eapi_post("/api/listen/together/status/get", json!({}), cookie).await)
@@ -1053,25 +1209,57 @@ pub async fn poll_room_sync(
 
     let (pl_res, hb_res, st_res_opt) = tokio::join!(pl_fut, hb_fut, st_fut);
 
-    // Check heartbeat for `code == 488` (room ended by partner)
-    if let Ok(ref hb_json) = hb_res {
-        let hb_code = hb_json.get("code").and_then(Value::as_i64).unwrap_or(200);
-        if hb_code == 488 {
-            return Ok(ListenTogetherStatus {
-                code: 488,
-                in_room: false,
-                room_closed: true,
-                room_id: room_id.to_string(),
-                message: "对方已结束一起听房间".to_string(),
-                ..Default::default()
-            });
+    // Check heartbeat for `code == 488` (room ended by partner) and log non-200 issues.
+    match hb_res {
+        Ok(ref hb_json) => {
+            let hb_code = hb_json.get("code").and_then(Value::as_i64).unwrap_or(200);
+            if hb_code == 488 {
+                return Ok(ListenTogetherStatus {
+                    code: 488,
+                    in_room: false,
+                    room_closed: true,
+                    room_id: room_id.to_string(),
+                    message: "对方已结束一起听房间".to_string(),
+                    ..Default::default()
+                });
+            }
+            if hb_code != 200 {
+                let msg = hb_json
+                    .get("message")
+                    .or_else(|| hb_json.get("msg"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                warn_hb_rate_limited(&format!("heartbeat returned code {hb_code}: {msg}"));
+            }
         }
+        Err(ref e) => warn_hb_rate_limited(&format!("heartbeat failed: {e}")),
     }
 
     let now_ms = now_unix_ms();
     let mut merged = match pl_res {
-        Ok(pl_json) => parse_sync_playlist_json(room_id, &pl_json, now_ms),
+        Ok(pl_json) => {
+            let parsed = parse_sync_playlist_json(room_id, &pl_json, now_ms);
+            if parsed.code != 0 && parsed.code != 200 && !parsed.room_closed {
+                let msg = pl_json
+                    .get("message")
+                    .or_else(|| pl_json.get("msg"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                warn_hb_rate_limited(&format!(
+                    "sync/playlist/get returned code {}: {msg}",
+                    parsed.code
+                ));
+                if let Some(Ok(st_json)) = st_res_opt {
+                    let mut s = parse_status_json(&st_json);
+                    s.force_resync = force_resync;
+                    return Ok(s);
+                }
+                return Err(format!("同步播放状态失败 (code {})", parsed.code));
+            }
+            parsed
+        }
         Err(e) => {
+            warn_hb_rate_limited(&format!("sync/playlist/get failed: {e}"));
             // Fallback to status/get if playlist/get failed transiently
             if let Some(Ok(st_json)) = st_res_opt {
                 let mut s = parse_status_json(&st_json);
@@ -1084,20 +1272,7 @@ pub async fn poll_room_sync(
 
     if let Some(Ok(st_json)) = st_res_opt {
         let meta = parse_status_json(&st_json);
-        if meta.room_closed || (meta.code == 200 && !meta.in_room) {
-            merged.room_closed = true;
-            merged.in_room = false;
-        } else {
-            if !meta.users.is_empty() {
-                merged.users = meta.users;
-            }
-            if meta.creator_id != 0 {
-                merged.creator_id = meta.creator_id;
-            }
-            if !meta.room_type.is_empty() {
-                merged.room_type = meta.room_type;
-            }
-        }
+        merge_status_meta_into(&mut merged, meta);
     }
 
     merged.force_resync = force_resync;
@@ -1133,7 +1308,7 @@ pub async fn send_play_command(
     })
     .to_string();
 
-    ne_eapi_post(
+    let v = ne_eapi_post(
         "/api/listen/together/play/command/report",
         json!({
             "roomId": room_id,
@@ -1141,7 +1316,21 @@ pub async fn send_play_command(
         }),
         cookie,
     )
-    .await
+    .await?;
+    let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if code != 200 {
+        let msg = v
+            .get("message")
+            .or_else(|| v.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("上报播放指令失败");
+        crate::logger::warn(
+            "listen_together",
+            &format!("play/command/report ({command_type}, seq={client_seq}) code {code}: {msg}"),
+        );
+        return Err(format!("{msg} (code {code})"));
+    }
+    Ok(v)
 }
 
 pub async fn sync_list_command(
@@ -1166,6 +1355,7 @@ pub async fn sync_list_command(
             "userId": user_id,
             "version": version,
         }],
+        "playMode": "ORDER_LOOP",
         "anchorSongId": "",
         "anchorPosition": -1,
         "randomList": clean_ids,
@@ -1173,7 +1363,7 @@ pub async fn sync_list_command(
     })
     .to_string();
 
-    ne_eapi_post(
+    let v = ne_eapi_post(
         "/api/listen/together/sync/list/command/report",
         json!({
             "roomId": room_id,
@@ -1181,7 +1371,21 @@ pub async fn sync_list_command(
         }),
         cookie,
     )
-    .await
+    .await?;
+    let code = v.get("code").and_then(Value::as_i64).unwrap_or(200);
+    if code != 200 {
+        let msg = v
+            .get("message")
+            .or_else(|| v.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("同步播放列表失败");
+        crate::logger::warn(
+            "listen_together",
+            &format!("sync/list/command/report (ver={version}) code {code}: {msg}"),
+        );
+        return Err(format!("{msg} (code {code})"));
+    }
+    Ok(v)
 }
 
 pub async fn fetch_room_playlist(
@@ -1410,15 +1614,27 @@ pub fn evaluate_remote_sync_action(
     last_applied_remote_seq: i64,
     my_uid: u64,
 ) -> RemoteSyncAction {
-    if remote.room_closed || (remote.code == 200 && !remote.in_room) {
+    if remote.room_closed || (remote.code == 200 && remote.explicit_not_in_room) {
         return RemoteSyncAction::RoomClosed;
     }
+    if remote.code != 0 && remote.code != 200 {
+        return RemoteSyncAction::Noop;
+    }
 
-    let is_fresh_partner_cmd = remote.remote_client_seq > last_applied_remote_seq
-        && (remote.remote_cmd_user_id == 0 || my_uid == 0 || remote.remote_cmd_user_id != my_uid);
+    let partner_cmd = remote.remote_client_seq > last_applied_remote_seq
+        && remote.remote_cmd_user_id != 0
+        && my_uid != 0
+        && remote.remote_cmd_user_id != my_uid;
+    let anonymous_new_cmd = remote.remote_client_seq > last_applied_remote_seq
+        && (remote.remote_cmd_user_id == 0 || my_uid == 0);
+    // Only let an authenticated partner command bypass the local echo cooldown immediately.
+    // Anonymous echoes (`userId == 0`) must wait past the cooldown window so our own recent
+    // command never snaps playback backwards!
+    let is_fresh_partner_cmd =
+        partner_cmd || (anonymous_new_cmd && seconds_since_local_cmd >= 2.2);
 
     // Suppress self-echoes shortly after local actions unless forced or partner explicitly issued a newer seq!
-    if !remote.force_resync && !is_fresh_partner_cmd && seconds_since_local_cmd < 1.8 {
+    if !remote.force_resync && !is_fresh_partner_cmd && seconds_since_local_cmd < 2.2 {
         return RemoteSyncAction::Noop;
     }
 
@@ -1451,7 +1667,9 @@ pub fn evaluate_remote_sync_action(
         };
     }
 
-    // 3. Same song -> check progress drift (tight threshold on manual resync or explicit partner seek!)
+    // 3. Same song -> check progress drift.
+    // During steady-state playback, only seek when the server supplied a valid command timestamp;
+    // otherwise a static `progress: 0` without a timestamp drags playback back to 0:00 every 2.2s!
     let drift = (remote.remote_progress_ms - local_progress_ms).abs();
     let seek_threshold = if remote.force_resync {
         500
@@ -1460,9 +1678,10 @@ pub fn evaluate_remote_sync_action(
     } else {
         2200
     };
-    if (remote.force_resync || is_fresh_partner_cmd || (remote_playing && local_is_playing))
-        && drift > seek_threshold
-    {
+    let allow_seek = remote.force_resync
+        || is_fresh_partner_cmd
+        || (remote_playing && local_is_playing && remote.progress_has_timestamp);
+    if allow_seek && drift > seek_threshold {
         return RemoteSyncAction::SeekTo {
             progress_ms: remote.remote_progress_ms.max(0),
         };
@@ -1578,5 +1797,136 @@ impl AdaptivePollState {
         } else {
             tick % 2 == 0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_echo_does_not_bypass_local_cooldown_but_partner_cmd_does() {
+        let remote_anon = ListenTogetherStatus {
+            code: 200,
+            in_room: true,
+            remote_song_id: Some("12345".to_string()),
+            remote_play_status: "PLAY".to_string(),
+            remote_progress_ms: 0,
+            progress_has_timestamp: false,
+            remote_client_seq: 5,
+            remote_cmd_user_id: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 4000, &remote_anon, 0.5, 4, 100),
+            RemoteSyncAction::Noop
+        );
+        // After cooldown expires, anonymous new command still applies.
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 4000, &remote_anon, 2.5, 4, 100),
+            RemoteSyncAction::SeekTo { progress_ms: 0 }
+        );
+        // Authenticated partner command (`200 != 100`) bypasses cooldown immediately.
+        let mut remote_partner = remote_anon.clone();
+        remote_partner.remote_cmd_user_id = 200;
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 4000, &remote_partner, 0.3, 4, 100),
+            RemoteSyncAction::SeekTo { progress_ms: 0 }
+        );
+    }
+
+    #[test]
+    fn steady_state_without_timestamp_never_loops_back_to_zero() {
+        let remote = ListenTogetherStatus {
+            code: 200,
+            in_room: true,
+            remote_song_id: Some("12345".to_string()),
+            remote_play_status: "PLAY".to_string(),
+            remote_progress_ms: 0,
+            progress_has_timestamp: false,
+            remote_client_seq: 5,
+            remote_cmd_user_id: 200,
+            ..Default::default()
+        };
+        // Already applied seq 5, now local playback advanced past 2.2s -> must NOT seek back to 0!
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 5000, &remote, 5.0, 5, 100),
+            RemoteSyncAction::Noop
+        );
+        // With a valid timestamp, real drift still corrects.
+        let mut with_ts = remote.clone();
+        with_ts.progress_has_timestamp = true;
+        with_ts.remote_progress_ms = 9000;
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 5000, &with_ts, 5.0, 5, 100),
+            RemoteSyncAction::SeekTo { progress_ms: 9000 }
+        );
+        // Manual force_resync aligns even without timestamp.
+        let mut forced = remote;
+        forced.force_resync = true;
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:12345"), true, 5000, &forced, 5.0, 5, 100),
+            RemoteSyncAction::SeekTo { progress_ms: 0 }
+        );
+    }
+
+    #[test]
+    fn parse_sync_playlist_prefers_server_time_and_handles_string_command_info() {
+        let payload = json!({
+            "code": 200,
+            "data": {
+                "serverTime": 1_700_000_010_000u64,
+                "commandInfo": r#"{"commandType":"PLAY","playStatus":"PLAY","targetSongId":"999","progress":12000,"clientSeq":7,"timestamp":1700000005000,"userId":200}"#
+            }
+        });
+        // Local PC clock skewed +60s ahead of serverTime must NOT inflate progress!
+        let st = parse_sync_playlist_json("r1", &payload, 1_700_000_070_000u64);
+        assert_eq!(st.remote_song_id.as_deref(), Some("999"));
+        assert_eq!(st.remote_client_seq, 7);
+        assert_eq!(st.remote_cmd_user_id, 200);
+        assert!(st.progress_has_timestamp);
+        assert_eq!(st.remote_progress_ms, 17_000);
+
+        // Missing timestamp marks `progress_has_timestamp = false`.
+        let no_ts = json!({
+            "code": 200,
+            "data": {
+                "playCommand": {
+                    "commandType": "PLAY",
+                    "playStatus": "PLAY",
+                    "targetSongId": "999",
+                    "progress": 0,
+                    "clientSeq": 8
+                }
+            }
+        });
+        let st2 = parse_sync_playlist_json("r1", &no_ts, 1_700_000_070_000u64);
+        assert!(!st2.progress_has_timestamp);
+        assert_eq!(st2.remote_progress_ms, 0);
+    }
+
+    #[test]
+    fn transient_empty_status_and_non_200_do_not_close_room() {
+        let empty = parse_status_json(&json!({ "code": 200, "data": {} }));
+        assert!(!empty.explicit_not_in_room);
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:1"), true, 1000, &empty, 5.0, 0, 100),
+            RemoteSyncAction::Noop
+        );
+        let closed = parse_status_json(&json!({ "code": 200, "data": { "inRoom": false } }));
+        assert!(closed.explicit_not_in_room);
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:1"), true, 1000, &closed, 5.0, 0, 100),
+            RemoteSyncAction::RoomClosed
+        );
+        let err = ListenTogetherStatus {
+            code: 500,
+            in_room: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_remote_sync_action(Some("ne:1"), true, 1000, &err, 5.0, 0, 100),
+            RemoteSyncAction::Noop
+        );
     }
 }

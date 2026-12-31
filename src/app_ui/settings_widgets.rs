@@ -63,7 +63,7 @@ pub(in crate::app_ui) enum SettingsToggleId {
     VisualLiveEqIcon = 501,
     VisualMotionArtwork = 502,
 
-    SpatialHrtf = 601,
+    WebAmDolbyBinaural = 601,
 
     UpdaterAutoCheck = 701,
     UpdaterAutoDownload = 702,

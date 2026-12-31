@@ -79,6 +79,9 @@ impl AppUi {
         let sec_spring =
             |open: bool| lyrics::Spring1D::paced(if open { 1.0 } else { 0.0 }, pace::PANEL);
         let now = Instant::now();
+        if wake_hwnd != 0 {
+            let _ = native_am_login::prime_stored_native_account_flag();
+        }
         let playlist_cache = if wake_hwnd != 0 {
             PlaylistDiskCache::load()
         } else {
@@ -206,7 +209,14 @@ impl AppUi {
         Theme::set_light_mode(settings.theme_mode.resolve_is_light());
         Theme::set_high_contrast(crate::theme::detect_system_high_contrast());
         Theme::set_accent_rgb(settings.custom_accent_rgb);
-        web_am_player::set_seed_user_token(&settings.user_token);
+        // AMP Media-User-Token is memory-only; never hydrate from disk.
+        runtime_ctx::set_native_media_token(None);
+        let init_audio_prefs = if wake_hwnd != 0 {
+            runtime_ctx::load_saved_audio_prefs().unwrap_or_default()
+        } else {
+            AudioPrefs::default()
+        };
+        runtime_ctx::set_audio_prefs(&init_audio_prefs);
         let mut ui = Self {
             settings,
             rt,
@@ -400,9 +410,8 @@ impl AppUi {
                 ..Default::default()
             },
             agent_status: AgentStatus::default(),
-            audio_prefs: AudioPrefs::default(),
+            audio_prefs: init_audio_prefs,
             devices: Vec::new(),
-            binaural: BinauralStatus::default(),
             am_exclusive_status: crate::am_exclusive::status_snapshot(),
             last_am_exclusive_rev: crate::am_exclusive::state_rev(),
             shuffle_on: false,
@@ -607,7 +616,6 @@ impl AppUi {
             post_resume_sync_until: None,
             control_dispatch_seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             play_pause_lane: Default::default(),
-            binaural_lane: Default::default(),
             smtc_seek_pre_univ: 0,
             native_seek_wait_seq: 0,
             lyrics_fetched_with_dur: 0.0,
@@ -922,7 +930,6 @@ impl AppUi {
                 ui.settings.bili_video_max_height,
             );
             native_player::set_wake_hwnd(wake_hwnd);
-            web_am_player::set_wake_hwnd(wake_hwnd);
             spotify_player::set_wake_hwnd(wake_hwnd);
             // Wire seamless queue auto-advance & next/prev for all native streaming backends
             // (NetEase / QQ Music / Local & NAS / Bilibili / AM Pending local playback)
@@ -945,8 +952,9 @@ impl AppUi {
                         if get_active_playing_backend() != expected_be {
                             return;
                         }
+                        let resolve_timeout_secs = if tag == "web-am" { 120 } else { 25 };
                         let res = tokio::time::timeout(
-                            std::time::Duration::from_secs(25),
+                            std::time::Duration::from_secs(resolve_timeout_secs),
                             resolve_and_start_native_track(
                                 &tag,
                                 None,
@@ -1074,6 +1082,82 @@ impl AppUi {
         // Unconditionally initialize standalone local library scan, lyrics library index,
         // and real-time directory watcher regardless of active streaming playback backend!
         sync_backend_runtime_globals(&self.settings);
+        let token_tx = self.tx.clone();
+        let token_hwnd = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let mut retry_delay = 0u64;
+            let mut retry_attempts = 0u32;
+            let mut last_warning: Option<String> = None;
+            loop {
+                if !runtime_ctx::get_active_playback_backend().is_apple_music() {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    continue;
+                }
+                let epoch = runtime_ctx::am_account_epoch();
+                let account_id = native_am_login::preferred_native_account_id();
+                let before = runtime_ctx::native_media_token();
+                match native_am_login::refresh_active_store_media_token_result().await {
+                    native_am_login::MediaTokenRefreshResult::Updated {
+                        epoch: ev_epoch,
+                        account_id: ev_account,
+                        token,
+                        warning,
+                        retryable,
+                    } => {
+                        let same_identity =
+                            ev_epoch == epoch && ev_account == account_id;
+                        let changed = token != before;
+                        let has_warning = warning.is_some();
+                        let warning_changed =
+                            has_warning && warning != last_warning;
+                        let warning_cleared =
+                            last_warning.is_some() && !has_warning;
+                        if same_identity
+                            && (changed || warning_changed || warning_cleared)
+                        {
+                            last_warning = warning.clone();
+                            let _ = token_tx.send(AsyncMsg::NativeAmMediaTokenUpdated {
+                                epoch: ev_epoch,
+                                account_id: ev_account,
+                                token,
+                                warning,
+                            });
+                            Self::post_ui_wake(token_hwnd);
+                        } else if !same_identity {
+                            last_warning = None;
+                        }
+                        if !has_warning {
+                            retry_delay = 0;
+                            retry_attempts = 0;
+                        } else if retryable && retry_attempts < 5 {
+                            retry_attempts += 1;
+                            retry_delay = if retry_delay == 0 {
+                                5
+                            } else {
+                                (retry_delay * 2).min(60)
+                            };
+                        } else {
+                            retry_delay = 0;
+                            retry_attempts = 0;
+                        }
+                    }
+                    native_am_login::MediaTokenRefreshResult::Idle => {
+                        retry_delay = 0;
+                        retry_attempts = 0;
+                        last_warning = None;
+                    }
+                    native_am_login::MediaTokenRefreshResult::Stale => {
+                        retry_delay = if retry_delay == 0 {
+                            5
+                        } else {
+                            (retry_delay * 2).min(60)
+                        };
+                    }
+                }
+                let delay = if retry_delay == 0 { 3600 } else { retry_delay };
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+        });
         self.sync_am_exclusive_config();
         self.load_saved_queue_async();
         self.sync_local_library_watcher_and_lyrics_index();
@@ -1182,6 +1266,7 @@ impl AppUi {
                 | PlaybackBackend::QQMusic
                 | PlaybackBackend::KuGou
                 | PlaybackBackend::Bilibili
+                | PlaybackBackend::AppleMusicWeb
                 | PlaybackBackend::Local
                 | PlaybackBackend::CustomSource
         )
@@ -2198,8 +2283,12 @@ impl AppUi {
                 !settings.spotify_token.trim().is_empty() || spotify_api::has_saved_session()
             }
             PlaybackBackend::Local => !settings.local_sources.is_empty(),
-            PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
-                !settings.user_token.trim().is_empty()
+            PlaybackBackend::AppleMusicNative => {
+                !settings.user_token.trim().is_empty() || runtime_ctx::native_media_token().is_some()
+            }
+            PlaybackBackend::AppleMusicWeb => {
+                runtime_ctx::native_media_token().is_some()
+                    || native_am_login::has_stored_native_account()
             }
             PlaybackBackend::CustomSource => false,
             PlaybackBackend::ExternalSmtc => false,
@@ -2364,7 +2453,7 @@ impl AppUi {
                 let _ = tx_hist.send(AsyncMsg::LocalPlayHistoryLoaded(store));
                 Self::post_ui_wake(hwnd_hist);
             });
-            let need_legacy = self.settings.user_token.is_empty() && !self.settings.token_cleared_by_user;
+            let need_legacy = !self.has_am_user_token() && !self.settings.token_cleared_by_user;
             let tx_off = self.tx.clone();
             let hwnd_off = self.wake_hwnd;
             self.rt.spawn(async move {
@@ -2417,7 +2506,7 @@ impl AppUi {
         }
         match self.settings.playback_backend {
             PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {
-                if !self.settings.user_token.is_empty() {
+                if self.has_am_user_token() {
                     self.dispatch_background_playlist_sync();
                 }
             }
@@ -2477,16 +2566,7 @@ impl AppUi {
                 let browse_be = get_active_playback_backend();
                 let sp_running = spotify_player::is_active() || spotify_player::get_status().running;
                 let mut status_pushed = false;
-                let state = if active_be == PlaybackBackend::AppleMusicWeb && web_am_player::is_active() {
-                    let polled = web_am_player::poll_playback_state()
-                        .await
-                        .unwrap_or_else(|_| web_am_player::get_playback_state());
-                    if let Some(ws) = web_am_player::take_status_if_changed() {
-                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(ws));
-                        status_pushed = true;
-                    }
-                    polled
-                } else if active_be == PlaybackBackend::Spotify && sp_running {
+                let state = if active_be == PlaybackBackend::Spotify && sp_running {
                     let polled = spotify_player::poll_and_sync_state()
                         .await
                         .unwrap_or_else(|_| spotify_player::get_playback_state());
@@ -2496,16 +2576,6 @@ impl AppUi {
                     }
                     polled
                 } else {
-                    if web_am_player::is_active()
-                        && (browse_be == PlaybackBackend::AppleMusicWeb
-                            || web_am_player::has_pending_login_auto_hide())
-                    {
-                        let _ = web_am_player::poll_playback_state().await;
-                        if let Some(ws) = web_am_player::take_status_if_changed() {
-                            let _ = tx.send(AsyncMsg::WebAmStatusUpdated(ws));
-                            status_pushed = true;
-                        }
-                    }
                     if browse_be == PlaybackBackend::Spotify && sp_running {
                         let _ = spotify_player::poll_and_sync_state().await;
                         if let Some(ss) = spotify_player::take_status_if_changed() {
@@ -3763,6 +3833,10 @@ impl AppUi {
                 self.settings.am_exclusive_allow_resampling.hash(&mut ch);
                 self.settings.local_bitperfect_enabled.hash(&mut ch);
                 crate::native_player::bitperfect_status_rev().hash(&mut ch);
+                self.settings.web_am_dolby_binaural.hash(&mut ch);
+                self.settings.web_am_dolby_speaker_mode.hash(&mut ch);
+                self.settings.web_am_dolby_passthrough.hash(&mut ch);
+                crate::native_player::dolby_status_rev().hash(&mut ch);
                 self.settings.global_hotkeys_enabled.hash(&mut ch);
                 self.settings.global_hotkey_play_pause.hash(&mut ch);
                 self.settings.global_hotkey_next.hash(&mut ch);
@@ -4922,7 +4996,7 @@ impl AppUi {
                     && Self::is_counter_active(&self.radio_in_flight)
             }
             PageRoute::LibSongs => {
-                let needs_tok = be.is_apple_music() && self.settings.user_token.is_empty();
+                let needs_tok = be.is_apple_music() && !self.has_am_user_token();
                 !needs_tok
                     && self.lib_songs.is_empty()
                     && self
@@ -4952,7 +5026,7 @@ impl AppUi {
             | PageRoute::LibAlbums
             | PageRoute::LibForYou
             | PageRoute::LibPlaylists => {
-                let needs_tok = (be.is_apple_music() && self.settings.user_token.is_empty())
+                let needs_tok = (be.is_apple_music() && !self.has_am_user_token())
                     || (be == PlaybackBackend::Spotify
                         && matches!(self.route, PageRoute::LibAlbums | PageRoute::LibArtists)
                         && self.settings.spotify_token.trim().is_empty()
@@ -4989,10 +5063,11 @@ impl AppUi {
         }
         let backend = self.settings.playback_backend;
         let sidebar_epoch = self.sidebar_epoch;
+        let account_epoch = runtime_ctx::am_account_epoch();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let ne_ck = self.settings.netease_cookie.clone();
         let ne_uid = self.settings.netease_uid;
         let qq_ck = self.settings.qq_cookie.clone();
@@ -5066,7 +5141,10 @@ impl AppUi {
                             return;
                         }
                         if let Ok(rshelves) = r_res {
-                            let _ = tx.send(AsyncMsg::RadioShelvesLoaded(rshelves));
+                            let _ = tx.send(AsyncMsg::RadioShelvesLoaded {
+                                epoch: account_epoch,
+                                shelves: rshelves,
+                            });
                         }
                         if let Some(Ok(items)) = pl_res {
                             let cards = parse_media_cards_slice(&items, "library-playlists");
@@ -5103,7 +5181,10 @@ impl AppUi {
                         Self::post_ui_wake(hwnd);
                     } else if let Ok(rshelves) = radio_fut.await {
                         if get_active_playback_backend() == backend {
-                            let _ = tx.send(AsyncMsg::RadioShelvesLoaded(rshelves));
+                            let _ = tx.send(AsyncMsg::RadioShelvesLoaded {
+                                epoch: account_epoch,
+                                shelves: rshelves,
+                            });
                             Self::post_ui_wake(hwnd);
                         }
                     }
@@ -5158,7 +5239,7 @@ impl AppUi {
                         });
                     }
                     if let Some(songs) = s_res {
-                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, songs });
+                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, epoch: 0, songs });
                     }
                     if let Some(pls) = p_res {
                         let mapped: Vec<MediaCardItem> = pls
@@ -5226,6 +5307,7 @@ impl AppUi {
                     if let Ok(det) = s_res {
                         let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                             backend,
+                            epoch: 0,
                             songs: det.tracks,
                         });
                     }
@@ -5398,7 +5480,7 @@ impl AppUi {
                         });
                     }
                     if let Ok(songs) = s_res {
-                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, songs });
+                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, epoch: 0, songs });
                     }
                     Self::post_ui_wake(hwnd);
                 }

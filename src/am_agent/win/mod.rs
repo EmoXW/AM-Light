@@ -1927,7 +1927,9 @@ pub fn ensure_agent_connected() -> Result<AgentStatus, String> {
 
 pub fn get_audio_prefs(connect_if_needed: bool) -> Result<AudioPrefs, String> {
     if !connect_if_needed && !is_agent_connected() {
-        return Ok(SHARED.read().map(|s| s.prefs.clone()).unwrap_or_default());
+        // No live official agent session: do not report process defaults as real
+        // preferences (pure-Rust web mode keeps its own persisted AudioPrefs).
+        return Err("AMPLibraryAgent 未连接".to_string());
     }
     let (r_tx, r_rx) = mpsc::sync_channel(1);
     send_to_worker(WorkerCmd::GetPrefs { reply: r_tx })?;

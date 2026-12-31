@@ -387,27 +387,11 @@ fn debug_url(raw: &str) -> String {
 
 fn url_host(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
-    let after_scheme = match trimmed.find("://") {
-        Some(index) => &trimmed[index + 3..],
-        None => trimmed,
-    };
-    let authority_end = after_scheme
-        .find(|character: char| character == '/' || character == '?' || character == '#')
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(index) => &authority[1..index],
-            None => authority,
-        }
-    } else {
-        match authority.rfind(':') {
-            Some(index) => &authority[..index],
-            None => authority,
-        }
-    };
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         None
     } else {
@@ -415,41 +399,109 @@ fn url_host(raw_url: &str) -> Option<String> {
     }
 }
 
-fn url_origin(raw_url: &str) -> Option<String> {
-    let index = raw_url.find("://")?;
-    let scheme = &raw_url[..index];
-    let rest = &raw_url[index + 3..];
-    let authority_end = rest
-        .find(|character: char| character == '/' || character == '?' || character == '#')
-        .unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if scheme.is_empty() || authority.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{authority}"))
-}
-
 fn is_apple_host(host: &str) -> bool {
     let lowered = host.trim().trim_end_matches('.').to_ascii_lowercase();
     lowered == "apple.com" || lowered.ends_with(".apple.com")
 }
 
-fn validate_apple_https_url(raw_url: &str, label: &str) -> Result<(), NativeError> {
-    let trimmed = raw_url.trim();
-    let lowered = trimmed.to_ascii_lowercase();
-    if !lowered.starts_with("https://") {
-        return Err(NativeError::Protocol(format!(
-            "auth: unexpected {label} URL"
-        )));
+/// Store/auth endpoints must be HTTPS Apple hosts. Test fixtures use reserved
+/// `.test`/`.example` hosts; the allowance is compiled out of release builds.
+fn is_trusted_store_host(host: &str) -> bool {
+    if is_apple_host(host) {
+        return true;
     }
-    let host = url_host(trimmed)
-        .ok_or_else(|| NativeError::Protocol(format!("auth: unexpected {label} URL")))?;
-    if !is_apple_host(&host) {
+    #[cfg(test)]
+    {
+        let lowered = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        lowered.ends_with(".test")
+            || lowered.ends_with(".example")
+            || lowered == "localhost"
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn parse_https_url(raw_url: &str) -> Option<url::Url> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn trusted_https_url(raw_url: &str) -> Option<url::Url> {
+    let parsed = parse_https_url(raw_url)?;
+    let host = parsed.host_str()?.trim().trim_end_matches('.').to_ascii_lowercase();
+    if is_trusted_store_host(&host) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn validate_apple_https_url(raw_url: &str, label: &str) -> Result<(), NativeError> {
+    if trusted_https_url(raw_url).is_none() {
         return Err(NativeError::Protocol(format!(
             "auth: unexpected {label} URL"
         )));
     }
     Ok(())
+}
+
+fn validate_login_redirect(current_url: &str, location: &str) -> Result<String, NativeError> {
+    let invalid = || {
+        NativeError::Protocol("invalid store authentication redirect".to_string())
+    };
+    let location = location.trim();
+    if location.is_empty()
+        || location.starts_with("//")
+        || location.contains('\\')
+        || location.chars().any(|c| c.is_control())
+    {
+        return Err(invalid());
+    }
+    let current = trusted_https_url(current_url).ok_or_else(invalid)?;
+    let next = current.join(location).map_err(|_| invalid())?;
+    if !next.scheme().eq_ignore_ascii_case("https")
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.as_str().contains('\\')
+    {
+        return Err(invalid());
+    }
+    let next_host = next
+        .host_str()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(invalid)?;
+    if !is_trusted_store_host(&next_host) {
+        return Err(invalid());
+    }
+    let current_host = current
+        .host_str()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let same_origin = current.scheme() == next.scheme()
+        && current.host_str() == next.host_str()
+        && current.port_or_known_default() == next.port_or_known_default();
+    let apple_to_apple = is_apple_host(&current_host) && is_apple_host(&next_host);
+    if !same_origin && !apple_to_apple {
+        return Err(invalid());
+    }
+    Ok(next.to_string())
 }
 
 fn query_escape_component(value: &str) -> String {
@@ -746,30 +798,34 @@ fn map_reqwest_send_error(error: reqwest::Error) -> NativeError {
 /// use a redirect-following client; login uses the no-redirect client so
 /// 302/307 responses can be handled explicitly.
 pub struct ReqwestStoreHttp {
-    follow: reqwest::Client,
+    /// Authenticated Store requests: never cross-host because custom headers
+    /// (X-Token / X-Dsid / Cookie) are not stripped by reqwest on redirects.
+    follow_store: reqwest::Client,
+    /// Public CDN/media requests (UA only): same-origin or Apple/mzstatic HTTPS hops.
+    follow_public: reqwest::Client,
     no_redirect: reqwest::Client,
 }
 
 impl ReqwestStoreHttp {
     pub fn new(timeout: Duration) -> Result<Self, NativeError> {
-        let follow = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .http1_only()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .map_err(map_reqwest_send_error)?;
-        let no_redirect = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .http1_only()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(map_reqwest_send_error)?;
+        let follow_store = crate::http_client::store_http_client(
+            timeout,
+            crate::http_client::StoreHttpRedirect::StoreOnly,
+        )
+        .map_err(map_reqwest_send_error)?;
+        let follow_public = crate::http_client::store_http_client(
+            timeout,
+            crate::http_client::StoreHttpRedirect::PublicCdn,
+        )
+        .map_err(map_reqwest_send_error)?;
+        let no_redirect = crate::http_client::store_http_client(
+            timeout,
+            crate::http_client::StoreHttpRedirect::Never,
+        )
+        .map_err(map_reqwest_send_error)?;
         Ok(Self {
-            follow,
+            follow_store,
+            follow_public,
             no_redirect,
         })
     }
@@ -787,8 +843,20 @@ impl StoreHttp for ReqwestStoreHttp {
         Box::pin(async move {
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|_| NativeError::Protocol("invalid store HTTP method".to_owned()))?;
+            let has_sensitive_header = request.headers.iter().any(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower == "cookie"
+                    || lower == "authorization"
+                    || lower.starts_with("x-token")
+                    || lower.starts_with("x-dsid")
+                    || lower.starts_with("x-apple")
+            });
             let client = if request.follow_redirects {
-                &self.follow
+                if has_sensitive_header {
+                    &self.follow_store
+                } else {
+                    &self.follow_public
+                }
             } else {
                 &self.no_redirect
             };
@@ -803,15 +871,52 @@ impl StoreHttp for ReqwestStoreHttp {
                 })?;
                 header_map.append(header_name, header_value);
             }
-            let mut builder = client
-                .request(method, request.url.as_str())
-                .timeout(request.timeout)
-                .headers(header_map);
-            if !request.body.is_empty() {
-                builder = builder.body(request.body.clone());
-            }
-            let response = builder.send().await.map_err(map_reqwest_send_error)?;
+            let mut response = {
+                let mut sent = None;
+                let mut last_error = None;
+                for attempt in 0..2 {
+                    let mut builder = client
+                        .request(method.clone(), request.url.as_str())
+                        .timeout(request.timeout)
+                        .headers(header_map.clone());
+                    if !request.body.is_empty() {
+                        builder = builder.body(request.body.clone());
+                    }
+                    match builder.send().await {
+                        Ok(response) => {
+                            sent = Some(response);
+                            break;
+                        }
+                        Err(error) => {
+                            // A connect/TLS handshake failure means the HTTP
+                            // request was never sent, so one short retry is safe
+                            // and avoids transient handshake EOF errors.
+                            if attempt == 0 && error.is_connect() {
+                                last_error = Some(error);
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            return Err(map_reqwest_send_error(error));
+                        }
+                    }
+                }
+                match sent {
+                    Some(response) => response,
+                    None => {
+                        return Err(map_reqwest_send_error(
+                            last_error.expect("connect retry recorded an error"),
+                        ))
+                    }
+                }
+            };
             let status = response.status().as_u16();
+            const MAX_STORE_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_STORE_HTTP_BODY_BYTES as u64)
+            {
+                return Err(NativeError::Protocol("HTTP 响应超过大小上限".to_string()));
+            }
             let mut headers = StoreHeaders::new();
             for (name, value) in response.headers().iter() {
                 headers.append(
@@ -819,11 +924,17 @@ impl StoreHttp for ReqwestStoreHttp {
                     String::from_utf8_lossy(value.as_bytes()).into_owned(),
                 );
             }
-            let body = response.bytes().await.map_err(map_reqwest_send_error)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(map_reqwest_send_error)? {
+                if body.len().saturating_add(chunk.len()) > MAX_STORE_HTTP_BODY_BYTES {
+                    return Err(NativeError::Protocol("HTTP 响应超过大小上限".to_string()));
+                }
+                body.extend_from_slice(&chunk);
+            }
             Ok(StoreHttpResponse {
                 status,
                 headers,
-                body: body.to_vec(),
+                body,
                 url: request.url,
             })
         })
@@ -1689,6 +1800,28 @@ pub trait StoreRequestSigner: Send + Sync {
     fn base64_sign(&self, body: &[u8]) -> Result<String, String> {
         self.sign(body).map(|signature| STANDARD.encode(signature))
     }
+
+    /// Context-aware signing used when a signer keeps per-storefront SAP
+    /// sessions; stateless signers fall back to `base64_sign`.
+    fn base64_sign_for(
+        &self,
+        storefront: &str,
+        user_agent: &str,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let _ = (storefront, user_agent);
+        self.base64_sign(body)
+    }
+}
+
+/// Async SAP context provisioner used by the login flow to rebuild SAP
+/// sessions after storefront switches (SetUserAndReset).
+pub trait StoreSapContextProvider: Send + Sync {
+    fn ensure_context<'a>(
+        &'a self,
+        storefront: &'a str,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), NativeError>>;
 }
 
 fn default_machine_id_header(profile: &DeviceProfile) -> Option<String> {
@@ -2566,6 +2699,7 @@ pub struct StoreAuthClient {
     device_crypto: Arc<dyn StoreDeviceCrypto>,
     provisioner: Option<Arc<dyn StoreProvisioner>>,
     signer: Option<Arc<dyn StoreRequestSigner>>,
+    sap_provider: Option<Arc<dyn StoreSapContextProvider>>,
     entropy: Arc<dyn StoreEntropy>,
     request_timeout: Duration,
     bag_cache: Mutex<Option<(String, StoreUrlBag)>>,
@@ -2588,6 +2722,7 @@ impl StoreAuthClient {
             device_crypto,
             provisioner: None,
             signer: None,
+            sap_provider: None,
             entropy,
             request_timeout: Duration::from_secs(30),
             bag_cache: Mutex::new(None),
@@ -2614,6 +2749,22 @@ impl StoreAuthClient {
     pub fn with_device_crypto(mut self, crypto: Arc<dyn StoreDeviceCrypto>) -> Self {
         self.device_crypto = crypto;
         self
+    }
+
+    pub fn with_sap_provider(mut self, provider: Arc<dyn StoreSapContextProvider>) -> Self {
+        self.sap_provider = Some(provider);
+        self
+    }
+
+    async fn ensure_sap_context(
+        &self,
+        storefront_name: &str,
+        user_agent: &str,
+    ) -> Result<(), NativeError> {
+        if let Some(provider) = self.sap_provider.as_ref() {
+            provider.ensure_context(storefront_name, user_agent).await?;
+        }
+        Ok(())
     }
 
     pub fn with_provisioner(mut self, provisioner: Arc<dyn StoreProvisioner>) -> Self {
@@ -2655,6 +2806,20 @@ impl StoreAuthClient {
     /// already fetched the bag, and for tests).
     pub fn seed_bag(&self, bag: StoreUrlBag) {
         *lock_unpoison(&self.bag_cache) = Some(("*".to_owned(), bag));
+    }
+
+    /// Resolves the exact `(storefront, user-agent)` SAP signing context used
+    /// for authenticated requests/state, so runtime provisioning matches the
+    /// context used when signing.
+    pub fn request_context_for_state(&self, state: &StoreSessionState) -> (String, String) {
+        let credentials = state.credentials();
+        let user_agent = if credentials.user_agent.trim().is_empty() {
+            self.default_user_agent_for(credentials.profile.as_ref(), None)
+        } else {
+            credentials.user_agent.trim().to_string()
+        };
+        let storefront = self.active_storefront(&credentials);
+        (storefront, user_agent)
     }
 
     pub fn clear_bag_cache(&self) {
@@ -2963,8 +3128,12 @@ impl StoreAuthClient {
 
     fn active_storefront(&self, credentials: &StoreCredentials) -> String {
         if let Some(profile) = credentials.profile.as_ref() {
-            let sf = profile.effective_storefront().trim();
-            if !sf.is_empty() {
+            if let Some(sf) = profile
+                .storefront
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
                 return sf.to_owned();
             }
         }
@@ -3028,9 +3197,11 @@ impl StoreAuthClient {
         }
         headers.set("X-Dsid", credentials.dsid.clone());
         headers.set("X-Token", credentials.password_token.expose().to_owned());
-        let session_storefront = credentials.storefront.trim();
-        if !session_storefront.is_empty() {
-            headers.set("X-Apple-Store-Front", session_storefront.to_owned());
+        if !base_storefront.trim().is_empty() {
+            headers.set(
+                "X-Apple-Store-Front",
+                base_storefront.trim().to_owned(),
+            );
         }
         let cookie_header = credentials
             .cookies
@@ -3038,6 +3209,7 @@ impl StoreAuthClient {
         if !cookie_header.is_empty() {
             headers.set("Cookie", cookie_header);
         }
+        self.ensure_sap_context(&base_storefront, &user_agent).await?;
 
         let max_attempts = if method.eq_ignore_ascii_case("GET") && body.is_empty() {
             2
@@ -3051,7 +3223,9 @@ impl StoreAuthClient {
                 if let Some(signer) = self.signer.as_ref() {
                     if signer.is_ready() {
                         let sign_input = options.sign_data.as_deref().unwrap_or(body);
-                        let signature = signer.base64_sign(sign_input).map_err(|_| {
+                        let signature = signer
+                            .base64_sign_for(&base_storefront, &user_agent, sign_input)
+                            .map_err(|_| {
                             NativeError::Protocol("store request signing failed".to_owned())
                         })?;
                         request_headers.set("X-Apple-ActionSignature", signature.trim().to_owned());
@@ -3162,7 +3336,7 @@ impl StoreAuthClient {
         let base_url = bag
             .as_ref()
             .and_then(StoreUrlBag::sf_api_token_service_url)
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .filter(|url| trusted_https_url(url).is_some())
             .unwrap_or(SF_API_TOKEN_BASE_URL);
         let target_url = format!(
             "{base_url}?clientId={}&version={version}",
@@ -3170,11 +3344,7 @@ impl StoreAuthClient {
         );
         let mut sign_headers = StoreHeaders::new();
         let client_storefront = self.active_storefront(&credentials);
-        let sign_storefront = if !credentials.storefront.trim().is_empty() {
-            credentials.storefront.trim()
-        } else {
-            client_storefront.trim()
-        };
+        let sign_storefront = client_storefront.trim();
         if !sign_storefront.is_empty() {
             sign_headers.set("X-Apple-Store-Front", sign_storefront.to_owned());
         }
@@ -3257,7 +3427,7 @@ impl StoreAuthClient {
         let target_url = bag
             .as_ref()
             .and_then(StoreUrlBag::create_music_token_url)
-            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .filter(|url| trusted_https_url(url).is_some())
             .unwrap_or(AMP_TOKEN_URL);
         let guid = if !credentials.guid.trim().is_empty() {
             credentials.guid.trim().to_owned()
@@ -3348,10 +3518,10 @@ impl StoreAuthClient {
     }
 
     /// Returns a cached Media-User-Token when fresh/usable or exchanges a new
-    /// one, persisting it via `SessionRecord::persist_amp_tokens` when
-    /// `account_dir` is supplied. Refuses tokens past the 24-hour usability
-    /// window (and never reuses them once expired). `force_refresh` bypasses
-    /// the cache.
+    /// one. Tokens are kept in memory only and are never written to disk;
+    /// `account_dir` is accepted for API compatibility. Refuses tokens past
+    /// the 24-hour usability window (and never reuses them once expired).
+    /// `force_refresh` bypasses the cache.
     pub async fn ensure_media_user_token(
         &self,
         state: &mut StoreSessionState,
@@ -3380,10 +3550,10 @@ impl StoreAuthClient {
                 }
             };
         if !force_refresh {
-            if let Some(token) = existing {
-                if is_media_token_usable(anchor_unix, local_now) {
+            if let Some(token) = existing.as_ref() {
+                if is_media_token_fresh(anchor_unix, local_now) {
                     return Ok(StoreMediaToken::from_session_state(
-                        token,
+                        token.clone(),
                         acquired_at,
                         anchor_unix,
                         local_now,
@@ -3392,10 +3562,26 @@ impl StoreAuthClient {
                 }
             }
         }
-        let tokens = self.acquire_amp_tokens(state).await?;
-        if let Some(account_dir) = account_dir {
-            state.session.persist_amp_tokens(account_dir, &tokens)?;
-        }
+        let _ = account_dir;
+        let tokens = match self.acquire_amp_tokens(state).await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                if !force_refresh {
+                    if let Some(token) = existing {
+                        if is_media_token_usable(anchor_unix, local_now) {
+                            return Ok(StoreMediaToken::from_session_state(
+                                token,
+                                acquired_at,
+                                anchor_unix,
+                                local_now,
+                                state,
+                            ));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         state.session.media_user_token = Some(tokens.media_user_token.clone());
         state.session.api_token = Some(tokens.api_token.clone());
         state.session.api_token_expires_at =
@@ -3422,26 +3608,22 @@ impl StoreAuthClient {
         ))
     }
 
-    /// Clears a rejected Media-User-Token if it still matches the session,
-    /// persisting the removal when `account_dir` is supplied (reference
-    /// `rejectMediaTokenLocked`). API token fields are left intact.
+    /// Clears a rejected Media-User-Token if it still matches the session.
+    /// Tokens are memory-only so `account_dir` is accepted for compatibility
+    /// and nothing is written to disk. API token fields are left intact.
     pub fn clear_rejected_media_token(
         &self,
         state: &mut StoreSessionState,
         token: &str,
         account_dir: Option<&Path>,
     ) -> Result<(), NativeError> {
+        let _ = account_dir;
         let should_clear = match state.session.media_user_token.as_deref() {
             Some(value) => !token.is_empty() && value == token,
             None => false,
         };
         if !should_clear {
             return Ok(());
-        }
-        if let Some(account_dir) = account_dir {
-            state
-                .session
-                .persist_amp_tokens(account_dir, &AmpTokens::default())?;
         }
         state.session.media_user_token = None;
         state.session.media_user_token_acquired_at = None;
@@ -3590,7 +3772,7 @@ impl StoreAuthClient {
                 "bag missing authenticateAccount URL".to_owned(),
             ));
         };
-        if !auth_url.starts_with("https://") {
+        if trusted_https_url(&auth_url).is_none() {
             return Err(NativeError::Protocol(
                 "bag missing authenticateAccount URL".to_owned(),
             ));
@@ -3645,9 +3827,10 @@ impl StoreAuthClient {
             if !cookie_header.is_empty() {
                 headers.set("Cookie", cookie_header);
             }
+            self.ensure_sap_context(&storefront_name, &user_agent).await?;
             if let Some(signer) = self.signer.as_ref() {
                 let signature = signer
-                    .base64_sign(&body)
+                    .base64_sign_for(&storefront_name, &user_agent, &body)
                     .map_err(|_| NativeError::Protocol("store login signing failed".to_owned()))?;
                 headers.set("X-Apple-ActionSignature", signature.trim().to_owned());
             }
@@ -3679,14 +3862,7 @@ impl StoreAuthClient {
                         "invalid store authentication redirect".to_owned(),
                     ));
                 }
-                auth_url = if location.starts_with('/') {
-                    let origin = url_origin(&auth_url).ok_or_else(|| {
-                        NativeError::Protocol("invalid store authentication redirect".to_owned())
-                    })?;
-                    format!("{origin}{location}")
-                } else {
-                    location.to_owned()
-                };
+                auth_url = validate_login_redirect(&auth_url, location)?;
                 continue;
             }
             if response.status != 200 {
@@ -3937,6 +4113,12 @@ impl StoreAuthClient {
                             Err(error) => return Err(error),
                         }
                     }
+                    if state.profile.is_none() {
+                        return Err(NativeError::NotSupported(
+                            "首次登录未收到 AMD-Action::SP 设备配机挑战，当前版本暂不支持该账号登录"
+                                .to_string(),
+                        ));
+                    }
                 }
                 return Ok(LoginAttemptOutcome::LoggedIn(state));
             }
@@ -3957,6 +4139,9 @@ impl StoreAuthClient {
             {
                 if next_storefront != storefront_name.trim() {
                     storefront_name = next_storefront.to_owned();
+                    if let Some(profile) = profile.as_mut() {
+                        profile.storefront = Some(storefront::normalize_storefront(&storefront_name));
+                    }
                     storefront_switched = true;
                     code = Zeroizing::new(String::new());
                     continue;
@@ -5984,6 +6169,10 @@ mod tests {
             "https://buy.itunes.test/createMusicToken",
         );
         let mut state = test_state();
+        // Missing profile.storefront must fall back to the session storefront.
+        if let Some(profile) = state.profile.as_mut() {
+            profile.storefront = None;
+        }
         let api_token = runtime()
             .block_on(client.exchange_api_token(&mut state, None, 1))
             .expect("api token");
@@ -6224,36 +6413,26 @@ mod tests {
             "media token leaked: {token_debug}"
         );
         let loaded = session_store::load_session(&dir).expect("load persisted session");
-        assert_eq!(loaded.media_user_token.as_deref(), Some("MUT_1"));
-        assert_eq!(loaded.api_token.as_deref(), Some(api_jwt.as_str()));
-        assert_eq!(loaded.api_token_expires_at, Some(1_900_000_000.0));
-        assert_eq!(loaded.media_user_token_acquired_at, Some(1_700_000_000.0));
+        assert_eq!(loaded.media_user_token.as_deref(), None);
+        assert_eq!(loaded.api_token.as_deref(), None);
+        assert_eq!(loaded.api_token_expires_at, None);
+        assert_eq!(loaded.media_user_token_acquired_at, None);
+        let raw_session = fs::read_to_string(session_store::session_path(&dir)).expect("session file");
+        assert!(!raw_session.contains("MUT_1"));
+        assert!(!raw_session.contains(&api_jwt));
         assert_eq!(loaded.dsid, "10002000300");
         assert_eq!(loaded.password_token, "PT_SECRET");
 
         *lock_unpoison(&now_handle) = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 13 * 3600);
-        let cached = runtime()
-            .block_on(client.ensure_media_user_token(&mut state, Some(&dir), false))
-            .expect("cached token");
-        assert_eq!(cached.music_token.expose(), "MUT_1");
-        assert_eq!(api_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(media_calls.load(Ordering::SeqCst), 1);
-        assert!(!cached.is_fresh_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 13 * 3600)));
-        assert!(cached.is_usable_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 13 * 3600)));
-
-        *lock_unpoison(&now_handle) = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 25 * 3600);
         let refreshed = runtime()
             .block_on(client.ensure_media_user_token(&mut state, Some(&dir), false))
-            .expect("refreshed token");
+            .expect("refreshed token after 12h hint");
         assert_eq!(refreshed.music_token.expose(), "MUT_2");
         assert_eq!(api_calls.load(Ordering::SeqCst), 2);
         assert_eq!(media_calls.load(Ordering::SeqCst), 2);
         let loaded2 = session_store::load_session(&dir).expect("load refreshed session");
-        assert_eq!(loaded2.media_user_token.as_deref(), Some("MUT_2"));
-        assert_eq!(
-            loaded2.media_user_token_acquired_at,
-            Some(1_700_000_000.0 + 25.0 * 3600.0)
-        );
+        assert_eq!(loaded2.media_user_token.as_deref(), None);
+        assert_eq!(loaded2.media_user_token_acquired_at, None);
 
         let forced = runtime()
             .block_on(client.ensure_media_user_token(&mut state, Some(&dir), true))
@@ -6269,7 +6448,7 @@ mod tests {
         assert!(state.session.api_token.is_some());
         let loaded3 = session_store::load_session(&dir).expect("load rejected session");
         assert_eq!(loaded3.media_user_token, None);
-        assert_eq!(loaded3.api_token.as_deref(), Some(api_jwt.as_str()));
+        assert_eq!(loaded3.api_token.as_deref(), None);
         state.session.media_user_token = Some("MUT_OTHER".to_owned());
         client
             .clear_rejected_media_token(&mut state, "MUT_X", Some(&dir))
@@ -6651,6 +6830,64 @@ mod tests {
             NativeError::Protocol(message) => assert!(message.contains("redirect")),
             other => panic!("expected Protocol, got {other:?}"),
         }
+
+        let evil_http = Arc::new(FakeHttp::new(
+            move |request: &StoreHttpRequest,
+                  _index: usize|
+                  -> Result<StoreHttpResponse, NativeError> {
+                if request.url.contains("bag.xml") {
+                    return Ok(auth_bag_response("https://auth.example/start"));
+                }
+                let mut headers = StoreHeaders::new();
+                headers.set("Location", "https://evil.example/steal");
+                Ok(StoreHttpResponse {
+                    status: 302,
+                    headers,
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            },
+        ));
+        let evil_client = client_for(Arc::clone(&evil_http), None);
+        let err = runtime()
+            .block_on(evil_client.start_login(
+                StoreLoginRequest::new("user@example.com", "pw").with_profile(test_profile()),
+            ))
+            .expect_err("cross-host redirect rejected");
+        assert!(matches!(&err, NativeError::Protocol(message) if message.contains("redirect")));
+        assert!(evil_http
+            .seen()
+            .iter()
+            .all(|request| !request.url.contains("evil.example")));
+
+        let slash_http = Arc::new(FakeHttp::new(
+            move |request: &StoreHttpRequest,
+                  _index: usize|
+                  -> Result<StoreHttpResponse, NativeError> {
+                if request.url.contains("bag.xml") {
+                    return Ok(auth_bag_response("https://auth.example/start"));
+                }
+                let mut headers = StoreHeaders::new();
+                headers.set("Location", r"https://evil.com\@apple.com/path");
+                Ok(StoreHttpResponse {
+                    status: 302,
+                    headers,
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                })
+            },
+        ));
+        let slash_client = client_for(Arc::clone(&slash_http), None);
+        let err = runtime()
+            .block_on(slash_client.start_login(
+                StoreLoginRequest::new("user@example.com", "pw").with_profile(test_profile()),
+            ))
+            .expect_err("backslash-userinfo redirect rejected");
+        assert!(matches!(&err, NativeError::Protocol(message) if message.contains("redirect")));
+        assert!(slash_http
+            .seen()
+            .iter()
+            .all(|request| !request.url.contains("evil.com")));
     }
 
     #[test]

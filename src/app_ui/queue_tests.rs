@@ -628,11 +628,12 @@ fn every_native_queue_tag_counts_as_the_native_player() {
         PlaybackBackend::Local,
         PlaybackBackend::Bilibili,
         PlaybackBackend::CustomSource,
+        PlaybackBackend::AppleMusicWeb,
     ] {
         assert!(is_native_player_tag(be.mode_tag()), "{be:?}");
         assert_eq!(native_tag_to_backend(be.mode_tag()), be);
     }
-    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+    for be in [PlaybackBackend::Spotify] {
         assert!(!is_native_player_tag(be.mode_tag()), "{be:?}");
     }
 }
@@ -797,7 +798,7 @@ fn a_song_of_another_player_cannot_be_queued() {
 
 #[test]
 fn previous_right_after_next_is_not_lost() {
-    for be in [PlaybackBackend::Spotify, PlaybackBackend::AppleMusicWeb] {
+    for be in [PlaybackBackend::Spotify] {
         let mut ui = ui_playing(be, &["sp:1", "sp:2", "sp:3"], "sp:2");
         ui.on_playback_state_changed(state("sp:2", be, "Playing", 60.0, 200.0));
         ui.control_player("next", None);

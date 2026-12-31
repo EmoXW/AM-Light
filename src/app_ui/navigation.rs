@@ -147,6 +147,7 @@ impl AppUi {
                             }
                             let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                                 backend: PlaybackBackend::NetEase,
+                                epoch: 0,
                                 songs,
                             });
                         }
@@ -359,6 +360,7 @@ impl AppUi {
                             }
                             let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                                 backend: PlaybackBackend::QQMusic,
+                                epoch: 0,
                                 songs,
                             });
                         }
@@ -508,6 +510,7 @@ impl AppUi {
                             }
                             let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                                 backend: PlaybackBackend::KuGou,
+                                epoch: 0,
                                 songs,
                             });
                         }
@@ -648,6 +651,7 @@ impl AppUi {
                             };
                             let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
                                 backend: PlaybackBackend::Bilibili,
+                                epoch: 0,
                                 songs: tracks,
                             });
                         }
@@ -736,6 +740,7 @@ impl AppUi {
                                 let _ = match spotify_api::fetch_user_saved_tracks(&tok).await {
                                     Ok(songs) => tx.send(AsyncMsg::LibrarySongsLoaded {
                                         backend: PlaybackBackend::Spotify,
+                                        epoch: 0,
                                         songs,
                                     }),
                                     Err(e) => tx.send(AsyncMsg::BannerError(format!("无法加载内容：{e}"))),
@@ -843,13 +848,14 @@ impl AppUi {
             PlaybackBackend::AppleMusicNative | PlaybackBackend::AppleMusicWeb => {}
         }
 
-        let Some(utok) = non_empty_opt(&self.settings.user_token) else {
+        let Some(utok) = self.am_user_token_opt() else {
             return;
         };
         let backend = self.settings.playback_backend;
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let account_epoch = runtime_ctx::am_account_epoch();
 
         match route {
             PageRoute::LibSongs => {
@@ -868,7 +874,11 @@ impl AppUi {
                             .iter()
                             .filter_map(|v| parse_track_from_am_json(v, None, None))
                             .collect();
-                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded { backend, songs });
+                        let _ = tx.send(AsyncMsg::LibrarySongsLoaded {
+                            backend,
+                            epoch: account_epoch,
+                            songs,
+                        });
                         Self::post_ui_wake(hwnd);
                     }
                 });
@@ -1254,12 +1264,13 @@ impl AppUi {
         if self.wake_hwnd == 0 {
             return;
         }
-        let Some(utok) = non_empty_opt(&self.settings.user_token) else {
+        let Some(utok) = self.am_user_token_opt() else {
             return;
         };
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let account_epoch = runtime_ctx::am_account_epoch();
         self.rt.spawn(async move {
             if let Ok(items) = am_api::fetch_am_paginated_data(
                 "v1/me/library/playlists?limit=100&l=zh-Hans-CN",
@@ -1270,8 +1281,14 @@ impl AppUi {
             )
             .await
             {
+                if runtime_ctx::am_account_epoch() != account_epoch {
+                    return;
+                }
                 let cards = parse_media_cards_slice(&items, "library-playlists");
-                let _ = tx.send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed(cards));
+                let _ = tx.send(AsyncMsg::AmSidebarPlaylistsCacheRefreshed {
+                    epoch: account_epoch,
+                    cards,
+                });
                 Self::post_ui_wake(hwnd);
             }
         });
@@ -1456,7 +1473,7 @@ impl AppUi {
         if !self.settings.playback_backend.is_apple_music() {
             return;
         }
-        let Some(utok) = non_empty_opt(&self.settings.user_token) else {
+        let Some(utok) = self.am_user_token_opt() else {
             return;
         };
         if self
@@ -1522,6 +1539,7 @@ impl AppUi {
         // `schedule_background_prewarm` skips its own `v1/me/library/playlists` request while this
         // sync is in flight, so publish the result to the Library route cache as well.
         let publish_library_route = self.settings.page_cache_enabled;
+        let account_epoch = runtime_ctx::am_account_epoch();
 
         self.rt.spawn(async move {
             struct SyncInFlightGuard(
@@ -1630,8 +1648,15 @@ impl AppUi {
                     if let Some(ts) = lmd.as_deref() {
                         note_playlist_last_modified(&detail.id, ts);
                     }
+                    if backend.is_apple_music()
+                        && runtime_ctx::am_account_epoch() != account_epoch
+                    {
+                        set.abort_all();
+                        return;
+                    }
                     let _ = tx.send(AsyncMsg::PlaylistBackgroundUpdated {
                         backend,
+                        epoch: account_epoch,
                         data: detail,
                     });
                     Self::post_ui_wake(hwnd);
@@ -1832,7 +1857,7 @@ impl AppUi {
         }
 
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let req_kind = kind.clone();
@@ -2832,6 +2857,8 @@ impl AppUi {
     pub fn refresh_devices_and_prefs(&self, connect_agent: bool) {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
+        let fetch_agent_prefs =
+            self.settings.playback_backend != PlaybackBackend::AppleMusicWeb;
         self.rt.spawn(async move {
             if let Ok(Ok(devs)) = tokio::task::spawn_blocking(audio_viz::list_output_devices).await {
                 let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
@@ -2839,18 +2866,15 @@ impl AppUi {
             if let Ok(st) = tokio::task::spawn_blocking(am_agent::get_agent_status).await {
                 let _ = tx.send(AsyncMsg::AgentStatusUpdated(st));
             }
-            if let Ok(Ok(p)) =
-                tokio::task::spawn_blocking(move || am_agent::get_audio_prefs(connect_agent)).await
+            if fetch_agent_prefs && (connect_agent || am_agent::is_agent_connected())
             {
-                let _ = tx.send(AsyncMsg::AudioPrefsLoaded(p));
-            }
-            if let Ok(b) = tokio::task::spawn_blocking(|| {
-                let _ = binaural_dsp::refresh_binaural_can_enable();
-                binaural_dsp::get_binaural_status()
-            })
-            .await
-            {
-                let _ = tx.send(AsyncMsg::BinauralUpdated(b));
+                if let Ok(Ok(p)) = tokio::task::spawn_blocking(move || {
+                    am_agent::get_audio_prefs(connect_agent)
+                })
+                .await
+                {
+                    let _ = tx.send(AsyncMsg::AudioPrefsLoaded(p));
+                }
             }
             Self::post_ui_wake(hwnd);
         });

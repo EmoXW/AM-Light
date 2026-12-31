@@ -141,6 +141,86 @@ static LOCAL_CDP_POOL: Lazy<Arc<reqwest::Client>> = Lazy::new(|| {
         .into()
 });
 
+pub(crate) enum StoreHttpRedirect {
+    StoreOnly,
+    PublicCdn,
+    Never,
+}
+
+fn store_same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn store_public_cdn_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host == "apple.com"
+        || host.ends_with(".apple.com")
+        || host == "mzstatic.com"
+        || host.ends_with(".mzstatic.com")
+}
+
+/// Store auth transport client: no proxies, HTTP/1.1, strict redirect rules.
+pub(crate) fn store_http_client(
+    timeout: Duration,
+    redirect: StoreHttpRedirect,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .http1_only()
+        .no_proxy();
+    match redirect {
+        StoreHttpRedirect::StoreOnly => builder
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                let Some(previous) = attempt.previous().last() else {
+                    return attempt.error("redirect chain missing origin");
+                };
+                let target = attempt.url();
+                if target.scheme() != "https" {
+                    return attempt.error("refusing non-https redirect");
+                }
+                if store_same_origin(previous, target) {
+                    attempt.follow()
+                } else {
+                    attempt.error("refusing cross-host redirect")
+                }
+            }))
+            .build(),
+        StoreHttpRedirect::PublicCdn => builder
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many redirects");
+                }
+                let Some(previous) = attempt.previous().last() else {
+                    return attempt.error("redirect chain missing origin");
+                };
+                let target = attempt.url();
+                if target.scheme() != "https" {
+                    return attempt.error("refusing non-https redirect");
+                }
+                let same_origin = store_same_origin(previous, target);
+                let cdn_hop = previous
+                    .host_str()
+                    .is_some_and(store_public_cdn_host)
+                    && target.host_str().is_some_and(store_public_cdn_host);
+                if same_origin || cdn_hop {
+                    attempt.follow()
+                } else {
+                    attempt.error("refusing non-CDN redirect")
+                }
+            }))
+            .build(),
+        StoreHttpRedirect::Never => builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build(),
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkProxySettings {
     pub playback_enabled: bool,

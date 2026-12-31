@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Files and folders whose literals are drawn, shown in a banner, or returned as a status text.
 const UI_SCOPE: &[&str] = &[
     "app_ui/", "backends/", "custom_sources/", "d2d_renderer/", "native_player/bitperfect.rs",
-    "plugins/", "win_app/", "am_exclusive.rs", "audio_viz.rs", "binaural_dsp.rs", "comments.rs",
+    "plugins/", "win_app/", "am_exclusive.rs", "audio_viz.rs", "comments.rs",
     "compact_lyrics.rs", "custom_bg.rs", "desktop_lyrics.rs", "downloads.rs", "drm_fix.rs",
     "lib.rs", "listen_together.rs", "lyrics_view.rs", "perf_policy.rs", "playlist_export.rs",
     "popover.rs", "supporters.rs", "theme.rs", "updater.rs", "visualizers.rs", "whats_new.rs",

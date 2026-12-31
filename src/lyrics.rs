@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LyricSyllable {
     pub text: String,
@@ -6906,7 +6907,14 @@ async fn fetch_lyrics_with_pref_ex_inner(
     // Tier 1B: `AMPLibraryAgent` Command 5023 (`GetLyrics` -> `bag://musicSubscription/ttmlLyrics`)
     // Never pass non-Apple synthetic IDs (`local:*`, `ne:*`, `qq:*`, `sp:*`, `bili:*`, `webdav:*`, `subsonic:*`)
     // into `AMPLibraryAgent`; only pass numeric Apple catalog IDs or `i.*` Apple library IDs!
-    let allow_agent_tier = if cfg!(test) {
+    // Gate the legacy AMPLibraryAgent tier on the backend actually playing,
+    // not the selected source (seamless keep-playing may keep Native active
+    // while the user browses/switches to the Web source).
+    let pure_rust_web = crate::app_ui::get_active_playing_backend()
+        == crate::backends::PlaybackBackend::AppleMusicWeb;
+    let allow_agent_tier = if pure_rust_web {
+        false
+    } else if cfg!(test) {
         #[cfg(test)]
         {
             active_test_online_lyrics_mock().is_none()

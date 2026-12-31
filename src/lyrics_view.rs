@@ -2196,12 +2196,7 @@ impl LyricsViewState {
     /// Current audio/DSP acoustic latency in seconds used for playhead calibration and seek margin.
     #[inline]
     pub fn current_acoustic_latency_sec(&self) -> f64 {
-        let bin_lat = crate::binaural_dsp::fast_binaural_latency_sec();
-        if bin_lat > 0.0 {
-            bin_lat
-        } else {
-            0.010
-        }
+        0.010
     }
 
     /// Returns `true` if the most recently drawn Lyrics frame rebaked the full-window aurora
@@ -2649,9 +2644,7 @@ impl LyricsViewState {
     #[inline]
     fn live_acoustic_latency_sec(raw_playhead_sec: f64) -> f64 {
         if raw_playhead_sec > 0.0 {
-            let bin_lat = crate::binaural_dsp::fast_binaural_latency_sec();
-            let base = if bin_lat > 0.0 { bin_lat } else { 0.010 };
-            base + crate::plugins::audio_dsp::total_latency_sec()
+            0.010 + crate::plugins::audio_dsp::total_latency_sec()
         } else {
             0.0
         }
@@ -7909,7 +7902,7 @@ mod lyrics_ux_polish_tests {
             false,
             true,
         );
-        // Simulate Binaural DSP active 48ms latency right before pause
+        // Simulate an active 48ms acoustic latency right before pause
         view.last_playing_acoustic_lat = Some(0.048);
         assert_eq!(view.animator.anchor_idx(), 1);
         let word_t_before_pause = view.animator.line_states[1].max_word_t;

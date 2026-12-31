@@ -759,7 +759,7 @@ impl AppUi {
         );
         y += 48.0;
 
-        if self.settings.playback_backend.is_apple_music() && self.settings.user_token.is_empty() {
+        if self.settings.playback_backend.is_apple_music() && !self.has_am_user_token() {
             self.alpha_index.visible = false;
             return self.draw_connect_account_prompt(r, x0, y, w);
         }

@@ -1,5 +1,6 @@
 use aes::cipher::{BlockDecrypt, KeyInit};
 use aes::Aes128;
+use zeroize::Zeroize;
 
 pub const FAIRPLAY_KEY_SIZE: usize = 16;
 pub const FAIRPLAY_IV_SIZE: usize = 16;
@@ -8,10 +9,26 @@ pub const MIN_ENCRYPTED_SAMPLE_LEN: usize = 16;
 
 /// FairPlay content key + fixed IV. Decryption is AES-128-CBC over the
 /// 16-byte-aligned prefix; the tail is preserved and no padding is removed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct FairPlayKey {
     key: [u8; FAIRPLAY_KEY_SIZE],
     iv: [u8; FAIRPLAY_IV_SIZE],
+}
+
+impl std::fmt::Debug for FairPlayKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FairPlayKey")
+            .field("key", &"[REDACTED]")
+            .field("iv", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for FairPlayKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.iv.zeroize();
+    }
 }
 
 impl FairPlayKey {
@@ -103,7 +120,7 @@ where
         }
         checked += 1;
     }
-    true
+    checked > 0
 }
 
 #[cfg(test)]
@@ -176,6 +193,14 @@ mod tests {
         ));
         assert!(!plausible_batch(
             [&[0x40u8; 16][..]].into_iter(),
+            plausible_alac
+        ));
+        assert!(!plausible_batch(
+            [&[0u8; 4][..]].into_iter(),
+            plausible_alac
+        ));
+        assert!(!plausible_batch(
+            std::iter::empty::<&[u8]>(),
             plausible_alac
         ));
     }

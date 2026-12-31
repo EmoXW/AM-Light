@@ -43,6 +43,9 @@ pub enum AtmosMode {
 pub struct QualityAsk {
     pub level: QualityLevel,
     pub atmos: AtmosMode,
+    /// Apple Music Web only: select E-AC-3 and render it as binaural stereo.
+    #[serde(default)]
+    pub binaural: bool,
 }
 
 impl Default for QualityAsk {
@@ -50,6 +53,7 @@ impl Default for QualityAsk {
         Self {
             level: QualityLevel::HiRes,
             atmos: AtmosMode::Automatic,
+            binaural: false,
         }
     }
 }
@@ -70,7 +74,7 @@ impl QualityAsk {
             30 => AtmosMode::Off,
             _ => AtmosMode::Automatic,
         };
-        Self { level, atmos }
+        Self { level, atmos, binaural: false }
     }
 }
 

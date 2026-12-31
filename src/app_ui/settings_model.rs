@@ -757,6 +757,7 @@ pub fn should_disable_lyrics_cover_compression(
 pub struct AppSettings {
     pub storefront: String,
     pub storefront_customized: bool,
+    #[serde(default, skip_serializing)]
     pub user_token: String,
     pub token_cleared_by_user: bool,
     pub use_builtin_service: bool,
@@ -1173,6 +1174,15 @@ pub struct AppSettings {
     /// online lossless tracks): integer PCM straight to a WASAPI exclusive stream (default OFF).
     #[serde(default)]
     pub local_bitperfect_enabled: bool,
+    /// Apple Music Web only: decode Dolby Atmos E-AC-3 and render it.
+    #[serde(default)]
+    pub web_am_dolby_binaural: bool,
+    /// Apple Music Web Dolby output: direct 7.1.4 speaker PCM instead of binaural.
+    #[serde(default)]
+    pub web_am_dolby_speaker_mode: bool,
+    /// Apple Music Web Dolby output: raw E-AC-3 bitstream passthrough over HDMI.
+    #[serde(default)]
+    pub web_am_dolby_passthrough: bool,
     /// Enable system-wide global media hotkeys independent of Windows SMTC focus (default OFF).
     #[serde(default)]
     pub global_hotkeys_enabled: bool,
@@ -1539,6 +1549,9 @@ impl Default for AppSettings {
             am_exclusive_hardware_buffer_ms: default_am_exclusive_hardware_buffer_ms(),
             am_exclusive_allow_resampling: false,
             local_bitperfect_enabled: false,
+            web_am_dolby_binaural: false,
+            web_am_dolby_speaker_mode: false,
+            web_am_dolby_passthrough: false,
             global_hotkeys_enabled: false,
             global_hotkey_play_pause: default_global_hotkey_play_pause(),
             global_hotkey_next: default_global_hotkey_next(),
@@ -1994,8 +2007,16 @@ impl AppSettings {
 
     pub(in crate::app_ui) fn load_from_paths_raw(paths: &[PathBuf]) -> Option<Self> {
         let mut parsed_list: Vec<(std::time::SystemTime, Self)> = Vec::new();
+        let mut had_legacy_user_token = false;
         for p in paths {
             if let Ok(raw) = fs::read(p) {
+                if serde_json::from_slice::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|o| o.contains_key("user_token")))
+                    .unwrap_or(false)
+                {
+                    had_legacy_user_token = true;
+                }
                 let parsed = Self::parse_lenient(&raw);
                 if parsed.is_none() {
                     Self::keep_corrupt_copy(p, &raw);
@@ -2061,6 +2082,10 @@ impl AppSettings {
                     primary.qq_avatar_url = other.qq_avatar_url;
                 }
             }
+        }
+        if had_legacy_user_token {
+            // Rewrite without the removed secret field on the next load.
+            primary.save_to_paths(paths);
         }
         Some(primary)
     }

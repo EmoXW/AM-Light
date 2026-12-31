@@ -366,19 +366,34 @@ pub fn format_transport_intent_detail(ev: ExclusiveTransportEvent) -> String {
 /// Returns a concise, user-facing Chinese description for an `ammod::ipc::ErrorCategory`
 /// and optional failing `HRESULT`.
 pub fn localize_error_category(err: u16, hr: i32) -> String {
+    let hr_u = hr as u32;
+    let hr_specific = match hr_u {
+        0x8889_000A => Some("输出设备已被其他程序独占"),
+        0x8889_0008 => Some("输出设备不支持此采样率或音频格式的独占输出"),
+        0x8889_000E => Some("系统未允许独占此设备，请在声音设置 → 设备属性 → 其他设备属性 → 高级中启用独占控制"),
+        0x8889_0004 => Some("输出设备已断开或配置已更改"),
+        0x8889_0010 => Some("Windows 音频服务未运行"),
+        0x8889_0019 => Some("输出设备缓冲区时长不受支持"),
+        0x8889_000F => Some("无法创建音频输出端点"),
+        0x8007_0005 => Some("没有权限使用独占输出"),
+        _ => None,
+    };
     let base = match err {
         WIRE_ERR_NONE => {
+            if let Some(text) = hr_specific {
+                return text.to_string();
+            }
             if hr < 0 {
                 "独占输出失败"
             } else {
                 return String::new();
             }
         }
-        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占输出失败",
-        WIRE_ERR_MALFORMED_MESSAGE => "独占输出失败",
+        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占输出协议版本不匹配",
+        WIRE_ERR_MALFORMED_MESSAGE => "独占输出通信数据损坏",
         WIRE_ERR_ACCESS_DENIED => "没有权限使用独占输出",
-        WIRE_ERR_PIPE_UNAVAILABLE => "独占输出失败",
-        WIRE_ERR_BROKER_UNAVAILABLE => "独占输出失败",
+        WIRE_ERR_PIPE_UNAVAILABLE => "无法连接独占输出服务",
+        WIRE_ERR_BROKER_UNAVAILABLE => "独占输出服务不可用",
         WIRE_ERR_UI_VERSION_UNSUPPORTED => "当前 Apple Music 版本不支持独占输出",
         WIRE_ERR_HOOK_LOAD_FAILED => "独占输出组件无法加载，可能被安全软件阻止",
         WIRE_ERR_AGENT_NOT_FOUND => "等待 Apple Music 启动",
@@ -387,25 +402,25 @@ pub fn localize_error_category(err: u16, hr: i32) -> String {
         WIRE_ERR_ENDPOINT_UNAVAILABLE => "音频输出设备不可用",
         WIRE_ERR_DEVICE_CHANGED => "默认输出设备已更改",
         WIRE_ERR_DEVICE_INVALIDATED => "输出设备已断开",
-        WIRE_ERR_FORMAT_UNSUPPORTED => "输出设备不支持独占输出",
+        WIRE_ERR_FORMAT_UNSUPPORTED => "输出设备不支持此采样率或音频格式的独占输出",
         WIRE_ERR_EXCLUSIVE_NOT_ALLOWED => "系统未允许独占此设备，请在声音设置中启用",
         WIRE_ERR_DEVICE_IN_USE => "输出设备已被其他程序独占",
         WIRE_ERR_AUDIO_SERVICE_UNAVAILABLE => "Windows 音频服务未运行",
-        WIRE_ERR_BUFFER_SIZE_NOT_ALIGNED => "缓冲区时长不受支持",
-        WIRE_ERR_INITIALIZE_FAILED => "独占输出失败",
-        WIRE_ERR_TIMEOUT => "独占输出失败",
-        WIRE_ERR_INTERNAL => "独占输出失败",
+        WIRE_ERR_BUFFER_SIZE_NOT_ALIGNED => "输出设备缓冲区时长不受支持",
+        WIRE_ERR_INITIALIZE_FAILED => hr_specific.unwrap_or("独占输出初始化失败"),
+        WIRE_ERR_TIMEOUT => "独占输出响应超时",
+        WIRE_ERR_INTERNAL => "独占输出内部错误",
         WIRE_ERR_UNSUPPORTED_LOCAL_INT32 => "不支持此音频格式",
         WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE => {
             "设备不支持此采样率或位深，可开启“允许兼容转换”"
         }
-        WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE => "输出设备不支持独占输出",
+        WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE => "输出设备不支持当前采样率或格式的独占输出",
         WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT => "正在重试…",
-        _ => "独占输出失败",
+        _ => hr_specific.unwrap_or("独占输出失败"),
     };
 
-    if hr < 0 {
-        format!("{base} (0x{:08X})", hr as u32)
+    if hr < 0 && !matches!(err, WIRE_ERR_DEVICE_IN_USE | WIRE_ERR_EXCLUSIVE_NOT_ALLOWED | WIRE_ERR_FORMAT_UNSUPPORTED | WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE | WIRE_ERR_DEVICE_INVALIDATED | WIRE_ERR_AUDIO_SERVICE_UNAVAILABLE | WIRE_ERR_BUFFER_SIZE_NOT_ALIGNED | WIRE_ERR_ENDPOINT_UNAVAILABLE) {
+        format!("{base} [0x{:08X}]", hr_u)
     } else {
         base.to_string()
     }
@@ -3313,12 +3328,18 @@ mod tests {
 
         let in_use = localize_error_category(WIRE_ERR_DEVICE_IN_USE, 0x8889_000Au32 as i32);
         assert!(in_use.contains("已被其他程序独占"));
-        assert!(in_use.contains("(0x8889000A)"));
+        assert!(!in_use.contains("0x"), "known HRESULT should not expose a bare code: {in_use}");
 
         let not_allowed =
             localize_error_category(WIRE_ERR_EXCLUSIVE_NOT_ALLOWED, 0x8889_000Eu32 as i32);
         assert!(not_allowed.contains("声音设置"));
-        assert!(not_allowed.contains("(0x8889000E)"));
+        assert!(!not_allowed.contains("0x"));
+        let generic = localize_error_category(WIRE_ERR_INITIALIZE_FAILED, 0x8889_000Au32 as i32);
+        assert!(generic.contains("已被其他程序独占"));
+        let unknown = localize_error_category(WIRE_ERR_NONE, 0x8000_4005u32 as i32);
+        assert!(unknown.contains("独占输出失败"));
+        assert!(unknown.contains("0x80004005"));
+        assert_ne!(unknown, "0x80004005");
 
         let bp = localize_error_category(WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE, 0);
         assert!(bp.contains("允许兼容转换"));
@@ -3391,7 +3412,8 @@ mod tests {
         assert!(sm.on_agent_message(&fail));
         assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::WaitingForStream);
         assert_eq!(sm.snapshot().last_error_code, WIRE_ERR_DEVICE_IN_USE);
-        assert!(sm.snapshot().last_error_text.contains("0x8889000A"));
+        assert!(sm.snapshot().last_error_text.contains("已被其他程序独占"));
+        assert!(!sm.snapshot().last_error_text.contains("0x"));
 
         // Disable rotates intent token -> DisablePending, old tok1 Active is ignored!
         sm.apply_config(false, 20, false, tok2, false);

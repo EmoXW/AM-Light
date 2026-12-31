@@ -1278,7 +1278,7 @@ while True:
         <p><code>magic[8]="AMLKCLK1"</code>(0) · <code>version:u32=1</code>(8) · <code>flags:u32</code>(12) · <code>seq:u64</code>(16) · <code>qpc_freq:i64</code>(24) · <code>anchor_qpc:i64</code>(32) · <code>anchor_pos_us:i64</code>(40) · <code>duration_us:i64</code>(48) · <code>acoustic_latency_us:i64</code>(56) · <code>paused_frozen_latency_us:i64</code>(64) · <code>playback_rate_f64:f64</code>(72) · <code>track_generation:u64</code>(80) · <code>pid:u32</code>(88) · <code>_pad:u32</code>(92)。</p>
 
         <h3>实时音频 DSP（AutoEQ / CLAP 1.x）</h3>
-        <p>进程内 <code>48 kHz</code> 无锁 <code>RealtimeDspNode</code> 链已接入 <code>native_player</code> 与 <code>binaural_dsp</code> PCM 总线（最多 8 声道、8192 帧/块、256 容量 SPSC 参数队列），并自动将节点延迟汇总至 <code>ClockShm</code> 与歌词时钟。后端已支持标准 EqualizerAPO / AutoEQ（<code>Preamp</code> + <code>PK/PEQ/LSC/HSC/LS/HS/LP/HP</code>，最多 32 段）以及受信任开关与安全模式保护的 <code>.clap</code> 动态库加载器（独立 UI 导入入口仍在规划中）。</p>
+        <p>进程内 <code>48 kHz</code> 无锁 <code>RealtimeDspNode</code> 链已接入 <code>native_player</code> PCM 总线（最多 8 声道、8192 帧/块、256 容量 SPSC 参数队列），并自动将节点延迟汇总至 <code>ClockShm</code> 与歌词时钟。后端已支持标准 EqualizerAPO / AutoEQ（<code>Preamp</code> + <code>PK/PEQ/LSC/HSC/LS/HS/LP/HP</code>，最多 32 段）以及受信任开关与安全模式保护的 <code>.clap</code> 动态库加载器（独立 UI 导入入口仍在规划中）。</p>
       </section>
 
       <!-- 12. Debugging -->

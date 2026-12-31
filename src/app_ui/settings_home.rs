@@ -21,9 +21,12 @@ impl AppUi {
                         }
                     }
                     if let Some(ref sf) = self.official_account.storefront {
-                        parts.push(format!("{} 区", sf.to_uppercase()));
+                        let region = crate::am_native::storefront::region_from_storefront(sf);
+                        if !region.is_empty() {
+                            parts.push(format!("{} 区", region.to_uppercase()));
+                        }
                     }
-                    if !self.settings.user_token.trim().is_empty() {
+                    if self.has_am_user_token() {
                         parts.push(i18n::translate_ui_text("云端歌单已同步").into_owned());
                     } else if self.official_account.subscription_active {
                         parts.push(i18n::translate_ui_text("可播放无损").into_owned());
@@ -250,7 +253,7 @@ impl AppUi {
                     || self.official_account.signed_in
                     || self.agent_status.connected;
                 let s2 = self.official_account.signed_in;
-                let s3 = !self.settings.user_token.trim().is_empty();
+                let s3 = self.has_am_user_token();
                 let step1 = BackendOnboardingStep {
                     step_num: 1,
                     title: "准备",
@@ -279,7 +282,9 @@ impl AppUi {
                             .official_account
                             .storefront
                             .as_deref()
-                            .map(|s| format!(" ({})", s.to_uppercase()))
+                            .map(crate::am_native::storefront::region_from_storefront)
+                            .filter(|region| !region.is_empty())
+                            .map(|region| format!(" ({})", region.to_uppercase()))
                             .unwrap_or_default();
                         format!(
                             "{}{}",
@@ -360,7 +365,9 @@ impl AppUi {
             }
             PlaybackBackend::AppleMusicWeb => {
                 let account = self.native_am_login.current_account();
-                let signed_in = account.is_some();
+                let signed_in =
+                    account.is_some() || native_am_login::has_stored_native_account();
+                let token_ready = signed_in && !self.am_user_token().trim().is_empty();
                 let detail = account
                     .map(native_am_login::account_status_text)
                     .unwrap_or_else(|| i18n::translate_ui_text("尚未登录 Apple ID").into_owned());
@@ -400,11 +407,11 @@ impl AppUi {
                     step_num: 3,
                     title: "媒体令牌",
                     detail: if signed_in {
-                        i18n::translate_ui_text("登录后自动获取并缓存").into_owned()
+                        i18n::translate_ui_text("登录后自动获取（仅保存在内存）").into_owned()
                     } else {
                         i18n::translate_ui_text("用于无损/高解析度播放").into_owned()
                     },
-                    status: if signed_in {
+                    status: if token_ready {
                         OnboardingStepStatus::Completed
                     } else {
                         OnboardingStepStatus::Pending
@@ -415,11 +422,21 @@ impl AppUi {
                 BackendOnboardingPlan {
                     backend: be,
                     headline: "设置 Apple ID 原生登录",
-                    ready: signed_in,
-                    completed_steps: if signed_in { 3 } else { 0 },
+                    ready: token_ready,
+                    completed_steps: if token_ready {
+                        3
+                    } else if signed_in {
+                        2
+                    } else {
+                        0
+                    },
                     steps: [step1, step2, step3],
-                    primary_cta_label: (!signed_in).then_some("登录 Apple ID"),
-                    primary_cta_action: (!signed_in).then_some(UiAction::StartWebAmLogin),
+                    primary_cta_label: (!token_ready).then_some(if signed_in {
+                        "重新登录"
+                    } else {
+                        "登录 Apple ID"
+                    }),
+                    primary_cta_action: (!token_ready).then_some(UiAction::StartWebAmLogin),
                     faqs: vec![
                         BackendFaqItem {
                             question: "点击登录后在哪里输入密码？",
@@ -431,7 +448,7 @@ impl AppUi {
                         },
                         BackendFaqItem {
                             question: "无损/高解析度何时可用？",
-                            answer: "认证与令牌链路已完成，播放器解析、FairPlay 与解码输出仍在继续接入。",
+                            answer: "认证、FairPlay 解密与播放链路均已完成，可直接播放无损和高解析度音频。",
                         },
                     ],
                 }

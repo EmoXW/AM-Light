@@ -22,7 +22,7 @@ pub mod bili_sponsorblock;
 #[cfg(all(feature = "full-app", target_os = "windows"))]
 pub mod bili_video;
 #[cfg(feature = "full-app")]
-pub mod binaural_dsp;
+pub mod dolby_binaural;
 #[cfg(feature = "full-app")]
 pub mod bplist;
 #[cfg(feature = "full-app")]
@@ -789,7 +789,6 @@ mod win_app {
     };
     use crate::theme::Theme;
     use crate::audio_viz::{self, WM_APP_AUDIO_WAKE};
-    use crate::binaural_dsp;
     use crate::d2d_renderer::D2DRenderer;
     use crate::desktop_lyrics::{DesktopLyricsCommand, WM_APP_DESKTOP_LYRICS_CMD};
     use crate::watchdog::{self, UiStage};
@@ -4246,7 +4245,7 @@ mod win_app {
             // CoInitializeSecurity succeeds with S_OK instead of RPC_E_TOO_LATE (0x80010119).
             let _ = am_agent::init_process_com_security();
             win_compat::set_process_dpi_awareness_compat();
-            binaural_dsp::restore_stale_routing_on_startup();
+            crate::dolby_binaural::restore_legacy_routing_on_startup();
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("AMLightNativeWindowClass");
 
@@ -4917,7 +4916,7 @@ mod win_app {
                 }
             });
             audio_viz::set_viz_subscribed(false);
-            binaural_dsp::shutdown_binaural_cleanly();
+            crate::dolby_binaural::shutdown_legacy_routing_cleanly();
             let _ = am_agent::disconnect_agent();
             crate::plugins::mark_clean_shutdown();
             crate::logger::info("exit", "AM Light clean shutdown complete");

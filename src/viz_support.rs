@@ -477,6 +477,65 @@ fn speaker_bit_stereo_weights(bit: u32) -> (f32, f32) {
     }
 }
 
+/// Encodes a stereo `[L, R]` frame into a single WASAPI output frame buffer using unaligned writes.
+#[inline]
+pub fn encode_stereo_frame_to_wasapi(
+    lr: [f32; 2],
+    fmt: &ParsedWasapiWaveFormat,
+    dst_frame: &mut [u8],
+) {
+    let ch = fmt.channels as usize;
+    let bps = fmt.bytes_per_sample;
+    if ch == 0 || dst_frame.len() < ch * bps {
+        return;
+    }
+    dst_frame.fill(0);
+    let cl = if lr[0].is_finite() { lr[0].clamp(-1.0, 1.0) } else { 0.0 };
+    let cr = if lr[1].is_finite() { lr[1].clamp(-1.0, 1.0) } else { 0.0 };
+    let out_l = if ch == 1 { 0.5 * (cl + cr) } else { cl };
+    unsafe {
+        let base = dst_frame.as_mut_ptr();
+        if fmt.is_float && bps == 4 {
+            std::ptr::write_unaligned(base as *mut f32, out_l);
+            if ch > 1 {
+                std::ptr::write_unaligned((base as *mut f32).add(1), cr);
+            }
+        } else if fmt.is_float && bps == 8 {
+            std::ptr::write_unaligned(base as *mut f64, out_l as f64);
+            if ch > 1 {
+                std::ptr::write_unaligned((base as *mut f64).add(1), cr as f64);
+            }
+        } else if !fmt.is_float && bps == 2 {
+            std::ptr::write_unaligned(base as *mut i16, (out_l * 32_767.0).round() as i16);
+            if ch > 1 {
+                std::ptr::write_unaligned((base as *mut i16).add(1), (cr * 32_767.0).round() as i16);
+            }
+        } else if !fmt.is_float && bps == 3 {
+            let write_i24 = |p: *mut u8, v: f32| {
+                let s = (v * 8_388_607.0).round() as i32;
+                *p = (s & 0xFF) as u8;
+                *p.add(1) = ((s >> 8) & 0xFF) as u8;
+                *p.add(2) = ((s >> 16) & 0xFF) as u8;
+            };
+            write_i24(base, out_l);
+            if ch > 1 {
+                write_i24(base.add(3), cr);
+            }
+        } else if !fmt.is_float && bps == 4 {
+            let mut sl = (out_l * 2_147_483_000.0) as i32;
+            let mut sr = (cr * 2_147_483_000.0) as i32;
+            if fmt.valid_bits_per_sample == 24 {
+                sl &= !0xFF;
+                sr &= !0xFF;
+            }
+            std::ptr::write_unaligned(base as *mut i32, sl);
+            if ch > 1 {
+                std::ptr::write_unaligned((base as *mut i32).add(1), sr);
+            }
+        }
+    }
+}
+
 /// Decodes a single interleaved WASAPI frame (`1..=N` channels, float32/64 or 16/24/24-in-32/32-bit PCM)
 /// into stereo `[L, R]`, honoring `fmt.channel_mask` in LSB-to-MSB speaker bit order for multichannel
 /// layouts while preserving bit-identical `[FL, FR]` on stereo streams or silent surround channels.

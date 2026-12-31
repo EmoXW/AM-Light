@@ -27,11 +27,12 @@ use super::session_store::{
     self, account_id_for, DeviceProfile, DeviceState, IdentityRecord, SessionRecord,
 };
 use super::store_auth::{
-    evaluate_subscription_status, is_media_token_usable, OsStoreEntropy, ReqwestStoreHttp,
-    StoreAuthClient, StoreDeviceCrypto, StoreEntropy, StoreExplicitProvisionRequest, StoreHttp,
-    StoreHttpRequest, StoreLoginOutcome, StoreLoginRequest, StoreLoginResult, StorePendingLogin,
-    StoreProvisionChallenge, StoreProvisionFinish, StoreProvisionFinishRequest, StoreProvisioner,
-    StoreProvisioningSession, StoreRequestSigner, StoreSessionState, DEFAULT_AGENT,
+    evaluate_subscription_status, is_media_token_fresh, OsStoreEntropy, ReqwestStoreHttp,
+    StoreAuthClient, StoreDeviceCrypto, StoreEntropy, StoreExplicitProvisionRequest, StoreHeaders,
+    StoreHttp, StoreHttpRequest, StoreHttpResponse, StoreLoginOutcome, StoreLoginRequest, StoreLoginResult,
+    StorePendingLogin, StoreProvisionChallenge, StoreProvisionFinish, StoreProvisionFinishRequest,
+    StoreProvisioner, StoreProvisioningSession, StoreRequestOptions, StoreRequestSigner,
+    StoreSessionState, DEFAULT_AGENT,
 };
 use super::storefront;
 use super::types::{BoxFuture, LoginResult, MediaToken, NativeAccount, NativeError};
@@ -45,6 +46,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const SAP_DEVICE_TYPE_ANDROID: u32 = 66;
 const STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PENDING_LOGIN_TTL_SECS: f64 = 15.0 * 60.0;
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -106,16 +108,61 @@ fn map_transport(error: NativeError, context: &str) -> NativeError {
     }
 }
 
-fn validate_https_url(raw: &str, label: &str) -> Result<(), NativeError> {
-    let parsed = url::Url::parse(raw.trim())
+fn is_allowed_apple_service_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host == "apple.com" || host.ends_with(".apple.com")
+}
+
+fn is_test_host(host: &str) -> bool {
+    #[cfg(test)]
+    {
+        let lowered = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        lowered.ends_with(".test") || lowered.ends_with(".example") || lowered == "localhost"
+    }
+    #[cfg(not(test))]
+    {
+        let _ = host;
+        false
+    }
+}
+
+fn validate_https_url_with_hosts(
+    raw: &str,
+    label: &str,
+    allow_mzstatic: bool,
+) -> Result<(), NativeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(NativeError::Protocol(format!("invalid {label} URL")));
+    }
+    let parsed = url::Url::parse(trimmed)
         .map_err(|_| NativeError::Protocol(format!("invalid {label} URL")))?;
     if !parsed.scheme().eq_ignore_ascii_case("https") {
         return Err(NativeError::Protocol(format!("unexpected {label} scheme")));
     }
-    if parsed.host_str().unwrap_or("").trim().is_empty() {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(NativeError::Protocol(format!("unexpected {label} credentials")));
+    }
+    let host = parsed.host_str().unwrap_or("").trim();
+    if host.is_empty() {
         return Err(NativeError::Protocol(format!("invalid {label} host")));
     }
+    let host_ok = is_allowed_apple_service_host(host)
+        || (allow_mzstatic
+            && (host.eq_ignore_ascii_case("mzstatic.com")
+                || host.to_ascii_lowercase().ends_with(".mzstatic.com")))
+        || is_test_host(host);
+    if !host_ok {
+        return Err(NativeError::Protocol(format!("unexpected {label} host")));
+    }
     Ok(())
+}
+
+fn validate_https_url(raw: &str, label: &str) -> Result<(), NativeError> {
+    validate_https_url_with_hosts(raw, label, true)
 }
 
 fn decode_plist_body(body: &[u8], label: &str) -> Result<PlistValue, NativeError> {
@@ -262,9 +309,29 @@ fn resolve_store_provision_identity(
 
 /// Shared mutable holder for the process-wide SAP session. Requests read the
 /// current session snapshot and produce a fresh signature per wire attempt.
+/// Sessions are keyed by storefront + user-agent so concurrent account/region
+/// requests never sign with the wrong SAP session.
 #[derive(Default)]
 struct DynamicSapSigner {
-    session: RwLock<Option<Arc<SapSession>>>,
+    sessions: RwLock<HashMap<String, Arc<SapSession>>>,
+}
+
+fn sap_base_storefront(storefront_name: &str) -> &str {
+    storefront_name
+        .trim()
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .trim()
+}
+
+fn sap_context_key(storefront_name: &str, user_agent: &str) -> String {
+    format!(
+        "{}
+{}",
+        sap_base_storefront(storefront_name),
+        user_agent.trim()
+    )
 }
 
 impl DynamicSapSigner {
@@ -272,39 +339,61 @@ impl DynamicSapSigner {
         Self::default()
     }
 
-    fn is_ready(&self) -> bool {
-        self.session
+    fn is_ready_for(&self, context: &str) -> bool {
+        self.sessions
             .read()
             .ok()
-            .and_then(|guard| guard.as_ref().cloned())
+            .and_then(|guard| guard.get(context).cloned())
             .is_some_and(|session| session.ready())
     }
 
-    fn current(&self) -> Option<Arc<SapSession>> {
-        self.session
+    fn current_for(&self, context: &str) -> Option<Arc<SapSession>> {
+        self.sessions
             .read()
             .ok()
-            .and_then(|guard| guard.as_ref().cloned())
+            .and_then(|guard| guard.get(context).cloned())
             .filter(|session| session.ready())
     }
 
-    fn set(&self, session: SapSession) {
-        if let Ok(mut guard) = self.session.write() {
-            *guard = Some(Arc::new(session));
+    fn set(&self, context: String, session: SapSession) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.insert(context, Arc::new(session));
+        }
+    }
+
+    fn remove(&self, context: &str) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(context);
         }
     }
 }
 
 impl StoreRequestSigner for DynamicSapSigner {
-    fn sign(&self, body: &[u8]) -> Result<Vec<u8>, String> {
-        let session = self
-            .current()
-            .ok_or_else(|| "SAP session is not ready".to_owned())?;
-        session.sign(body).map_err(|error| error.to_string())
+    fn sign(&self, _body: &[u8]) -> Result<Vec<u8>, String> {
+        Err("SAP signing requires a storefront/user-agent context".to_string())
     }
 
     fn is_ready(&self) -> bool {
-        DynamicSapSigner::is_ready(self)
+        self.sessions
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.values().any(|session| session.ready()))
+    }
+
+    fn base64_sign_for(
+        &self,
+        storefront_name: &str,
+        user_agent: &str,
+        body: &[u8],
+    ) -> Result<String, String> {
+        let context = sap_context_key(storefront_name, user_agent);
+        let session = self
+            .current_for(&context)
+            .ok_or_else(|| "SAP session is not ready for this context".to_string())?;
+        session
+            .sign(body)
+            .map(|signature| STANDARD.encode(signature))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -511,6 +600,27 @@ impl StoreProvisioner for StoreProvisionerAdapter {
 // Runtime backend
 // ---------------------------------------------------------------------------
 
+struct RuntimeSapProvider {
+    inner: std::sync::Weak<RuntimeInner>,
+}
+
+impl super::store_auth::StoreSapContextProvider for RuntimeSapProvider {
+    fn ensure_context<'a>(
+        &'a self,
+        storefront_name: &'a str,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<(), NativeError>> {
+        Box::pin(async move {
+            let inner = self
+                .inner
+                .upgrade()
+                .ok_or(NativeError::Closed)?;
+            let runtime = RuntimeStoreAuth { inner };
+            runtime.ensure_sap(storefront_name, user_agent).await
+        })
+    }
+}
+
 struct RuntimeInner {
     state_dir: PathBuf,
     http: Arc<dyn StoreHttp>,
@@ -520,6 +630,18 @@ struct RuntimeInner {
     pending: Mutex<HashMap<String, StorePendingLogin>>,
     sap_flight: tokio::sync::Mutex<()>,
     token_flight: tokio::sync::Mutex<()>,
+    /// Serializes authenticated Store requests and session persistence so
+    /// concurrent dispatch/key refresh cannot overwrite each other's cookies.
+    store_request_flight: tokio::sync::Mutex<()>,
+    /// Incremented whenever the persisted login session changes so stale
+    /// background token/request flows cannot overwrite a newer login.
+    session_generation: std::sync::atomic::AtomicU64,
+    /// Serializes login cancel with login persistence.
+    login_state: Mutex<()>,
+    login_attempt_seq: std::sync::atomic::AtomicU64,
+    active_login_attempt: std::sync::atomic::AtomicU64,
+    login_cancel_epoch: std::sync::atomic::AtomicU64,
+    pending_attempts: Mutex<HashMap<String, (u64, u64)>>,
 }
 
 /// Stateful native Apple ID backend for one application data directory.
@@ -552,14 +674,19 @@ impl RuntimeStoreAuth {
         let device_crypto: Arc<dyn StoreDeviceCrypto> = Arc::new(StoreAdiCrypto);
         let provisioner: Arc<dyn StoreProvisioner> = Arc::new(StoreProvisionerAdapter);
         let entropy: Arc<dyn StoreEntropy> = Arc::new(OsStoreEntropy);
-        let client = StoreAuthClient::new(Arc::clone(&http))
-            .with_signer(signer_trait)
-            .with_device_crypto(device_crypto)
-            .with_provisioner(provisioner)
-            .with_entropy(entropy)
-            .with_request_timeout(STORE_REQUEST_TIMEOUT);
-        Ok(Self {
-            inner: Arc::new(RuntimeInner {
+        let inner = Arc::new_cyclic(|weak| {
+            let sap_provider: Arc<dyn super::store_auth::StoreSapContextProvider> =
+                Arc::new(RuntimeSapProvider {
+                    inner: weak.clone(),
+                });
+            let client = StoreAuthClient::new(Arc::clone(&http))
+                .with_signer(signer_trait)
+                .with_device_crypto(device_crypto)
+                .with_provisioner(provisioner)
+                .with_entropy(entropy)
+                .with_sap_provider(sap_provider)
+                .with_request_timeout(STORE_REQUEST_TIMEOUT);
+            RuntimeInner {
                 state_dir,
                 http,
                 client: Arc::new(client),
@@ -568,8 +695,16 @@ impl RuntimeStoreAuth {
                 pending: Mutex::new(HashMap::new()),
                 sap_flight: tokio::sync::Mutex::new(()),
                 token_flight: tokio::sync::Mutex::new(()),
-            }),
-        })
+                store_request_flight: tokio::sync::Mutex::new(()),
+                session_generation: std::sync::atomic::AtomicU64::new(0),
+                login_state: Mutex::new(()),
+                login_attempt_seq: std::sync::atomic::AtomicU64::new(0),
+                active_login_attempt: std::sync::atomic::AtomicU64::new(0),
+                login_cancel_epoch: std::sync::atomic::AtomicU64::new(0),
+                pending_attempts: Mutex::new(HashMap::new()),
+            }
+        });
+        Ok(Self { inner })
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -744,30 +879,103 @@ impl RuntimeStoreAuth {
         Ok((account_id, account_dir, state))
     }
 
+    /// Authenticated Store request that reloads the cached session, ensures
+    /// the SAP session, merges cookies, saves the updated session atomically
+    /// and returns the refreshed session snapshot alongside the response.
+    pub async fn authenticated_store_request(
+        &self,
+        selector: Option<&str>,
+        method: &str,
+        url: &str,
+        headers: &StoreHeaders,
+        body: &[u8],
+        options: &StoreRequestOptions,
+    ) -> Result<(String, PathBuf, StoreSessionState, StoreHttpResponse), NativeError> {
+        let _store_guard = self.inner.store_request_flight.lock().await;
+        let generation = self
+            .inner
+            .session_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (account_id, account_dir) = self.account_location(selector)?;
+        let mut state = self.load_state(&account_id, &account_dir)?;
+        validate_https_url_with_hosts(url, "Store 请求", false)?;
+        let (storefront_name, user_agent) =
+            self.inner.client.request_context_for_state(&state);
+        self.ensure_sap(&storefront_name, &user_agent).await?;
+        let response = self
+            .inner
+            .client
+            .request(&mut state, method, url, headers, body, options)
+            .await?;
+        if self
+            .inner
+            .session_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+        {
+            return Err(NativeError::SessionExpired);
+        }
+        session_store::save_session(&account_dir, &state.session)?;
+        let state_snapshot = state.clone();
+        lock_unpoison(&self.inner.sessions).insert(account_id.clone(), state);
+        Ok((account_id, account_dir, state_snapshot, response))
+    }
+
+    /// Plain HTTP fetch for public CDN resources (HLS playlists, media
+    /// segments, FPS certificate bundle) using the Store transport settings.
+    pub fn server_now_unix_secs(&self) -> i64 {
+        self.inner.client.server_now_unix_secs()
+    }
+
+    pub async fn fetch_public_http(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &StoreHeaders,
+        body: Vec<u8>,
+    ) -> Result<StoreHttpResponse, NativeError> {
+        validate_https_url_with_hosts(url, "媒体请求", true)?;
+        let request = StoreHttpRequest {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: headers.clone(),
+            body,
+            follow_redirects: true,
+            timeout: STORE_REQUEST_TIMEOUT,
+        };
+        self.inner
+            .http
+            .execute(request)
+            .await
+            .map_err(|error| map_transport(error, "media request"))
+    }
+
     /// Opens the SAP session once for this runtime using the bag URLs.
     pub async fn ensure_sap(
         &self,
         storefront_name: &str,
         user_agent: &str,
     ) -> Result<(), NativeError> {
-        if self.inner.signer.is_ready() {
-            return Ok(());
-        }
-        let _guard = self.inner.sap_flight.lock().await;
-        if self.inner.signer.is_ready() {
-            return Ok(());
-        }
-
-        let storefront_name = if storefront_name.trim().is_empty() {
+        let normalized_storefront = if storefront_name.trim().is_empty() {
             session_store::DEFAULT_STOREFRONT.to_owned()
         } else {
             storefront_name.trim().to_owned()
         };
-        let user_agent = if user_agent.trim().is_empty() {
+        let normalized_user_agent = if user_agent.trim().is_empty() {
             DEFAULT_AGENT.to_owned()
         } else {
             user_agent.trim().to_owned()
         };
+        let context = sap_context_key(&normalized_storefront, &normalized_user_agent);
+        if self.inner.signer.is_ready_for(&context) {
+            return Ok(());
+        }
+        let _guard = self.inner.sap_flight.lock().await;
+        if self.inner.signer.is_ready_for(&context) {
+            return Ok(());
+        }
+        let storefront_name = normalized_storefront;
+        let user_agent = normalized_user_agent;
         let client = &self.inner.client;
         let bag = client
             .load_bag_for(&storefront_name, &user_agent)
@@ -865,8 +1073,52 @@ impl RuntimeStoreAuth {
         session
             .finish(&setup_reply)
             .map_err(|error| NativeError::Protocol(format!("SAP setup failed: {error}")))?;
-        self.inner.signer.set(session);
+        self.inner.signer.set(context, session);
         Ok(())
+    }
+
+    fn begin_login_attempt(&self) -> (u64, u64) {
+        let _gate = lock_unpoison(&self.inner.login_state);
+        self.begin_login_attempt_locked()
+    }
+
+    fn begin_login_attempt_locked(&self) -> (u64, u64) {
+        let attempt_id = self
+            .inner
+            .login_attempt_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.inner
+            .active_login_attempt
+            .store(attempt_id, std::sync::atomic::Ordering::Release);
+        let cancel_epoch = self
+            .inner
+            .login_cancel_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        (attempt_id, cancel_epoch)
+    }
+
+    fn login_attempt_is_current(&self, attempt_id: u64, cancel_epoch: u64) -> bool {
+        attempt_id != 0
+            && self
+                .inner
+                .active_login_attempt
+                .load(std::sync::atomic::Ordering::Acquire)
+                == attempt_id
+            && self
+                .inner
+                .login_cancel_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == cancel_epoch
+    }
+
+    fn finish_login_attempt(&self, attempt_id: u64) {
+        let _ = self.inner.active_login_attempt.compare_exchange(
+            attempt_id,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
     }
 
     fn resolve_login_identity(
@@ -919,37 +1171,49 @@ impl RuntimeStoreAuth {
         session_store::save_identity(account_dir, &identity)?;
         state.save_session(account_dir)?;
 
-        let has_default = session_store::load_default_account(&self.inner.state_dir)?
-            .is_some_and(|selected| {
-                self.account_dir(&selected)
-                    .map(|dir| Self::has_session(&dir))
-                    .unwrap_or(false)
-            });
-        if !has_default {
-            let _ = session_store::save_default_account(
-                &self.inner.state_dir,
-                Some(&state.account_id),
-            );
-        }
+        // An explicit login becomes the active account (multi-account switch).
+        session_store::save_default_account(
+            &self.inner.state_dir,
+            Some(&state.account_id),
+        )?;
+        self.inner
+            .session_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         lock_unpoison(&self.inner.sessions).insert(state.account_id.clone(), state.clone());
         lock_unpoison(&self.inner.pending).remove(&state.account_id);
         Ok(())
     }
 
-    fn accept_login_result(
+    async fn accept_login_result(
         &self,
         result: StoreLoginResult,
         account_dir: &Path,
+        attempt_id: u64,
+        cancel_epoch: u64,
     ) -> Result<LoginResult, NativeError> {
         match result.outcome {
             StoreLoginOutcome::NeedsTwoFactor(pending) => {
+                let _gate = lock_unpoison(&self.inner.login_state);
+                if !self.login_attempt_is_current(attempt_id, cancel_epoch) {
+                    return Err(NativeError::Closed);
+                }
                 let login_id = pending.login_id.clone();
                 lock_unpoison(&self.inner.pending).insert(login_id.clone(), pending);
+                lock_unpoison(&self.inner.pending_attempts)
+                    .insert(login_id.clone(), (attempt_id, cancel_epoch));
                 Ok(LoginResult::needs_two_step(login_id))
             }
             StoreLoginOutcome::LoggedIn(state) => {
                 let account = state.native_account();
+                let _store_guard = self.inner.store_request_flight.lock().await;
+                let _gate = lock_unpoison(&self.inner.login_state);
+                if !self.login_attempt_is_current(attempt_id, cancel_epoch) {
+                    return Err(NativeError::Closed);
+                }
                 self.persist_logged_in_state(&state, account_dir, &state.username)?;
+                lock_unpoison(&self.inner.pending_attempts)
+                    .retain(|_, &mut (id, _)| id != attempt_id);
+                self.finish_login_attempt(attempt_id);
                 Ok(LoginResult::logged_in(account))
             }
         }
@@ -964,6 +1228,11 @@ impl RuntimeStoreAuth {
     ) -> Result<(), NativeError> {
         let (account_id, account_dir) = self.account_location(selector)?;
         let _guard = self.inner.token_flight.lock().await;
+        let _store_guard = self.inner.store_request_flight.lock().await;
+        let generation = self
+            .inner
+            .session_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let mut state = self.load_state(&account_id, &account_dir)?;
         let matches = state
             .session
@@ -976,9 +1245,113 @@ impl RuntimeStoreAuth {
         self.inner
             .client
             .clear_rejected_media_token(&mut state, rejected, Some(&account_dir))?;
-        session_store::save_session(&account_dir, &state.session)?;
-        lock_unpoison(&self.inner.sessions).insert(account_id, state);
+        if self
+            .inner
+            .session_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == generation
+        {
+            session_store::save_session(&account_dir, &state.session)?;
+            lock_unpoison(&self.inner.sessions).insert(account_id, state);
+        }
         Ok(())
+    }
+    fn begin_login_attempt_checked(
+        &self,
+        cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Option<(u64, u64)> {
+        let _gate = lock_unpoison(&self.inner.login_state);
+        if cancelled.is_some_and(|check| check()) {
+            return None;
+        }
+        Some(self.begin_login_attempt_locked())
+    }
+
+    fn start_login_internal<'a>(
+        &'a self,
+        apple_id: &'a str,
+        password: &'a str,
+        cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> BoxFuture<'a, Result<LoginResult, NativeError>> {
+        Box::pin(async move {
+            let username = apple_id.trim().to_owned();
+            if username.is_empty()
+                || password.is_empty()
+                || username
+                    .bytes()
+                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0 || byte == b':')
+                || password
+                    .bytes()
+                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+            {
+                return Err(NativeError::CredentialsUnusable);
+            }
+            let Some((attempt_id, cancel_epoch)) =
+                self.begin_login_attempt_checked(cancelled.as_deref())
+            else {
+                return Err(NativeError::Closed);
+            };
+            let attempt_result: Result<LoginResult, NativeError> = async {
+            let password = Zeroizing::new(password.to_owned());
+            let account_id = account_id_for(&username);
+            let account_dir = self.account_dir(&account_id)?;
+
+            let profile = if session_store::device_profile_path(&account_dir).is_file() {
+                Some(session_store::load_device_profile(&account_dir)?)
+            } else {
+                None
+            };
+            let identity =
+                Self::resolve_login_identity(&account_dir, &username, profile.as_ref())?;
+
+            {
+                let mut map = lock_unpoison(&self.inner.pending);
+                let now = unix_now_f64();
+                map.retain(|_, item| {
+                    item.created_at_unix <= 0.0
+                        || now - item.created_at_unix <= PENDING_LOGIN_TTL_SECS
+                });
+                map.remove(&account_id);
+                lock_unpoison(&self.inner.pending_attempts).remove(&account_id);
+            }
+
+            let storefront_name = profile
+                .as_ref()
+                .map(|item| item.effective_storefront().trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| session_store::DEFAULT_STOREFRONT.to_owned());
+            let user_agent = profile
+                .as_ref()
+                .map(|item| item.user_agent.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| identity::android_user_agent(&identity.android_id));
+            self.ensure_sap(&storefront_name, &user_agent).await?;
+            if !self.login_attempt_is_current(attempt_id, cancel_epoch) {
+                return Err(NativeError::Closed);
+            }
+
+            let mut request = StoreLoginRequest::new(username, password.as_str())
+                .with_device_identity(identity)
+                .with_account_dir(account_dir.clone())
+                .with_storefront(storefront_name.clone())
+                .with_user_agent(user_agent.clone());
+            if let Some(profile) = profile {
+                request = request.with_profile(profile);
+            }
+            let result = self
+                .inner
+                .client
+                .start_login(request)
+                .await
+                .map_err(|error| map_transport(error, "start login"))?;
+            self.accept_login_result(result, &account_dir, attempt_id, cancel_epoch).await
+            }
+            .await;
+            if attempt_result.is_err() {
+                self.finish_login_attempt(attempt_id);
+            }
+            attempt_result
+        })
     }
 }
 
@@ -994,9 +1367,9 @@ fn token_needs_fetch(session: &SessionRecord, now_unix: f64) -> bool {
     let _ = token;
     match session.media_user_token_acquired_at {
         Some(acquired_at) if acquired_at.is_finite() && acquired_at > 0.0 && acquired_at <= now_unix => {
-            !is_media_token_usable(acquired_at, now_unix)
+            !is_media_token_fresh(acquired_at, now_unix)
         }
-        _ => false,
+        _ => true,
     }
 }
 
@@ -1005,64 +1378,31 @@ impl NativeAuthBackend for RuntimeStoreAuth {
         Self::stored_accounts(&self.inner.state_dir)
     }
 
+    fn preferred_account(&self) -> Option<NativeAccount> {
+        let accounts = self.accounts();
+        let default_id = session_store::load_default_account(&self.inner.state_dir)
+            .ok()
+            .flatten();
+        default_id
+            .and_then(|id| accounts.iter().find(|account| account.id == id).cloned())
+            .or_else(|| accounts.into_iter().find(|account| !account.id.is_empty()))
+    }
+
     fn start_login<'a>(
         &'a self,
         apple_id: &'a str,
         password: &'a str,
     ) -> BoxFuture<'a, Result<LoginResult, NativeError>> {
-        Box::pin(async move {
-            let username = apple_id.trim().to_owned();
-            if username.is_empty()
-                || password.is_empty()
-                || username
-                    .bytes()
-                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0 || byte == b':')
-                || password
-                    .bytes()
-                    .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
-            {
-                return Err(NativeError::CredentialsUnusable);
-            }
-            let password = Zeroizing::new(password.to_owned());
-            let account_id = account_id_for(&username);
-            let account_dir = self.account_dir(&account_id)?;
+        self.start_login_internal(apple_id, password, None)
+    }
 
-            let profile = if session_store::device_profile_path(&account_dir).is_file() {
-                Some(session_store::load_device_profile(&account_dir)?)
-            } else {
-                None
-            };
-            let identity =
-                Self::resolve_login_identity(&account_dir, &username, profile.as_ref())?;
-
-            lock_unpoison(&self.inner.pending).remove(&account_id);
-
-            let storefront_name = profile
-                .as_ref()
-                .map(|item| item.effective_storefront().trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| session_store::DEFAULT_STOREFRONT.to_owned());
-            let user_agent = profile
-                .as_ref()
-                .map(|item| item.user_agent.trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| identity::android_user_agent(&identity.android_id));
-            self.ensure_sap(&storefront_name, &user_agent).await?;
-
-            let mut request = StoreLoginRequest::new(username, password.as_str())
-                .with_device_identity(identity)
-                .with_account_dir(account_dir.clone());
-            if let Some(profile) = profile {
-                request = request.with_profile(profile);
-            }
-            let result = self
-                .inner
-                .client
-                .start_login(request)
-                .await
-                .map_err(|error| map_transport(error, "start login"))?;
-            self.accept_login_result(result, &account_dir)
-        })
+    fn start_login_cancellable<'a>(
+        &'a self,
+        apple_id: &'a str,
+        password: &'a str,
+        cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'a, Result<LoginResult, NativeError>> {
+        self.start_login_internal(apple_id, password, Some(cancelled))
     }
 
     fn submit_two_factor<'a>(
@@ -1075,25 +1415,47 @@ impl NativeAuthBackend for RuntimeStoreAuth {
             if login_id.is_empty() {
                 return Err(NativeError::LoginSessionNotFound);
             }
-            let pending = lock_unpoison(&self.inner.pending)
-                .get(&login_id)
-                .cloned()
-                .ok_or(NativeError::LoginSessionNotFound)?;
+            let (pending, attempt_id, cancel_epoch) = {
+                let mut map = lock_unpoison(&self.inner.pending);
+                let now = unix_now_f64();
+                map.retain(|_, item| {
+                    item.created_at_unix <= 0.0
+                        || now - item.created_at_unix <= PENDING_LOGIN_TTL_SECS
+                });
+                let pending = map
+                    .get(&login_id)
+                    .cloned()
+                    .ok_or(NativeError::LoginSessionNotFound)?;
+                let attempt = lock_unpoison(&self.inner.pending_attempts)
+                    .get(&login_id)
+                    .copied();
+                let Some((attempt_id, cancel_epoch)) = attempt else {
+                    map.remove(&login_id);
+                    return Err(NativeError::LoginSessionNotFound);
+                };
+                (pending, attempt_id, cancel_epoch)
+            };
+            if !self.login_attempt_is_current(attempt_id, cancel_epoch) {
+                lock_unpoison(&self.inner.pending).remove(&login_id);
+                return Err(NativeError::Closed);
+            }
 
-            let storefront_name = pending
-                .profile
-                .as_ref()
-                .map(|item| item.effective_storefront().trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .or_else(|| {
-                    let trimmed = pending.storefront.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_owned())
-                    }
-                })
-                .unwrap_or_else(|| session_store::DEFAULT_STOREFRONT.to_owned());
+            let attempt_result: Result<LoginResult, NativeError> = async {
+            let storefront_name = {
+                let trimmed = pending.storefront.trim();
+                if !trimmed.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    pending
+                        .profile
+                        .as_ref()
+                        .map(|item| item.effective_storefront().trim().to_owned())
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| {
+                            session_store::DEFAULT_STOREFRONT.to_owned()
+                        })
+                }
+            };
             let user_agent = if !pending.user_agent.trim().is_empty() {
                 pending.user_agent.trim().to_owned()
             } else if let Some(identity) = pending.device_identity.as_ref() {
@@ -1102,6 +1464,9 @@ impl NativeAuthBackend for RuntimeStoreAuth {
                 DEFAULT_AGENT.to_owned()
             };
             self.ensure_sap(&storefront_name, &user_agent).await?;
+            if !self.login_attempt_is_current(attempt_id, cancel_epoch) {
+                return Err(NativeError::Closed);
+            }
 
             let result = match self.inner.client.submit_two_factor(&pending, code).await {
                 Ok(result) => result,
@@ -1124,21 +1489,65 @@ impl NativeAuthBackend for RuntimeStoreAuth {
                 .clone()
                 .or_else(|| self.account_dir(&pending.login_id).ok())
                 .ok_or(NativeError::LoginSessionNotFound)?;
-            self.accept_login_result(result, &account_dir)
+            self.accept_login_result(result, &account_dir, attempt_id, cancel_epoch).await
+            }
+            .await;
+            if let Err(error) = &attempt_result {
+                if matches!(
+                    error,
+                    NativeError::AuthenticationFailed(_)
+                        | NativeError::Unauthorized
+                        | NativeError::SessionExpired
+                        | NativeError::LoginSessionNotFound
+                        | NativeError::CredentialsUnusable
+                ) {
+                    self.finish_login_attempt(attempt_id);
+                    lock_unpoison(&self.inner.pending_attempts).remove(&login_id);
+                }
+            }
+            attempt_result
         })
     }
 
     fn cancel_login(&self, login_id: &str) -> bool {
         let trimmed = login_id.trim();
-        if trimmed.is_empty() {
-            return false;
+        let _gate = lock_unpoison(&self.inner.login_state);
+        let active = self
+            .inner
+            .active_login_attempt
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        self.inner
+            .login_cancel_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut removed = false;
+        {
+            let mut pending = lock_unpoison(&self.inner.pending);
+            let mut attempts = lock_unpoison(&self.inner.pending_attempts);
+            if trimmed.is_empty() {
+                if active != 0 {
+                    let ids: Vec<String> = attempts
+                        .iter()
+                        .filter(|(_, &(id, _))| id == active)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for id in ids {
+                        attempts.remove(&id);
+                        if pending.remove(&id).is_some() {
+                            removed = true;
+                        }
+                    }
+                }
+            } else {
+                removed |= pending.remove(trimmed).is_some();
+                attempts.remove(trimmed);
+                let by_user = account_id_for(trimmed);
+                if by_user != trimmed {
+                    removed |= pending.remove(&by_user).is_some();
+                    attempts.remove(&by_user);
+                }
+            }
         }
-        let removed = lock_unpoison(&self.inner.pending).remove(trimmed).is_some();
-        if removed {
-            return true;
-        }
-        let by_user = account_id_for(trimmed);
-        lock_unpoison(&self.inner.pending).remove(&by_user).is_some()
+        removed || active != 0
     }
 
     fn media_user_token<'a>(
@@ -1147,8 +1556,16 @@ impl NativeAuthBackend for RuntimeStoreAuth {
         force_refresh: bool,
     ) -> BoxFuture<'a, Result<MediaToken, NativeError>> {
         Box::pin(async move {
-            let (account_id, account_dir) = self.account_location(selector)?;
             let _guard = self.inner.token_flight.lock().await;
+            let (account_id, account_dir, generation) = {
+                let _store_guard = self.inner.store_request_flight.lock().await;
+                let generation = self
+                    .inner
+                    .session_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let (account_id, account_dir) = self.account_location(selector)?;
+                (account_id, account_dir, generation)
+            };
             let mut state = self.load_state(&account_id, &account_dir)?;
             let now = unix_now_f64();
             if force_refresh || token_needs_fetch(&state.session, now) {
@@ -1157,20 +1574,58 @@ impl NativeAuthBackend for RuntimeStoreAuth {
                         "账号缺少设备配置，请重新登录".to_owned(),
                     ));
                 }
-                let storefront_name = state.session.effective_storefront().to_owned();
-                let user_agent = state
-                    .profile
-                    .as_ref()
-                    .map(|profile| profile.user_agent.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| DEFAULT_AGENT.to_owned());
+                let (storefront_name, user_agent) =
+                    self.inner.client.request_context_for_state(&state);
                 self.ensure_sap(&storefront_name, &user_agent).await?;
             }
+            let cookies_before = state.session.cookies.clone();
             let token = self
                 .inner
                 .client
                 .ensure_media_user_token(&mut state, Some(&account_dir), force_refresh)
                 .await?;
+            let _store_guard = self.inner.store_request_flight.lock().await;
+            if self
+                .inner
+                .session_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+            {
+                return Err(NativeError::Closed);
+            }
+            // Preserve cookies/session fields written by concurrent Store
+            // requests while this token fetch was in flight.
+            let mut latest = session_store::load_session(&account_dir)?;
+            if latest.dsid != state.session.dsid
+                || latest.password_token != state.session.password_token
+            {
+                return Err(NativeError::Closed);
+            }
+            latest.media_user_token = state.session.media_user_token.clone();
+            latest.api_token = state.session.api_token.clone();
+            latest.api_token_expires_at = state.session.api_token_expires_at;
+            latest.media_user_token_acquired_at =
+                state.session.media_user_token_acquired_at;
+            // Start from the latest on-disk jar (which captures cookies saved by
+            // concurrent Store requests), then overlay only cookies actually
+            // changed/added by this token exchange so the token endpoint's fresh
+            // cookies are not reverted by an older copy of the jar.
+            let mut merged_cookies = latest.cookies.clone();
+            let before = cookies_before.cookies();
+            for cookie in state.session.cookies.cookies() {
+                let unchanged = before.iter().any(|old| {
+                    old.name == cookie.name
+                        && old.domain == cookie.domain
+                        && old.path == cookie.path
+                        && old.value == cookie.value
+                        && old.expires == cookie.expires
+                });
+                if !unchanged {
+                    merged_cookies.merge(std::iter::once(cookie.clone()));
+                }
+            }
+            latest.cookies = merged_cookies;
+            state.session = latest;
             session_store::save_session(&account_dir, &state.session)?;
             let media_token = state.media_token(&token);
             lock_unpoison(&self.inner.sessions).insert(account_id, state);
@@ -1180,21 +1635,38 @@ impl NativeAuthBackend for RuntimeStoreAuth {
 
     fn logout<'a>(&'a self, selector: &'a str) -> BoxFuture<'a, Result<(), NativeError>> {
         Box::pin(async move {
+            {
+                let _gate = lock_unpoison(&self.inner.login_state);
+                self.inner
+                    .active_login_attempt
+                    .store(0, std::sync::atomic::Ordering::Release);
+                self.inner
+                    .login_cancel_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            let _token_guard = self.inner.token_flight.lock().await;
+            let _store_guard = self.inner.store_request_flight.lock().await;
             let (account_id, account_dir) = self.account_location(Some(selector))?;
-            lock_unpoison(&self.inner.pending).remove(&account_id);
-            lock_unpoison(&self.inner.sessions).remove(&account_id);
-            session_store::remove_session_files(&account_dir)?;
-            let is_default = session_store::load_default_account(&self.inner.state_dir)?
+            let was_default = session_store::load_default_account(&self.inner.state_dir)
+                .ok()
+                .flatten()
                 .as_deref()
                 == Some(account_id.as_str());
-            if is_default {
-                let next = self.default_account_id()?;
+            lock_unpoison(&self.inner.pending).remove(&account_id);
+            lock_unpoison(&self.inner.pending_attempts).remove(&account_id);
+            lock_unpoison(&self.inner.sessions).remove(&account_id);
+            let remove_result = session_store::remove_session_files(&account_dir);
+            self.inner
+                .session_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if was_default {
+                let next = self.default_account_id().unwrap_or_default();
                 let _ = session_store::save_default_account(
                     &self.inner.state_dir,
                     next.as_deref(),
                 );
             }
-            Ok(())
+            remove_result
         })
     }
 }
@@ -1256,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn accounts_restore_token_cache_and_logout_keeps_device() {
+    fn accounts_ignore_persisted_amp_token_and_logout_keeps_device() {
         let dir = temp_state_dir();
         let runtime = RuntimeStoreAuth::with_http(&dir, Arc::new(NoNetworkHttp)).unwrap();
         let username = "user@example.com";
@@ -1294,14 +1766,10 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let token = runtime
-                .media_user_token(Some(&account_id), false)
-                .await
-                .unwrap();
-            assert_eq!(token.music_token.expose(), "cached-token");
-            assert_eq!(token.region, "us");
-            assert_eq!(token.account_id, account_id);
-            assert_eq!(token.account_name, username);
+            // Persisted AMP tokens are never restored; with the offline test
+            // transport the runtime must refresh instead of reusing disk data.
+            let result = runtime.media_user_token(Some(&account_id), false).await;
+            assert!(result.is_err(), "offline transport cannot refresh a token");
 
             runtime.logout(&account_id).await.unwrap();
             assert!(!session_store::session_path(&account_dir).exists());
@@ -1364,6 +1832,47 @@ mod tests {
             assert_eq!(error, NativeError::LoginSessionNotFound);
             assert!(!runtime.cancel_login("missing"));
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canceled_login_attempt_cannot_persist_session() {
+        let dir = temp_state_dir();
+        let runtime = RuntimeStoreAuth::with_http(&dir, Arc::new(NoNetworkHttp)).unwrap();
+        let username = "cancel@example.com";
+        let account_id = account_id_for(username);
+        let account_dir = runtime.account_dir(&account_id).unwrap();
+        let (attempt_id, cancel_epoch) = runtime.begin_login_attempt();
+        assert!(runtime.cancel_login(""));
+        let mut state = StoreSessionState::from_session(
+            SessionRecord::new("12345", "password-token"),
+            Some(sample_profile()),
+            username,
+        );
+        state.session.storefront = Some("143441-1,29".to_string());
+        let result = StoreLoginResult {
+            account: Some(state.native_account()),
+            outcome: StoreLoginOutcome::LoggedIn(Box::new(state)),
+            message: String::new(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let error = runtime
+                .accept_login_result(result, &account_dir, attempt_id, cancel_epoch)
+                .await
+                .unwrap_err();
+            assert_eq!(error, NativeError::Closed);
+        });
+        assert!(!session_store::session_path(&account_dir).exists());
+        assert!(!session_store::legacy_store_path(&account_dir).exists());
+        assert!(runtime.accounts().is_empty());
+        assert_eq!(
+            session_store::load_default_account(&dir).unwrap(),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

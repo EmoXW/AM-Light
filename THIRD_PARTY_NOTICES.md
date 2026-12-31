@@ -214,6 +214,17 @@ SOFTWARE.
 
 ---
 
+## 8. OpenJOC (`openjoc-api`, `openjoc-eac3`, `openjoc-emdf`, `openjoc-bitio`, `openjoc-joc`, `openjoc-oamd`, `openjoc-scene`, `openjoc-render`, `openjoc-sofa`, `openjoc-qmf`, `openjoc-hrtf-distribution`, `openjoc-hrtf-sadie-ii-d1-ku100`, `openjoc-hrtf-sadie-ii-d2-kemar`)
+
+- **Repository**: <https://github.com/chyinan/OpenJOC>
+- **License**: Apache License 2.0
+- **Usage**: Pure-Rust E-AC-3 / Enhanced AC-3 decoding, JOC/OAMD object reconstruction, 7.1.4 virtual-speaker binaural rendering, listener-orientation HRTF updates, and OAMD object positions for the Apple Music Web Dolby Atmos binaural path (`src/dolby_binaural.rs`). No AGPL/Go code from `amcore-hiro-go/eac3` is included.
+- **Built-in HRTF resources**: SADIE II Database, D1 / Neumann KU100 and D2 / KEMAR, University of York Audio Lab, DOI <https://doi.org/10.5281/zenodo.10886409>; distributed through OpenJOC under Apache License 2.0. Retains the University of York / SADIE II attribution.
+- **Transitive dependencies**: `hdf5-pure` (MIT OR Apache-2.0), `rustfft`, `primal-check`, `strength_reduce`, `transpose` (MIT OR Apache-2.0), `byteorder` (Unlicense OR MIT).
+- **License text**: <https://www.apache.org/licenses/LICENSE-2.0>
+
+---
+
 ## Clean-Room Statement
 
 AM Light's Spotify and QQ Music backends are independent clean-room pure-Rust implementations built solely against observed public platform HTTP/wire protocols. No source code, scripts, parsers, or binary assets from any copyleft (GPL/AGPL/LGPL) or proprietary project are incorporated into AM Light.

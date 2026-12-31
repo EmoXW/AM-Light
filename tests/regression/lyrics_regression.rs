@@ -4,7 +4,6 @@ use am_light_lib::am_agent::{format_audio_traits_badge, parse_track_from_am_json
 use am_light_lib::am_api::{convert_to_musics_uri, extract_best_dev_token, normalize_user_token};
 use am_light_lib::app_ui::{AppSettings, AppUi, FpsCap};
 use am_light_lib::audio_viz::{build_blackman_harris_window, compute_fft_dbfs, compute_spectrum_32, estimate_cutoff_from_bins, parse_enhanced_hls_variants, parse_enhanced_hls_variants_with_endpoint, ForensicAccumulator};
-use am_light_lib::binaural_dsp::{BinauralConfig, BinauralEngine};
 use am_light_lib::bplist::{decode_bplist_hex, empty_dict_hex, encode_bplist_hex, PlistValue};
 use am_light_lib::downloads::{decode_file_url_to_path, parse_movpkg_boot_xml};
 use am_light_lib::lyrics::{parse_lrc_lyrics, parse_timestamp_str, parse_ttml_lyrics, parse_yrc_lyrics, LyricsAnimator, Spring1D};
@@ -124,19 +123,7 @@ fn test_regressions_presets_specs_blur_aurora_sliders_and_restraint() {
     use am_light_lib::lyrics::LyricsSourcePref;
     use am_light_lib::theme::RectF;
 
-    // 1. Regression: All 4 Binaural presets (including "intimate_vocal") must roundtrip cleanly
-    for preset in [
-        "apple_spatial",
-        "studio_nearfield",
-        "concert_hall",
-        "intimate_vocal",
-    ] {
-        let cfg = BinauralConfig::from_preset(preset, true, String::new(), String::new());
-        assert_eq!(
-            cfg.preset, preset,
-            "preset {preset} must not fall back to default"
-        );
-    }
+    // 1. Regression: old preset binaural UI is gone; Dolby binaural is a single Web switch.
 
     // 2. Regression: the Dolby Atmos row is only offered while a value other than 自动 is stored
     let app_ui_src = read_module_sources_concat("app_ui");

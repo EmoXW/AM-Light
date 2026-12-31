@@ -1035,10 +1035,10 @@ impl AppUi {
             });
             return;
         }
-        // Web Apple Music (Edge MusicKit JS)
+        // Web Apple Music is now played by the pure-Rust Store engine; no Edge/MusicKit window.
         if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
             let sf = self.settings.storefront.clone();
-            let hide_w = self.settings.web_am_hide_window;
+            let settings_utok = self.am_user_token_opt();
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             self.note_container_start();
@@ -1046,57 +1046,77 @@ impl AppUi {
             self.activate_playing_backend(PlaybackBackend::AppleMusicWeb);
             if shuffle {
                 self.apply_shuffle_mode(true);
-            } else if self.shuffle_on {
-                web_am_player::set_desired_shuffle(true);
             }
+            let effective_shuffle = shuffle || self.shuffle_on;
+            let transition_gen = native_player::begin_track_transition_gen();
             self.begin_optimistic_playback_loading(None, Some(id.clone()));
             self.rt.spawn(async move {
-                let res = tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
+                let tracks_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
                     async {
-                        // Opening the player can take seconds, and several starts may wait for it.
-                        web_am_player::ensure_started(&sf, !hide_w).await?;
-                        if !ticket.is_newest() {
-                            return Ok(None);
-                        }
-                        let started = if kind == "songs" {
-                            let tr = AgentTrackInput {
-                                id: id.clone(),
-                                catalog_id: Some(id.clone()),
-                                kind: Some("songs".to_string()),
-                                ..Default::default()
-                            };
-                            web_am_player::play_tracks(vec![tr], 0, &sf, hide_w).await
-                        } else {
-                            web_am_player::play_container(&kind, &id, &sf, hide_w).await
+                        let utok = match super::super::native_am_login::active_store_media_token().await {
+                            Some(token) => Some(token),
+                            None => settings_utok,
                         };
-                        started.map(Some)
+                        am_agent::fetch_container_tracks_by_api(kind, id, utok, Some(sf)).await
                     },
                 )
                 .await;
-                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
-                    let _ = web_am_player::control("pause", None).await;
+                let tracks_res = match tracks_res {
+                    Ok(r) => r,
+                    Err(_) => Err("获取歌单曲目超时".to_string()),
+                };
+                if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb
+                    || !ticket.is_newest()
+                {
+                    fail_native_start(transition_gen).await;
                     return;
                 }
-                match res {
-                    Ok(Ok(st)) => {
-                        if let Some(mut st) = st.filter(|_| ticket.is_newest()) {
-                            if ticket.is_paused() {
-                                st = web_am_player::control("pause", None).await.unwrap_or(st);
+                match tracks_res {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        let start_idx = if effective_shuffle && tracks.len() > 1 {
+                            random_start_index(tracks.len())
+                        } else {
+                            0
+                        };
+                        match start_fetched_list("web-am", tracks, start_idx, transition_gen).await {
+                            Ok(Ok(st)) => {
+                                if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
+                                    let _ = tokio::task::spawn_blocking(|| {
+                                        let _ = native_player::stop_and_clear_timed(
+                                            std::time::Duration::from_millis(400),
+                                        );
+                                    })
+                                    .await;
+                                    return;
+                                }
+                                if ticket.is_newest() {
+                                    let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                                }
                             }
-                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                            Ok(Err(e)) => {
+                                if !native_player::is_download_cancelled_err(&e) {
+                                    fail_native_start(transition_gen).await;
+                                    let _ = tx.send(ticket.failed(e, false));
+                                }
+                            }
+                            Err(_) => {
+                                fail_native_start(transition_gen).await;
+                                crate::logger::error(
+                                    "playback",
+                                    "Web AM native container playback start timed out",
+                                );
+                                let _ = tx.send(ticket.failed("播放超时，请重试", false));
+                            }
                         }
                     }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(ticket.failed(e, false));
+                    Ok(_) => {
+                        fail_native_start(transition_gen).await;
+                        let _ = tx.send(ticket.failed("没有可播放的歌曲", false));
                     }
-                    Err(_) => {
-                        crate::logger::error(
-                            "playback",
-                            "Web AM container playback start timed out after 25s",
-                        );
-                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
+                    Err(e) => {
+                        fail_native_start(transition_gen).await;
+                        let _ = tx.send(ticket.failed(e, false));
                     }
                 }
                 Self::post_ui_wake(hwnd);
@@ -1136,7 +1156,7 @@ impl AppUi {
             });
             return;
         }
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         if shuffle {
@@ -1432,7 +1452,7 @@ impl AppUi {
             }
         }
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let ne_cookie = self.settings.netease_cookie.clone();
         let qq_cookie = self.settings.qq_cookie.clone();
         let kg_cookie = self.settings.kugou_cookie.clone();
@@ -1581,7 +1601,7 @@ impl AppUi {
             self.settings.playback_backend
         };
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let ne_ck = non_empty_opt(&self.settings.netease_cookie);
         let qq_ck = non_empty_opt(&self.settings.qq_cookie);
         let kg_ck = non_empty_opt(&self.settings.kugou_cookie);
@@ -1890,6 +1910,7 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn handle_action_start_playlist_transfer(&mut self) {
+        let has_am_token = self.has_am_user_token();
         let Some(ref mut tm) = self.transfer_modal else {
             return;
         };
@@ -1902,7 +1923,7 @@ impl AppUi {
             target == PlaybackBackend::NetEase && tm.fallback_download_to_netease_cloud;
         if target.is_apple_music()
             && !fallback_upload
-            && self.settings.user_token.trim().is_empty()
+            && !has_am_token
         {
             tm.error_msg = Some("请先在设置中配置个人资料库授权".to_string());
             return;
@@ -1939,7 +1960,7 @@ impl AppUi {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_bg = std::sync::Arc::clone(&cancel);
         let sf = std::sync::Arc::new(self.settings.storefront.clone());
-        let utok = std::sync::Arc::new(non_empty_opt(&self.settings.user_token));
+        let utok = std::sync::Arc::new(self.am_user_token_opt());
         let ne_ck = std::sync::Arc::new(self.settings.netease_cookie.clone());
         let ne_q = self.settings.netease_quality;
         let qq_ck = std::sync::Arc::new(non_empty_opt(&self.settings.qq_cookie));

@@ -568,8 +568,8 @@ impl AppUi {
                 }
                 am_agent::set_saved_volume(v);
                 native_player::set_saved_volume(v);
-                web_am_player::set_saved_volume(v);
                 spotify_player::set_saved_volume(v);
+                crate::web_am_player::set_saved_volume(v);
                 let dragging_vol = matches!(
                     self.active_drag,
                     Some(
@@ -614,14 +614,6 @@ impl AppUi {
             }
             UiAction::ScrubAlphaIndex(strip_rect) => {
                 self.apply_alpha_index_scrub(strip_rect, self.mouse_pos.1);
-            }
-            UiAction::ScrubBinauralWidth(bar) => {
-                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                self.execute_action(UiAction::AdjustBinauralWidth(0.60 + t * 1.00));
-            }
-            UiAction::ScrubBinauralRoom(bar) => {
-                let t = ((self.mouse_pos.0 - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0);
-                self.execute_action(UiAction::AdjustBinauralRoom(t * 0.80));
             }
             UiAction::ToggleShuffleMode => {
                 self.apply_shuffle_mode(!self.shuffle_on);
@@ -1344,67 +1336,6 @@ impl AppUi {
             }
             UiAction::NativeAmLogout => {
                 self.native_am_logout();
-            }
-            UiAction::ToggleWebAmWindow => {
-                let next_vis = !self.web_am_status.window_visible;
-                self.settings.web_am_hide_window = !next_vis;
-                self.save_settings();
-                let running = self.web_am_status.running || web_am_player::is_active();
-                if !running {
-                    let tx = self.tx.clone();
-                    let hwnd = self.wake_hwnd;
-                    self.rt.spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            web_am_player::set_window_visible(next_vis);
-                        })
-                        .await;
-                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        Self::post_ui_wake(hwnd);
-                    });
-                } else {
-                    let tx = self.tx.clone();
-                    let hwnd = self.wake_hwnd;
-                    self.rt.spawn(async move {
-                        match web_am_player::set_window_visible_async(next_vis).await {
-                            Ok(()) => {
-                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                                let _ = tx.send(AsyncMsg::BannerError(e));
-                            }
-                        }
-                        Self::post_ui_wake(hwnd);
-                    });
-                }
-            }
-            UiAction::SyncWebAmToken => {
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                self.rt.spawn(async move {
-                    let _ = web_am_player::poll_playback_state().await;
-                    let st = web_am_player::get_status();
-                    let notice = if st.authorized {
-                        "已同步登录状态"
-                    } else {
-                        "未获取到登录状态，请在网页窗口中登录后重试"
-                    };
-                    let _ = tx.send(AsyncMsg::WebAmStatusUpdated(st));
-                    let _ = tx.send(AsyncMsg::BannerNotice(notice.to_string()));
-                    Self::post_ui_wake(hwnd);
-                });
-            }
-            UiAction::ShutdownWebAm => {
-                let tx = self.tx.clone();
-                let hwnd = self.wake_hwnd;
-                self.rt.spawn(async move {
-                    web_am_player::shutdown_async().await;
-                    let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                    let _ = tx.send(AsyncMsg::BannerNotice(
-                        "已停止 Apple Music 网页版".to_string(),
-                    ));
-                    Self::post_ui_wake(hwnd);
-                });
             }
             UiAction::StartSpotifyLogin => {
                 let tx = self.tx.clone();
@@ -2576,11 +2507,18 @@ impl AppUi {
                 self.search_focused = false;
             }
             UiAction::PasteUserToken => {
+                if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+                    let _ = self.apply_pasted_user_token("");
+                    return;
+                }
                 if let Some(clip) = read_clipboard_unicode_text() {
-                    if !am_api::could_be_media_user_token(&clip)
-                        || !self.apply_pasted_user_token(&clip)
-                    {
-                        self.set_banner("剪贴板中没有有效的 Media-User-Token".to_string(), true);
+                    if !am_api::could_be_media_user_token(&clip) {
+                        self.set_banner(
+                            "剪贴板中没有有效的 Media-User-Token".to_string(),
+                            true,
+                        );
+                    } else {
+                        let _ = self.apply_pasted_user_token(&clip);
                     }
                 } else {
                     self.set_banner("剪贴板为空".to_string(), true);
@@ -2591,7 +2529,11 @@ impl AppUi {
                 open_external_browser(&url);
             }
             UiAction::VerifyUserToken => {
-                let utok = non_empty_opt(&self.settings.user_token);
+                if self.settings.playback_backend == PlaybackBackend::AppleMusicWeb {
+                    self.set_banner("网页模式请通过 Apple ID 原生登录授权".to_string(), true);
+                    return;
+                }
+                let utok = self.am_user_token_opt();
                 let sf = Some(self.settings.storefront.clone());
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
@@ -2608,27 +2550,20 @@ impl AppUi {
                 });
             }
             UiAction::ClearUserToken => {
+                if self.settings.playback_backend == PlaybackBackend::AppleMusicNative
+                    && runtime_ctx::native_media_token().is_some()
+                {
+                    // The token box only manages the legacy pasted token; an
+                    // active Apple ID native token is cleared by signing out
+                    // through the account flow, not from this control.
+                    return;
+                }
+                crate::am_native::store_playback::clear_resolved_cache();
                 self.settings.user_token.clear();
                 self.settings.token_cleared_by_user = true;
-                web_am_player::set_seed_user_token("");
                 self.save_settings();
-                self.playlist_cache
-                    .clear_sidebar_for(PlaybackBackend::AppleMusicNative);
-                self.playlist_cache.details.retain(|_, d| {
-                    !is_sidebar_playlist_kind_for_backend(
-                        &d.kind,
-                        PlaybackBackend::AppleMusicNative,
-                    )
-                });
-                self.save_playlist_cache_async();
-                if self.settings.playback_backend.is_apple_music() {
-                    self.bump_sidebar_epoch();
-                    self.sidebar_playlists.clear();
-                    self.lib_cards.clear();
-                    self.lib_songs.clear();
-                    self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
-                    self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
-                }
+                self.clear_am_account_caches();
+                self.refresh_native_am_pages();
                 self.auth_result = None;
                 self.set_banner("已清除授权".to_string(), false);
             }
@@ -2716,40 +2651,17 @@ impl AppUi {
             UiAction::ToggleAmExclusiveMode => {
                 let next_on = !self.settings.am_exclusive_enabled;
                 self.settings.am_exclusive_enabled = next_on;
-                let mut disabled_binaural = false;
-                if next_on && (self.binaural.active || self.binaural.config.enabled) {
-                    let mut cfg = self.binaural.config.clone();
-                    cfg.enabled = false;
-                    self.apply_binaural_async(cfg);
-                    disabled_binaural = true;
-                }
                 self.sync_am_exclusive_config();
                 if self.wake_hwnd != 0 {
                     self.save_settings();
-                }
-                if next_on && disabled_binaural {
-                    self.set_banner(
-                        "已开启 WASAPI 独占输出，双耳空间渲染已关闭".to_string(),
-                        false,
-                    );
                 }
             }
             UiAction::ToggleLocalBitPerfect => {
                 let next_on = !self.settings.local_bitperfect_enabled;
                 self.settings.local_bitperfect_enabled = next_on;
                 crate::native_player::set_bitperfect_enabled(next_on);
-                let mut disabled_binaural = false;
-                if next_on && (self.binaural.active || self.binaural.config.enabled) {
-                    let mut cfg = self.binaural.config.clone();
-                    cfg.enabled = false;
-                    self.apply_binaural_async(cfg);
-                    disabled_binaural = true;
-                }
                 if self.wake_hwnd != 0 {
                     self.save_settings();
-                }
-                if disabled_binaural {
-                    self.set_banner("已开启无损直通，双耳空间渲染已关闭".to_string(), false);
                 }
             }
             UiAction::SetAmExclusiveHardwareBufferMs(ms) => {
@@ -2787,23 +2699,12 @@ impl AppUi {
                 let hwnd = self.wake_hwnd;
                 self.rt.spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        let bst = binaural_dsp::get_binaural_status();
-                        if bst.active && dev_id.trim() != bst.config.capture_bus_id {
-                            let mut cfg = bst.config;
-                            cfg.target_device_id = dev_id;
-                            let _ = binaural_dsp::apply_binaural_config(cfg)?;
+                        if own_output {
+                            // The app's own player follows the preference set above; the
+                            // system default device is not touched.
                             audio_viz::list_output_devices()
                         } else {
-                            if bst.active {
-                                binaural_dsp::shutdown_binaural_cleanly();
-                            }
-                            if own_output {
-                                // The app's own player follows the preference set above; the
-                                // system default device is not touched.
-                                audio_viz::list_output_devices()
-                            } else {
-                                audio_viz::set_output_device(&dev_id)
-                            }
+                            audio_viz::set_output_device(&dev_id)
                         }
                     })
                     .await;
@@ -2852,14 +2753,8 @@ impl AppUi {
                 let tx = self.tx.clone();
                 let hwnd = self.wake_hwnd;
                 self.rt.spawn(async move {
-                    let res = tokio::task::spawn_blocking(|| {
-                        let bst = binaural_dsp::get_binaural_status();
-                        if bst.active {
-                            binaural_dsp::shutdown_binaural_cleanly();
-                        }
-                        audio_viz::apply_follow_system_default_output()
-                    })
-                    .await;
+                    let res = tokio::task::spawn_blocking(audio_viz::apply_follow_system_default_output)
+                        .await;
                     match res {
                         Ok(Ok(devs)) => {
                             let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
@@ -6461,80 +6356,40 @@ impl AppUi {
                 self.settings.set_surface_style(next);
                 self.save_settings();
             }
-            UiAction::ToggleBinauralEnabled => {
-                let target_on = !self.binaural.active;
-                let mut disabled_am_exclusive = false;
-                let mut disabled_bitperfect = false;
-                if target_on && self.settings.am_exclusive_enabled {
-                    self.settings.am_exclusive_enabled = false;
-                    self.sync_am_exclusive_config();
-                    disabled_am_exclusive = true;
+            UiAction::ToggleWebAmDolbyBinaural => {
+                let next = !self.settings.web_am_dolby_binaural;
+                self.settings.web_am_dolby_binaural = next;
+                runtime_ctx::set_dolby_binaural_enabled(next);
+                runtime_ctx::sync_dolby_output_mode(&self.settings);
+                crate::native_player::clear_dolby_status_now();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
                 }
-                if target_on && self.settings.local_bitperfect_enabled {
-                    self.settings.local_bitperfect_enabled = false;
-                    crate::native_player::set_bitperfect_enabled(false);
-                    disabled_bitperfect = true;
-                }
-                if disabled_am_exclusive || disabled_bitperfect {
-                    if self.wake_hwnd != 0 {
-                        self.save_settings();
-                    }
-                    let msg = match (disabled_am_exclusive, disabled_bitperfect) {
-                        (true, true) => {
-                            "已开启双耳空间渲染，WASAPI 独占输出和无损直通已关闭"
-                        }
-                        (true, false) => "已开启双耳空间渲染，WASAPI 独占输出已关闭",
-                        (false, true) => "已开启双耳空间渲染，无损直通已关闭",
-                        (false, false) => unreachable!(),
-                    };
-                    self.set_banner(msg.to_string(), false);
-                }
-
-                let def_id = self
-                    .devices
-                    .iter()
-                    .find(|d| d.is_default)
-                    .map(|d| d.id.clone())
-                    .unwrap_or_default();
-                let mut cfg = if self.binaural.config.preset.is_empty() {
-                    BinauralConfig::from_preset("apple_spatial", target_on, def_id, String::new())
+                if next && self.settings.playback_backend != PlaybackBackend::AppleMusicWeb {
+                    self.set_banner(
+                        "杜比全景声仅适用于 Apple Music 网页/内置".to_string(),
+                        false,
+                    );
+                } else if next {
+                    self.set_banner("杜比全景声已开启，下一首起生效".to_string(), false);
                 } else {
-                    self.binaural.config.clone()
-                };
-                cfg.enabled = target_on;
-                if cfg.target_device_id.is_empty() {
-                    cfg.target_device_id = self
-                        .devices
-                        .iter()
-                        .find(|d| d.is_default)
-                        .map(|d| d.id.clone())
-                        .unwrap_or_default();
+                    self.set_banner("杜比全景声已关闭".to_string(), false);
                 }
-                self.apply_binaural_async(cfg);
             }
-            UiAction::ToggleBinauralBypass => {
-                let mut cfg = self.binaural.config.clone();
-                cfg.bypass = !cfg.bypass;
-                self.apply_binaural_async(cfg);
-            }
-            UiAction::SetBinauralPreset(preset) => {
-                let next = BinauralConfig::from_preset(
-                    &preset,
-                    self.binaural.active,
-                    self.binaural.config.target_device_id.clone(),
-                    self.binaural.config.capture_bus_id.clone(),
-                );
-                self.apply_binaural_async(next);
-            }
-            UiAction::AdjustBinauralWidth(w) => {
-                let mut cfg = self.binaural.config.clone();
-                cfg.spatial_width = w.clamp(0.6, 1.6);
-                self.apply_binaural_async(cfg);
-            }
-            UiAction::AdjustBinauralRoom(rm) => {
-                let mut cfg = self.binaural.config.clone();
-                cfg.room_ambience = rm.clamp(0.0, 0.8);
-                self.apply_binaural_async(cfg);
+            UiAction::SetDolbyOutputMode(mode) => {
+                self.settings.web_am_dolby_speaker_mode = mode == 1;
+                self.settings.web_am_dolby_passthrough = mode == 2;
+                runtime_ctx::sync_dolby_output_mode(&self.settings);
+                crate::native_player::clear_dolby_status_now();
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+                let message = match mode {
+                    1 => "已切换为杜比扬声器模式（7.1.4），下一首起生效",
+                    2 => "已切换为杜比直通（HDMI），下一首起生效",
+                    _ => "已切换为杜比双耳渲染，下一首起生效",
+                };
+                self.set_banner(message.to_string(), false);
             }
             UiAction::DismissBanner => {
                 self.banner_text = None;

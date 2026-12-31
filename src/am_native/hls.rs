@@ -91,6 +91,7 @@ pub enum HlsError {
     EmptyPlaylist,
     NoMediaUri,
     InvalidAttribute(String),
+    Unsupported(String),
 }
 
 impl std::fmt::Display for HlsError {
@@ -99,6 +100,7 @@ impl std::fmt::Display for HlsError {
             Self::EmptyPlaylist => f.write_str("empty HLS playlist"),
             Self::NoMediaUri => f.write_str("HLS playlist has no EXT-X-MAP media URI"),
             Self::InvalidAttribute(s) => write!(f, "invalid HLS attribute: {s}"),
+            Self::Unsupported(s) => write!(f, "unsupported HLS encryption: {s}"),
         }
     }
 }
@@ -201,12 +203,13 @@ pub fn resolve_media_url(base: &str, reference: &str) -> String {
     let Ok(base_url) = Url::parse(base) else {
         return reference.to_string();
     };
+    let is_absolute = reference.contains("://") || reference.starts_with("//");
     let base_query = base_url.query().map(str::to_string);
     let has_own_query = reference.contains('?') || reference.contains('#');
     let Ok(mut joined) = base_url.join(reference) else {
         return reference.to_string();
     };
-    if !has_own_query && joined.query().is_none() {
+    if !is_absolute && !has_own_query && joined.query().is_none() {
         if let Some(q) = base_query {
             joined.set_query(Some(&q));
         }
@@ -447,10 +450,7 @@ fn is_fairplay_key(attrs: &[(String, String)]) -> bool {
         }
     }
     if let Some(method) = attr_get(attrs, "METHOD") {
-        if !method.is_empty()
-            && !method.eq_ignore_ascii_case("SAMPLE-AES")
-            && !method.eq_ignore_ascii_case("SAMPLE-AES-CTR")
-        {
+        if !method.is_empty() && !method.eq_ignore_ascii_case("SAMPLE-AES") {
             return false;
         }
     }
@@ -491,10 +491,7 @@ pub fn parse_media_playlist(body: &str, base_url: &str) -> Result<MediaPlaylist,
     if body.trim().is_empty() {
         return Err(HlsError::EmptyPlaylist);
     }
-    let mut out = MediaPlaylist {
-        keys: vec![PREFETCH_KEY.to_string()],
-        ..Default::default()
-    };
+    let mut out = MediaPlaylist::default();
     let mut current_key: Option<String> = None;
     let mut current_iv: Option<String> = None;
     let mut current_method: Option<String> = None;
@@ -536,14 +533,32 @@ pub fn parse_media_playlist(body: &str, base_url: &str) -> Result<MediaPlaylist,
                 current_key = None;
                 current_iv = None;
                 current_method = None;
-            } else if is_fairplay_key(&attrs) {
+            } else if method.eq_ignore_ascii_case("SAMPLE-AES-CTR") {
+                return Err(HlsError::Unsupported(
+                    "SAMPLE-AES-CTR is not supported by the CBC decryptor".to_string(),
+                ));
+            } else if method.is_empty()
+                || method.eq_ignore_ascii_case("SAMPLE-AES")
+            {
+                if !is_fairplay_key(&attrs) {
+                    return Err(HlsError::Unsupported(
+                        "non-FairPlay EXT-X-KEY is not supported".to_string(),
+                    ));
+                }
                 let uri = attr_get(&attrs, "URI").unwrap_or_default().to_string();
                 current_key = Some(uri.clone());
                 current_iv = attr_get(&attrs, "IV").map(str::to_string);
                 current_method = Some(method.to_string());
+                if out.keys.is_empty() {
+                    out.keys.push(PREFETCH_KEY.to_string());
+                }
                 if !out.keys.iter().any(|k| k == &uri) {
                     out.keys.push(uri);
                 }
+            } else {
+                return Err(HlsError::Unsupported(format!(
+                    "EXT-X-KEY method {method} is not supported"
+                )));
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = attr_map(rest);
@@ -704,6 +719,22 @@ media.mp4
         let seg1 = &pl.segments[1];
         assert_eq!(seg1.byte_range.unwrap().offset, 3072);
         assert_eq!(seg1.byte_range.unwrap().length, 4096);
+    }
+
+    #[test]
+    fn plaintext_media_playlist_has_no_fairplay_keys() {
+        let body = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:10
+#EXT-X-MAP:URI="media.mp4"
+#EXTINF:3.0,
+media.mp4
+#EXT-X-ENDLIST
+"#;
+        let pl = parse_media_playlist(body, "https://cdn.example.test/a/track.m3u8")
+            .expect("plaintext media playlist");
+        assert!(pl.keys.is_empty(), "plaintext HLS must not synthesize keys");
+        assert!(pl.segments[0].key_uri.is_none());
     }
 
     #[test]

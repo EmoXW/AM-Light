@@ -145,7 +145,7 @@ impl AppUi {
             self.settings.playback_backend
         };
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let ne_ck = non_empty_opt(&self.settings.netease_cookie);
         let qq_ck = non_empty_opt(&self.settings.qq_cookie);
         let kg_ck = non_empty_opt(&self.settings.kugou_cookie);
@@ -285,6 +285,7 @@ impl AppUi {
                     PlaybackBackend::QQMusic => "qqmusic",
                     PlaybackBackend::KuGou => "kugou",
                     PlaybackBackend::CustomSource => "custom-source",
+                    PlaybackBackend::AppleMusicWeb => "web-am",
                     _ => "netease",
                 }
             }
@@ -319,9 +320,10 @@ impl AppUi {
             let tx = self.tx.clone();
             let hwnd = self.wake_hwnd;
             let track_title_notice = target_track.name.clone();
+            let resolve_timeout_secs = if target_be == PlaybackBackend::AppleMusicWeb { 120 } else { 25 };
             self.rt.spawn(async move {
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
+                    std::time::Duration::from_secs(resolve_timeout_secs),
                     resolve_and_start_native_track(
                         &tag,
                         queue_replace,
@@ -378,60 +380,12 @@ impl AppUi {
                     Err(_) => {
                         crate::logger::error(
                             "playback",
-                            &format!("Native track start timed out after 25s (backend={:?})", target_be),
+                            &format!(
+                                "Native track start timed out after {}s (backend={:?})",
+                                resolve_timeout_secs, target_be
+                            ),
                         );
                         fail_native_start(transition_gen).await;
-                        let _ = tx.send(ticket.failed("播放超时，请重试", auto));
-                    }
-                }
-                Self::post_ui_wake(hwnd);
-            });
-            return;
-        }
-
-        if target_be == PlaybackBackend::AppleMusicWeb {
-            let sf = self.settings.storefront.clone();
-            let hide_w = self.settings.web_am_hide_window;
-            self.bili_video_engine.cancel_portrait_preload(true);
-            self.activate_playing_backend_ex(PlaybackBackend::AppleMusicWeb, preserve_hybrid_queue);
-            self.begin_optimistic_playback_loading(tracks.get(clamped_idx), container_id);
-            let tx = self.tx.clone();
-            let hwnd = self.wake_hwnd;
-            self.rt.spawn(async move {
-                match tokio::time::timeout(std::time::Duration::from_secs(25), async {
-                    // Opening the player can take seconds, and several starts may wait for it.
-                    web_am_player::ensure_started(&sf, !hide_w).await?;
-                    if !ticket.is_newest() {
-                        return Ok(None);
-                    }
-                    web_am_player::play_tracks(tracks, clamped_idx, &sf, hide_w)
-                        .await
-                        .map(Some)
-                })
-                .await
-                {
-                    Ok(Ok(None)) => return,
-                    Ok(Ok(Some(mut st))) => {
-                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        if get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
-                            let _ = web_am_player::control("pause", None).await;
-                            return;
-                        }
-                        if !ticket.is_newest() {
-                            return;
-                        }
-                        if ticket.is_paused() {
-                            st = web_am_player::control("pause", None).await.unwrap_or(st);
-                        }
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                        let _ = tx.send(ticket.failed(e, auto));
-                    }
-                    Err(_) => {
-                        crate::logger::error("playback", "Web AM track start timed out after 25s");
-                        let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
                         let _ = tx.send(ticket.failed("播放超时，请重试", auto));
                     }
                 }
@@ -704,48 +658,6 @@ impl AppUi {
             return;
         }
 
-        if playing_be == PlaybackBackend::AppleMusicWeb {
-            let sf = self.settings.storefront.clone();
-            let hide_w = self.settings.web_am_hide_window;
-            self.begin_optimistic_playback_loading(base.get(clamped), None);
-            let tx = self.tx.clone();
-            let hwnd = self.wake_hwnd;
-            self.rt.spawn(async move {
-                let res = tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    async {
-                        match web_am_player::jump_to_queue_index(clamped).await {
-                            Ok(st) => Ok(st),
-                            Err(e) if e == "UNSUPPORTED" => {
-                                web_am_player::play_tracks(base, clamped, &sf, hide_w).await
-                            }
-                            Err(e) => Err(e),
-                        }
-                    },
-                )
-                .await;
-                let _ = tx.send(AsyncMsg::WebAmStatusUpdated(web_am_player::get_status()));
-                match res {
-                    Ok(Ok(mut st)) => {
-                        if ticket.is_newest() {
-                            if ticket.is_paused() {
-                                st = web_am_player::control("pause", None).await.unwrap_or(st);
-                            }
-                            let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(ticket.failed(e, false));
-                    }
-                    Err(_) => {
-                        let _ = tx.send(ticket.failed("播放超时，请重试", false));
-                    }
-                }
-                Self::post_ui_wake(hwnd);
-            });
-            return;
-        }
-
         self.play_tracks_async_for_backend(base, clamped, None, Some(playing_be));
     }
 
@@ -909,8 +821,7 @@ impl AppUi {
             }
             // These show the song before for a moment after a skip; it says nothing about where
             // the player is by then.
-            let own_transport =
-                matches!(backend, PlaybackBackend::Spotify | PlaybackBackend::AppleMusicWeb);
+            let own_transport = matches!(backend, PlaybackBackend::Spotify);
             let settling = own_transport && self.is_skip_settling();
             // The other players restart a song well under way and stop at the ends of the list by
             // themselves.
@@ -1148,6 +1059,9 @@ impl AppUi {
         {
             if is_next || is_prev {
                 // Defer broadcast until `native_player` transitions so we send the REAL new songId via `GOTO`!
+                self.listen_together.remote_loading_song_id = None;
+                self.listen_together.remote_failed_retry = None;
+                self.listen_together.remote_apply_guard_until = Instant::now();
                 self.listen_together.pending_local_track_broadcast = true;
                 self.listen_together.last_local_cmd_at = Instant::now();
             } else {
@@ -1157,7 +1071,6 @@ impl AppUi {
         if self.wake_hwnd == 0
             && !(backend == PlaybackBackend::AppleMusicNative && am_agent::is_agent_active())
             && !native_player::is_active()
-            && !web_am_player::is_active()
             && !spotify_player::is_active()
         {
             return;
@@ -1263,8 +1176,21 @@ impl AppUi {
 
     pub(in crate::app_ui) fn save_audio_prefs_async(&mut self, prefs: AudioPrefs) {
         self.audio_prefs = prefs.clone();
+        runtime_ctx::set_audio_prefs(&self.audio_prefs);
+        runtime_ctx::persist_audio_prefs(&self.audio_prefs);
         self.smtc_catalog_cache.clear();
         self.enriched_adam_ids.retain(|k| !k.starts_with("smtc:"));
+        // The pure-Rust web backend applies quality locally (AudioPrefs is
+        // read from runtime_ctx); it must not depend on AMPLibraryAgent being
+        // installed/connected. Only sync the official agent for the native
+        // backend, or opportunistically when an agent is already connected.
+        if self.settings.playback_backend != PlaybackBackend::AppleMusicNative
+            && !am_agent::is_agent_connected()
+        {
+            return;
+        }
+        let report_errors =
+            self.settings.playback_backend == PlaybackBackend::AppleMusicNative;
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
@@ -1277,41 +1203,14 @@ impl AppUi {
                     let _ = tx.send(AsyncMsg::PlaybackUpdated(snap));
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.send(AsyncMsg::BannerError(e));
-                }
-                _ => {}
-            }
-            Self::post_ui_wake(hwnd);
-        });
-    }
-
-    pub(in crate::app_ui) fn apply_binaural_async(&mut self, cfg: BinauralConfig) {
-        // The next change starts from this one, whether or not it has been applied by then.
-        self.binaural.config = cfg.clone();
-        let tx = self.tx.clone();
-        let hwnd = self.wake_hwnd;
-        let turn = self.binaural_lane.enter();
-        self.rt.spawn(async move {
-            let Some(_busy) = turn.wait().await else {
-                return;
-            };
-            match tokio::task::spawn_blocking(move || binaural_dsp::apply_binaural_config(cfg))
-                .await
-            {
-                Ok(_) if !turn.is_newest() => return,
-                Ok(Ok(st)) => {
-                    let _ = tx.send(AsyncMsg::BinauralUpdated(st));
-                    if let Ok(Ok(devs)) =
-                        tokio::task::spawn_blocking(audio_viz::list_output_devices).await
-                    {
-                        let _ = tx.send(AsyncMsg::DevicesLoaded(devs));
+                    if report_errors {
+                        let _ = tx.send(AsyncMsg::BannerError(e));
+                    } else {
+                        crate::logger::warn(
+                            "audio_prefs",
+                            &format!("optimistic AMPLibraryAgent sync failed: {e}"),
+                        );
                     }
-                }
-                Ok(Err(e)) => {
-                    let _ = tx.send(AsyncMsg::BinauralUpdated(
-                        binaural_dsp::get_binaural_status(),
-                    ));
-                    let _ = tx.send(AsyncMsg::BannerError(e));
                 }
                 _ => {}
             }
@@ -1320,7 +1219,7 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn add_to_library_async(&self, kind: String, id: String) {
-        let Some(utok) = non_empty_opt(&self.settings.user_token) else {
+        let Some(utok) = self.am_user_token_opt() else {
             let _ = self
                 .tx
                 .send(AsyncMsg::BannerError("请先在设置中配置个人资料库授权".to_string()));
@@ -1533,7 +1432,7 @@ impl AppUi {
             library_location_hint: self.audio_prefs.library_location_url.clone(),
             allow_other_streams: true,
         };
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -2014,7 +1913,7 @@ impl AppUi {
         }
         self.set_banner("正在导出…".to_string(), false);
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let pending_snap = if effective_be.is_apple_music() {
             self.am_pending_sync.clone()
         } else {
@@ -2144,15 +2043,20 @@ impl AppUi {
             prev.abort();
         }
         let sf = self.settings.storefront.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         let req_kind = kind.clone();
         let expected_id = id.clone();
+        let account_epoch = runtime_ctx::am_account_epoch();
         let handle = self.rt.spawn(async move {
             let res = Self::fetch_container_detail_with_meta(sf, utok, kind, id, title).await;
+            if backend.is_apple_music() && runtime_ctx::am_account_epoch() != account_epoch {
+                return;
+            }
             let _ = tx.send(AsyncMsg::DetailPrefetched {
                 backend,
+                epoch: account_epoch,
                 req_kind,
                 expected_id,
                 res,
@@ -2388,7 +2292,7 @@ impl AppUi {
         );
 
         let lib_hint = self.audio_prefs.library_location_url.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
@@ -2572,7 +2476,7 @@ impl AppUi {
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_bg = std::sync::Arc::clone(&cancel_flag);
         let lib_hint = self.audio_prefs.library_location_url.clone();
-        let utok = non_empty_opt(&self.settings.user_token);
+        let utok = self.am_user_token_opt();
         let sf = self.settings.storefront.clone();
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;

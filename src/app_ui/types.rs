@@ -688,11 +688,15 @@ impl PlaylistProgressThrottle {
 
 pub enum AsyncMsg {
     HomeLoaded {
+        epoch: u64,
         albums: Vec<MediaCardItem>,
         playlists: Vec<MediaCardItem>,
         songs: Vec<AgentTrackInput>,
     },
-    RadioLoaded(Vec<MediaCardItem>),
+    RadioLoaded {
+        epoch: u64,
+        cards: Vec<MediaCardItem>,
+    },
     // --- Phase 3 Theme & Lyrics Presets ---
     ThemePackImported(Result<(crate::plugins::theme_and_presets::AmThemePackV2, PathBuf), String>),
     ThemePackExported(Result<PathBuf, String>),
@@ -716,6 +720,7 @@ pub enum AsyncMsg {
     },
     LibrarySongsLoaded {
         backend: PlaybackBackend,
+        epoch: u64,
         songs: Vec<AgentTrackInput>,
     },
     SidebarPlaylistsLoaded {
@@ -745,6 +750,7 @@ pub enum AsyncMsg {
     },
     PlaylistBackgroundUpdated {
         backend: PlaybackBackend,
+        epoch: u64,
         data: ContainerDetailData,
     },
     PeriodicPlaylistSyncDue,
@@ -781,7 +787,6 @@ pub enum AsyncMsg {
     AgentStatusUpdated(AgentStatus),
     AudioPrefsLoaded(AudioPrefs),
     DevicesLoaded(Vec<AudioOutputDevice>),
-    BinauralUpdated(BinauralStatus),
     AuthVerified(AuthVerifyResult),
     ArtworkBytes {
         url: String,
@@ -798,6 +803,7 @@ pub enum AsyncMsg {
     },
     DetailPrefetched {
         backend: PlaybackBackend,
+        epoch: u64,
         req_kind: String,
         expected_id: String,
         res: Result<(ContainerDetailData, Option<DetailExtraMeta>), String>,
@@ -850,9 +856,18 @@ pub enum AsyncMsg {
         report: AmpCompatReport,
         banner: Option<(String, bool)>,
     },
-    HomeShelvesLoaded(Vec<EditorialShelf>),
-    BrowseShelvesLoaded(Vec<EditorialShelf>),
-    RadioShelvesLoaded(Vec<EditorialShelf>),
+    HomeShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
+    BrowseShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
+    RadioShelvesLoaded {
+        epoch: u64,
+        shelves: Vec<EditorialShelf>,
+    },
     TrackMotionVideoResolved {
         track_key: String,
         video_url: Option<String>,
@@ -996,6 +1011,12 @@ pub enum AsyncMsg {
         gen: u64,
     },
     WebAmStatusUpdated(WebAmStatus),
+    NativeAmMediaTokenUpdated {
+        epoch: u64,
+        account_id: Option<String>,
+        token: Option<String>,
+        warning: Option<String>,
+    },
     SpotifyStatusUpdated(spotify_player::SpotifyWebStatus),
     SpotifyAccountVerified {
         token: String,
@@ -1056,6 +1077,16 @@ pub enum AsyncMsg {
     },
     ListenTogetherShortLinkResolved(Result<ParsedListenInvite, String>),
     ListenTogetherEnded(Result<bool, String>),
+    ListenTogetherRemoteLoadSettled {
+        song_id: String,
+        remote_seq: i64,
+        ok: bool,
+        error: Option<String>,
+    },
+    ListenTogetherCommandError {
+        code: i64,
+        message: String,
+    },
     AmAutoAddPendingCountUpdated(usize),
     AmPendingSyncUpserted(am_import::AmPendingSyncEntry),
     AmVirtualPlaylistCreated(am_import::VirtualPlaylist),
@@ -1063,7 +1094,10 @@ pub enum AsyncMsg {
         playlist_id: String,
         notice: String,
     },
-    AmSidebarPlaylistsCacheRefreshed(Vec<MediaCardItem>),
+    AmSidebarPlaylistsCacheRefreshed {
+        epoch: u64,
+        cards: Vec<MediaCardItem>,
+    },
     AmSyncEntryStatusUpdated {
         entry_id: String,
         status: am_import::AmSyncVerifyStatus,
@@ -1320,8 +1354,6 @@ pub enum ActiveDrag {
         cur_x: f32,
         dragged: bool,
     },
-    BinauralWidth(RectF),
-    BinauralRoom(RectF),
     WindowCornerRadius(RectF),
     AnimationSpeed(RectF),
     LiquidGlassRefraction(RectF),
@@ -1352,6 +1384,19 @@ pub enum ActiveDrag {
         grab_offset_y: f32,
     },
     AlphaIndexScrub(RectF),
+    DolbyHead {
+        last_x: f32,
+        last_y: f32,
+    },
+    DolbyObjectClick,
+    DolbyGainSlider {
+        id: u16,
+        slider: RectF,
+    },
+    DolbyMarquee {
+        start_x: f32,
+        start_y: f32,
+    },
     CompactTabBar {
         track: RectF,
         press_x: f32,
@@ -1718,9 +1763,6 @@ pub enum UiAction {
     NativeAmLoginSubmit,
     NativeAmLoginCancel,
     NativeAmLogout,
-    ToggleWebAmWindow,
-    SyncWebAmToken,
-    ShutdownWebAm,
     StartSpotifyLogin,
     ToggleSpotifyWindow,
     SyncSpotifyToken,
@@ -2251,14 +2293,10 @@ pub enum UiAction {
     OpenWhatsNewModal,
     DismissWhatsNewModal,
     OpenUrl(String),
-    // Hidden-by-default spatial audio flavor disclosure
-    ToggleBinauralEnabled,
-    ToggleBinauralBypass,
-    SetBinauralPreset(String),
-    AdjustBinauralWidth(f32),
-    AdjustBinauralRoom(f32),
-    ScrubBinauralWidth(RectF),
-    ScrubBinauralRoom(RectF),
+    /// Apple Music Web only: toggle the Dolby Atmos renderer.
+    ToggleWebAmDolbyBinaural,
+    /// Apple Music Web Dolby output mode: 0 binaural, 1 speaker 7.1.4, 2 passthrough.
+    SetDolbyOutputMode(u8),
     DismissBanner,
 }
 
@@ -2814,16 +2852,23 @@ pub struct ListenTogetherUiState {
     pub last_vip_warned_song_id: String,
     pub status_text: String,
     pub client_seq: i64,
+    pub last_local_cmd_seq: i64,
     pub last_applied_remote_seq: i64,
     pub list_version: i64,
+    pub last_synced_list_version: i64,
     pub last_local_cmd_at: Instant,
+    pub remote_apply_guard_until: Instant,
+    pub remote_loading_song_id: Option<(String, Instant)>,
+    pub remote_failed_retry: Option<(String, i64, Instant)>,
     pub last_synced_song_id: String,
     pub pending_local_track_broadcast: bool,
     pub poller_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<listen_together::OutboundCmd>>,
 }
 
 impl Default for ListenTogetherUiState {
     fn default() -> Self {
+        let past = Instant::now() - std::time::Duration::from_secs(10);
         Self {
             modal_open: false,
             modal_tab: 0,
@@ -2846,12 +2891,18 @@ impl Default for ListenTogetherUiState {
             last_vip_warned_song_id: String::new(),
             status_text: String::new(),
             client_seq: 1,
+            last_local_cmd_seq: 0,
             last_applied_remote_seq: 0,
             list_version: 1,
-            last_local_cmd_at: Instant::now() - std::time::Duration::from_secs(10),
+            last_synced_list_version: 0,
+            last_local_cmd_at: past,
+            remote_apply_guard_until: past,
+            remote_loading_song_id: None,
+            remote_failed_retry: None,
             last_synced_song_id: String::new(),
             pending_local_track_broadcast: false,
             poller_stop: None,
+            cmd_tx: None,
         }
     }
 }

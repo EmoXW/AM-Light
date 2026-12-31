@@ -13,7 +13,7 @@ use crate::am_native::{
 };
 use once_cell::sync::Lazy;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -66,8 +66,10 @@ impl Default for NativeAmLoginUi {
 impl NativeAmLoginUi {
     pub(in crate::app_ui) fn initial() -> Self {
         let accounts = load_stored_accounts();
+        set_stored_native_account_flag(!accounts.is_empty());
+        let account = preferred_native_account(&accounts);
         Self {
-            account: accounts.first().cloned(),
+            account,
             accounts,
             ..Self::default()
         }
@@ -113,8 +115,165 @@ fn load_stored_accounts() -> Vec<NativeAccount> {
         .unwrap_or_default()
 }
 
+static STORED_NATIVE_ACCOUNT: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::app_ui) fn set_stored_native_account_flag(has_account: bool) {
+    STORED_NATIVE_ACCOUNT.store(has_account, Ordering::Release);
+}
+
+/// Primes the cached account-existence flag once during startup so render
+/// paths never touch account files synchronously.
+pub(in crate::app_ui) fn prime_stored_native_account_flag() -> bool {
+    let has_account = !load_stored_accounts().is_empty();
+    set_stored_native_account_flag(has_account);
+    has_account
+}
+
+pub(in crate::app_ui) fn has_stored_native_account() -> bool {
+    STORED_NATIVE_ACCOUNT.load(Ordering::Acquire)
+}
+
+fn preferred_native_account(accounts: &[NativeAccount]) -> Option<NativeAccount> {
+    let default_id = state_dir()
+        .and_then(|dir| crate::am_native::session_store::load_default_account(&dir).ok().flatten());
+    default_id
+        .and_then(|id| accounts.iter().find(|account| account.id == id).cloned())
+        .or_else(|| accounts.first().cloned())
+}
+
 struct NativeAmRuntime {
+    backend: Arc<RuntimeStoreAuth>,
     coordinator: NativeAuthCoordinator,
+}
+
+/// Shared pure-Rust Store runtime used by both the login modal and the native
+/// Apple Music stream resolver.
+pub(in crate::app_ui) fn shared_store_runtime() -> Result<Arc<RuntimeStoreAuth>, String> {
+    runtime().map(|runtime| Arc::clone(&runtime.backend))
+}
+
+/// Cancels all native streams and stops active web-am playback on logout/login.
+async fn stop_web_am_playback_if_active() {
+    super::helpers::cancel_web_am_prefetch();
+    crate::am_native::store_playback::cancel_all_streaming();
+    if runtime_ctx::get_active_playing_backend() != PlaybackBackend::AppleMusicWeb {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(|| {
+        let _ = crate::native_player::stop_and_clear_timed(std::time::Duration::from_millis(800));
+    })
+    .await;
+}
+
+pub(in crate::app_ui) fn preferred_native_account_id() -> Option<String> {
+    preferred_native_account(&load_stored_accounts()).map(|account| account.id)
+}
+
+pub(in crate::app_ui) enum MediaTokenRefreshResult {
+    Updated {
+        epoch: u64,
+        account_id: Option<String>,
+        token: Option<String>,
+        warning: Option<String>,
+        retryable: bool,
+    },
+    Idle,
+    Stale,
+}
+
+pub(in crate::app_ui) async fn refresh_active_store_media_token_result() -> MediaTokenRefreshResult {
+    let epoch = runtime_ctx::am_account_epoch();
+    let expected_id = preferred_native_account_id();
+    let Some(expected_id) = expected_id else {
+        runtime_ctx::set_native_media_token(None);
+        return MediaTokenRefreshResult::Idle;
+    };
+    let runtime = match shared_store_runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => {
+            return MediaTokenRefreshResult::Updated {
+                epoch,
+                account_id: Some(expected_id),
+                token: runtime_ctx::native_media_token(),
+                warning: Some(message),
+                retryable: false,
+            }
+        }
+    };
+    match runtime.media_user_token(None, false).await {
+        Ok(token) => {
+            let value = token.music_token.expose().trim().to_owned();
+            let account_mismatch = token.account_id.trim() != expected_id;
+            if runtime_ctx::am_account_epoch() != epoch
+                || preferred_native_account_id().as_deref() != Some(expected_id.as_str())
+                || account_mismatch
+            {
+                return MediaTokenRefreshResult::Stale;
+            }
+            if value.is_empty() {
+                runtime_ctx::set_native_media_token(None);
+                return MediaTokenRefreshResult::Updated {
+                    epoch,
+                    account_id: Some(expected_id),
+                    token: None,
+                    warning: Some("Apple 媒体令牌为空".to_string()),
+                    retryable: false,
+                };
+            }
+            runtime_ctx::set_native_media_token(Some(value.clone()));
+            MediaTokenRefreshResult::Updated {
+                epoch,
+                account_id: Some(expected_id),
+                token: Some(value),
+                warning: None,
+                retryable: false,
+            }
+        }
+        Err(error) => {
+            if runtime_ctx::am_account_epoch() != epoch
+                || preferred_native_account_id().as_deref() != Some(expected_id.as_str())
+                || matches!(error, NativeError::Closed | NativeError::AccountNotFound)
+            {
+                return MediaTokenRefreshResult::Stale;
+            }
+            if matches!(
+                error,
+                NativeError::Unauthorized
+                    | NativeError::SessionExpired
+                    | NativeError::AuthenticationFailed(_)
+            ) {
+                runtime_ctx::set_native_media_token(None);
+                MediaTokenRefreshResult::Updated {
+                    epoch,
+                    account_id: Some(expected_id),
+                    token: None,
+                    warning: Some(error.user_message()),
+                    retryable: false,
+                }
+            } else {
+                MediaTokenRefreshResult::Updated {
+                    epoch,
+                    account_id: Some(expected_id),
+                    token: runtime_ctx::native_media_token(),
+                    warning: Some(error.user_message()),
+                    retryable: true,
+                }
+            }
+        }
+    }
+}
+
+pub(in crate::app_ui) async fn active_store_media_token() -> Option<String> {
+    match refresh_active_store_media_token_result().await {
+        MediaTokenRefreshResult::Updated { token, .. } => token,
+        MediaTokenRefreshResult::Idle | MediaTokenRefreshResult::Stale => {
+            runtime_ctx::native_media_token()
+        }
+    }
+}
+
+pub(in crate::app_ui) async fn refresh_store_media_token() -> Option<String> {
+    active_store_media_token().await
 }
 
 fn runtime() -> Result<Arc<NativeAmRuntime>, String> {
@@ -125,8 +284,94 @@ fn runtime() -> Result<Arc<NativeAmRuntime>, String> {
             let backend = Arc::new(RuntimeStoreAuth::new(dir).map_err(|e| e.user_message())?);
             let backend_trait: Arc<dyn NativeAuthBackend> = backend.clone();
             let coordinator = NativeAuthCoordinator::new(backend_trait);
-            let _ = backend;
-            Ok(Arc::new(NativeAmRuntime { coordinator }))
+            let _ = crate::am_api::set_media_token_refresher(Arc::new(
+                |rejected: String| -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<String>> + Send>,
+                > {
+                    Box::pin(async move {
+                        let epoch = runtime_ctx::am_account_epoch();
+                        let expected_account = preferred_native_account_id();
+                        let current = runtime_ctx::native_media_token();
+                        if let Some(current) = current.as_deref() {
+                            if !current.trim().is_empty()
+                                && current != rejected.as_str()
+                            {
+                                // Another concurrent AMP request already refreshed
+                                // the token; reuse it instead of stampeding FPS/token
+                                // endpoints.
+                                return Some(current.to_string());
+                            }
+                        }
+                        let clear_rejected_if_current = || {
+                            if runtime_ctx::native_media_token().as_deref()
+                                == Some(rejected.as_str())
+                            {
+                                runtime_ctx::set_native_media_token(None);
+                            }
+                        };
+                        let Ok(runtime) = shared_store_runtime() else {
+                            clear_rejected_if_current();
+                            return None;
+                        };
+                        if !rejected.trim().is_empty() {
+                            let _ = runtime
+                                .clear_rejected_media_token(None, &rejected)
+                                .await;
+                        }
+                        let mut token = match runtime.media_user_token(None, false).await {
+                            Ok(token) => token,
+                            Err(_) => {
+                                clear_rejected_if_current();
+                                return None;
+                            }
+                        };
+                        let mut value = token.music_token.expose().trim().to_string();
+                        if !value.is_empty()
+                            && !rejected.trim().is_empty()
+                            && value == rejected.trim()
+                        {
+                            // The state still returned the rejected token; force a
+                            // single refresh.
+                            match runtime.media_user_token(None, true).await {
+                                Ok(fresh) => {
+                                    token = fresh;
+                                    value = token
+                                        .music_token
+                                        .expose()
+                                        .trim()
+                                        .to_string();
+                                }
+                                Err(_) => {
+                                    clear_rejected_if_current();
+                                    return None;
+                                }
+                            }
+                        }
+                        let account_mismatch = expected_account
+                            .as_deref()
+                            .is_some_and(|id| token.account_id.trim() != id);
+                        if runtime_ctx::am_account_epoch() != epoch
+                            || expected_account.as_deref()
+                                != preferred_native_account_id().as_deref()
+                            || account_mismatch
+                        {
+                            clear_rejected_if_current();
+                            return None;
+                        }
+                        if value.is_empty() {
+                            clear_rejected_if_current();
+                            None
+                        } else {
+                            runtime_ctx::set_native_media_token(Some(value.clone()));
+                            Some(value)
+                        }
+                    })
+                },
+            ));
+            Ok(Arc::new(NativeAmRuntime {
+                backend,
+                coordinator,
+            }))
         })
         .clone()
 }
@@ -147,6 +392,7 @@ enum NativeAmLoginEvent {
 
 static EVENTS: Lazy<Mutex<Vec<NativeAmLoginEvent>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_LOGIN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn push_event(event: NativeAmLoginEvent) {
     let mut guard = EVENTS.lock().unwrap_or_else(|p| p.into_inner());
@@ -160,7 +406,7 @@ fn take_events() -> Vec<NativeAmLoginEvent> {
 
 impl AppUi {
     pub(in crate::app_ui) fn open_native_am_login_dialog(&mut self) {
-        if self.native_am_login.open && self.native_am_login.busy {
+        if self.native_am_login.busy {
             return;
         }
         let accounts = load_stored_accounts();
@@ -171,7 +417,7 @@ impl AppUi {
             .iter()
             .any(|a| state.account.as_ref().is_some_and(|cur| cur.id == a.id))
         {
-            state.account = state.accounts.first().cloned();
+            state.account = preferred_native_account(&state.accounts);
         }
         state.clear_secret_fields();
         state.open = true;
@@ -243,9 +489,10 @@ impl AppUi {
             '\r' | '\n' => {
                 self.native_am_login_submit();
             }
-            '\t' => {
-                self.native_am_login_cycle_field(false);
-            }
+            // Tab is handled on WM_KEYDOWN (`on_text_key_down`); Windows may also
+            // deliver the translated WM_CHAR tab afterwards, which must not toggle
+            // the field a second time.
+            '\t' => {}
             '\u{08}' => {
                 let field = self.native_am_login.active_field();
                 if field == NativeAmLoginField::TwoFactor {
@@ -314,15 +561,37 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn native_am_login_cancel(&mut self) {
-        if !self.native_am_login.open || self.native_am_login.busy {
+        if !self.native_am_login.open {
             return;
         }
-        if self.native_am_login.pending_login_id.is_some() {
-            if let Ok(rt) = runtime() {
+        if let Ok(rt) = runtime() {
+            if rt.coordinator.snapshot().phase == AuthPhase::SignedIn {
+                if self.native_am_login.busy {
+                    // The login already committed; let the normal SignedIn
+                    // event apply the account and refresh account caches.
+                    return;
+                }
+            } else {
+                // Publish cancellation before the backend cancel so any racing
+                // login task observes it inside the runtime login gate.
+                ACTIVE_LOGIN_SEQ.store(0, Ordering::Release);
                 let _ = rt.coordinator.cancel_login();
             }
         }
+        ACTIVE_LOGIN_SEQ.store(0, Ordering::Release);
+        let accounts = load_stored_accounts();
+        set_stored_native_account_flag(!accounts.is_empty());
         let state = &mut self.native_am_login;
+        state.seq = EVENT_SEQ.fetch_add(1, Ordering::AcqRel);
+        state.accounts = accounts;
+        if !state.accounts.iter().any(|a| {
+            state
+                .account
+                .as_ref()
+                .is_some_and(|cur| cur.id == a.id)
+        }) {
+            state.account = preferred_native_account(&state.accounts);
+        }
         state.open = false;
         state.awaiting_two_factor = false;
         state.busy = false;
@@ -363,11 +632,15 @@ impl AppUi {
                 return;
             };
             self.native_am_login.seq = seq;
+            ACTIVE_LOGIN_SEQ.store(seq, Ordering::Release);
             self.native_am_login.busy = true;
             self.native_am_login.error = None;
             self.native_am_login.status_text = "正在验证双重认证验证码…".to_owned();
             let coordinator = rt.coordinator.clone();
             self.rt.spawn(async move {
+                if ACTIVE_LOGIN_SEQ.load(Ordering::Acquire) != seq {
+                    return;
+                }
                 let code = Zeroizing::new(code);
                 let outcome = coordinator.submit_two_factor(&login_id, code.as_str()).await;
                 finish_login_task(coordinator, seq, outcome, hwnd).await;
@@ -385,12 +658,22 @@ impl AppUi {
             }
             let password = Zeroizing::new(self.native_am_login.password.clone());
             self.native_am_login.seq = seq;
+            ACTIVE_LOGIN_SEQ.store(seq, Ordering::Release);
             self.native_am_login.busy = true;
             self.native_am_login.error = None;
             self.native_am_login.status_text = "正在登录 Apple ID…".to_owned();
             let coordinator = rt.coordinator.clone();
             self.rt.spawn(async move {
-                let outcome = coordinator.start_login(&apple_id, password.as_str()).await;
+                if ACTIVE_LOGIN_SEQ.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                let seq_cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+                    std::sync::Arc::new(move || {
+                        ACTIVE_LOGIN_SEQ.load(Ordering::Acquire) != seq
+                    });
+                let outcome = coordinator
+                    .start_login_with_cancel(&apple_id, password.as_str(), seq_cancel)
+                    .await;
                 finish_login_task(coordinator, seq, outcome, hwnd).await;
             });
         }
@@ -415,11 +698,212 @@ impl AppUi {
         let account_id = account.id.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
+            stop_web_am_playback_if_active().await;
             let result = coordinator.logout(&account_id).await;
             let accounts = coordinator.backend().accounts();
             let error = result.err().map(|e| e.user_message());
             push_event(NativeAmLoginEvent::Logout { accounts, error });
             Self::post_ui_wake(hwnd);
+        });
+    }
+
+    pub(in crate::app_ui) fn clear_am_account_caches(&mut self) {
+        runtime_ctx::bump_am_account_epoch();
+        self.abort_hover_detail_prefetch();
+        self.abort_pending_detail_fetch();
+        self.detail_req_seq = self.detail_req_seq.wrapping_add(1);
+        self.playlist_sync_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.playlist_cache
+            .clear_for_backend(PlaybackBackend::AppleMusicWeb);
+        self.playlist_cache
+            .clear_for_backend(PlaybackBackend::AppleMusicNative);
+        self.detail_mem_cache
+            .retain(|k, _| !k.starts_with("AppleMusicNative:") && !k.starts_with("AppleMusicWeb:"));
+        self.detail_mem_meta_cache
+            .retain(|k, _| !k.starts_with("AppleMusicNative:") && !k.starts_with("AppleMusicWeb:"));
+        self.detail_mem_lru
+            .retain(|k, _| !k.starts_with("AppleMusicNative:") && !k.starts_with("AppleMusicWeb:"));
+        self.detail_history_cache.retain(|(k, _, _)| {
+            !k.starts_with("AppleMusicNative:") && !k.starts_with("AppleMusicWeb:")
+        });
+        self.lib_route_fetched_at.retain(|k, _| {
+            !k.contains("AppleMusicNative") && !k.contains("AppleMusicWeb")
+        });
+        if self.settings.playback_backend.is_apple_music() {
+            self.lib_cards.clear();
+            self.lib_songs.clear();
+            self.sidebar_playlists.clear();
+            self.sidebar_playlists_refreshing = false;
+            self.home_albums.clear();
+            self.home_playlists.clear();
+            self.home_songs.clear();
+            self.home_shelves.clear();
+            self.browse_shelves.clear();
+            self.radio_shelves.clear();
+            self.radio_cards.clear();
+            self.home_sections.clear();
+            self.browse_sections.clear();
+            self.home_fallback_rev = self.home_fallback_rev.wrapping_add(1);
+            self.home_shelves_rev = self.home_shelves_rev.wrapping_add(1);
+            self.browse_shelves_rev = self.browse_shelves_rev.wrapping_add(1);
+            self.radio_shelves_rev = self.radio_shelves_rev.wrapping_add(1);
+            self.radio_cards_rev = self.radio_cards_rev.wrapping_add(1);
+            self.lib_cards_rev = self.lib_cards_rev.wrapping_add(1);
+            self.lib_songs_rev = self.lib_songs_rev.wrapping_add(1);
+            self.detail_data = None;
+            self.detail_data_rev = self.detail_data_rev.wrapping_add(1);
+            self.detail_loading = false;
+            self.bump_sidebar_epoch();
+        }
+        self.save_playlist_cache_async();
+    }
+
+    /// Refetches the currently visible Apple Music pages after account/token
+    /// changes so logout, token failure and token rotation never leave blank
+    /// Home/Browse/Radio/Library/Detail pages behind.
+    pub(in crate::app_ui) fn refresh_native_am_pages(&mut self) {
+        if !self.settings.playback_backend.is_apple_music() {
+            return;
+        }
+        self.bump_sidebar_epoch();
+        self.fetch_home_charts();
+        match self.route.clone() {
+            PageRoute::Radio => self.fetch_radio_mixes(),
+            PageRoute::Home | PageRoute::Browse => {}
+            PageRoute::LibRecent
+            | PageRoute::LibArtists
+            | PageRoute::LibAlbums
+            | PageRoute::LibSongs
+            | PageRoute::LibForYou
+            | PageRoute::LibDownloads
+            | PageRoute::LibPlaylists => {
+                let route = self.route.clone();
+                self.fetch_library_route(&route);
+            }
+            PageRoute::ContainerDetail {
+                kind,
+                id,
+                title_hint,
+            } => {
+                self.fetch_container_detail(kind, id, title_hint);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::app_ui) fn spawn_native_media_token_refresh(&self) {
+        let tx_tok = self.tx.clone();
+        let hwnd_tok = self.wake_hwnd;
+        self.rt.spawn(async move {
+            let mut retry_delay = 0u64;
+            let mut retry_attempts = 0u32;
+            let mut last_warning: Option<String> = None;
+            loop {
+                let epoch = runtime_ctx::am_account_epoch();
+                let account_id = preferred_native_account_id();
+                let before = runtime_ctx::native_media_token();
+                match refresh_active_store_media_token_result().await {
+                    MediaTokenRefreshResult::Updated {
+                        epoch: ev_epoch,
+                        account_id: ev_account,
+                        token,
+                        warning,
+                        retryable,
+                    } => {
+                        if ev_epoch != epoch
+                            || ev_account != account_id
+                            || runtime_ctx::am_account_epoch() != epoch
+                            || preferred_native_account_id() != account_id
+                        {
+                            break;
+                        }
+                        let changed = token != before;
+                        let has_warning = warning.is_some();
+                        let warning_changed =
+                            has_warning && warning != last_warning;
+                        let warning_cleared =
+                            last_warning.is_some() && !has_warning;
+                        if changed || warning_changed || warning_cleared {
+                            last_warning = warning.clone();
+                            let _ = tx_tok.send(AsyncMsg::NativeAmMediaTokenUpdated {
+                                epoch: ev_epoch,
+                                account_id: ev_account,
+                                token,
+                                warning,
+                            });
+                            Self::post_ui_wake(hwnd_tok);
+                        }
+                        if !has_warning || !retryable || retry_attempts >= 5 {
+                            break;
+                        }
+                        retry_attempts += 1;
+                        retry_delay = if retry_delay == 0 {
+                            5
+                        } else {
+                            (retry_delay * 2).min(60)
+                        };
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_delay))
+                            .await;
+                        if runtime_ctx::am_account_epoch() != epoch
+                            || preferred_native_account_id() != account_id
+                        {
+                            break;
+                        }
+                    }
+                    MediaTokenRefreshResult::Idle => break,
+                    MediaTokenRefreshResult::Stale => break,
+                }
+            }
+        });
+    }
+
+    fn schedule_native_stream_cache_cleanup(&self) {
+        super::helpers::cancel_web_am_prefetch();
+        let _epoch = crate::am_native::store_playback::cancel_all_streaming();
+        crate::am_native::store_playback::clear_resolved_cache();
+        let cleanup_before = std::time::SystemTime::now();
+        self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::am_native::store_playback::wait_for_streaming_writers(
+                    std::time::Duration::from_millis(1500),
+                );
+                let dir = crate::paths::stream_cache_dir().join("native_am");
+                let snapshot: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> =
+                    std::fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|entry| {
+                            let path = entry.path();
+                            let meta = entry.metadata().ok()?;
+                            if !meta.is_file() {
+                                return None;
+                            }
+                            let modified = meta.modified().ok()?;
+                            if modified > cleanup_before {
+                                return None;
+                            }
+                            Some((path, modified, meta.len()))
+                        })
+                        .collect();
+                let playing = crate::native_player::currently_playing_path();
+                for (path, modified, len) in snapshot {
+                    if playing.as_deref() == Some(path.as_path())
+                        || crate::am_native::store_playback::is_growing_path(&path)
+                    {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if meta.len() != len || meta.modified().ok() != Some(modified) {
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(path);
+                }
+            })
+            .await;
         });
     }
 
@@ -441,7 +925,9 @@ impl AppUi {
                     if seq != self.native_am_login.seq {
                         continue;
                     }
+                    ACTIVE_LOGIN_SEQ.store(0, Ordering::Release);
                     self.native_am_login.busy = false;
+                    set_stored_native_account_flag(!accounts.is_empty());
                     self.native_am_login.accounts = accounts;
                     if error.is_none() {
                         error = snapshot.error.clone();
@@ -458,6 +944,10 @@ impl AppUi {
                             self.native_am_login.open = false;
                             self.native_am_login.awaiting_two_factor = false;
                             self.native_am_login.clear_secret_fields();
+                            self.clear_am_account_caches();
+                            self.schedule_native_stream_cache_cleanup();
+                            runtime_ctx::set_native_media_token(None);
+                            self.spawn_native_media_token_refresh();
                             if let Some(warning) = warning {
                                 banner = Some((
                                     format!(
@@ -493,13 +983,48 @@ impl AppUi {
                     }
                 }
                 NativeAmLoginEvent::Logout { accounts, error } => {
+                    let previous_account_id = self
+                        .native_am_login
+                        .current_account()
+                        .map(|account| account.id.clone());
                     self.native_am_login.busy = false;
+                    set_stored_native_account_flag(!accounts.is_empty());
                     self.native_am_login.accounts = accounts;
-                    self.native_am_login.account =
-                        self.native_am_login.accounts.first().cloned();
+                    self.native_am_login.account = previous_account_id
+                        .as_ref()
+                        .and_then(|id| {
+                            self.native_am_login
+                                .accounts
+                                .iter()
+                                .find(|account| &account.id == id)
+                                .cloned()
+                        })
+                        .or_else(|| self.native_am_login.accounts.first().cloned());
+                    let previous_still_exists = previous_account_id.as_ref().is_some_and(|id| {
+                        self.native_am_login
+                            .accounts
+                            .iter()
+                            .any(|account| &account.id == id)
+                    });
                     if let Some(error) = error {
+                        if !previous_still_exists {
+                            self.clear_am_account_caches();
+                            self.schedule_native_stream_cache_cleanup();
+                            runtime_ctx::set_native_media_token(None);
+                            if !self.native_am_login.accounts.is_empty() {
+                                self.spawn_native_media_token_refresh();
+                            }
+                            self.refresh_native_am_pages();
+                        }
                         banner = Some((format!("退出登录失败：{error}"), true));
                     } else {
+                        self.clear_am_account_caches();
+                        self.schedule_native_stream_cache_cleanup();
+                        runtime_ctx::set_native_media_token(None);
+                        if !self.native_am_login.accounts.is_empty() {
+                            self.spawn_native_media_token_refresh();
+                        }
+                        self.refresh_native_am_pages();
                         banner = Some(("已退出 Apple ID".to_owned(), false));
                     }
                 }
@@ -751,7 +1276,7 @@ impl AppUi {
             } else {
                 !apple_id.trim().is_empty() && !password.is_empty()
             };
-        let cancel_action = (!busy).then_some(UiAction::NativeAmLoginCancel);
+        let cancel_action = Some(UiAction::NativeAmLoginCancel);
         self.draw_modal_capsule_button(
             r,
             rects[0],
@@ -860,43 +1385,38 @@ async fn finish_login_task(
     outcome: Result<AuthSnapshot, NativeError>,
     hwnd: usize,
 ) {
+    if seq == 0 || ACTIVE_LOGIN_SEQ.load(Ordering::Acquire) != seq {
+        return;
+    }
     let error = outcome.err().map(|e| e.user_message());
     let snapshot = coordinator.snapshot();
     let accounts = coordinator.backend().accounts();
-    let mut warning = None;
     if snapshot.phase == AuthPhase::SignedIn {
-        if let Some(account) = snapshot.account.as_ref() {
-            if let Err(err) = coordinator
-                .backend()
-                .media_user_token(Some(&account.id), false)
-                .await
-            {
-                warning = Some(err.user_message());
-            }
-        }
+        stop_web_am_playback_if_active().await;
     }
     push_event(NativeAmLoginEvent::Login {
         seq,
         snapshot,
         error,
         accounts,
-        warning,
+        warning: None,
     });
     AppUi::post_ui_wake(hwnd);
 }
 
 /// Current Apple ID summary for the Settings account card.
 pub(in crate::app_ui) fn account_status_text(account: &NativeAccount) -> String {
-    let sf = account.storefront.trim();
-    let region = if sf.is_empty() {
+    let region_code = crate::am_native::storefront::region_from_storefront(&account.storefront);
+    let region = if region_code.is_empty() {
         String::new()
     } else {
-        format!(" · {} 区", sf.to_uppercase())
+        format!(" · {} 区", region_code.to_uppercase())
     };
+    let signed_in = crate::i18n::translate_ui_text("已登录").into_owned();
     if account.apple_id.trim().is_empty() {
-        format!("已登录{region}")
+        format!("{signed_in}{region}")
     } else {
-        format!("已登录 {}{region}", account.apple_id.trim())
+        format!("{signed_in} {}{region}", account.apple_id.trim())
     }
 }
 
@@ -936,11 +1456,21 @@ mod tests {
         }
         assert_eq!(ui.native_am_login.apple_id, "user@example.com");
 
+        // Tab reaches the modal as WM_KEYDOWN, and the translated WM_CHAR tab may
+        // follow it; together they must switch fields exactly once.
+        let (handled, _) = ui.on_text_key_down(0x09, false, false);
+        assert!(handled);
+        assert_eq!(ui.native_am_login.focus, NativeAmLoginField::Password);
         assert!(ui.on_char_input('\t'));
+        assert_eq!(ui.native_am_login.focus, NativeAmLoginField::Password);
         for ch in "secret pw".chars() {
             assert!(ui.on_char_input(ch));
         }
         assert_eq!(ui.native_am_login.password, "secret pw");
+        // Shift+Tab switches back to the Apple ID field.
+        let (handled, _) = ui.on_text_key_down(0x09, false, true);
+        assert!(handled);
+        assert_eq!(ui.native_am_login.focus, NativeAmLoginField::AppleId);
         for _ in 0..2 {
             ui.step_and_render_ex(&mut renderer, 0.016, false);
         }

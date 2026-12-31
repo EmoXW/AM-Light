@@ -2,7 +2,7 @@
 //! and standard CLAP 1.x (C-ABI) native plugin host (Phase 5).
 //!
 //! # Real-time safety contract
-//! - Audio render threads (`process_native_pcm`, `process_binaural_pcm`, and
+//! - Audio render threads (`process_native_pcm` and
 //!   [`DspBusProcessor::process_interleaved_f32`]) never acquire a blocking mutex, never
 //!   allocate on the heap, and never invoke `Drop` / `free()` on an old DSP chain.
 //! - Chain swaps publish a boxed chain through an atomic pointer; replaced chains are
@@ -759,17 +759,13 @@ static TOTAL_LATENCY_FRAMES: AtomicU32 = AtomicU32::new(0);
 static LAST_SAMPLE_RATE_HZ: AtomicU32 = AtomicU32::new(DSP_DEFAULT_SAMPLE_RATE);
 
 static NATIVE_PCM_BUS: DspBusProcessor = DspBusProcessor::new();
-static BINAURAL_LOOPBACK_BUS: DspBusProcessor = DspBusProcessor::new();
 
 fn refresh_global_atomics() {
     let _guard = GLOBAL_META_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let native_active = NATIVE_PCM_BUS.is_active();
-    let binaural_active = BINAURAL_LOOPBACK_BUS.is_active();
-    let total_latency = NATIVE_PCM_BUS
-        .latency_frames()
-        .saturating_add(BINAURAL_LOOPBACK_BUS.latency_frames());
+    let total_latency = NATIVE_PCM_BUS.latency_frames();
     TOTAL_LATENCY_FRAMES.store(total_latency, Ordering::Release);
-    CHAIN_ACTIVE.store(native_active || binaural_active, Ordering::Release);
+    CHAIN_ACTIVE.store(native_active, Ordering::Release);
     crate::plugins::clock_shm::set_extra_dsp_latency_sec(total_latency_sec());
 }
 
@@ -783,15 +779,13 @@ fn record_global_sample_rate(sample_rate: u32) {
 
 /// Target bus selector for [`DspHost`].
 ///
-/// To avoid double-processing when both `native_player` and `binaural_dsp` are active,
-/// install a chain only on the single intended bus (default [`Self::NativePcm`] when
-/// binaural loopback is inactive).
+/// The old virtual-cable binaural loopback bus was removed; `Both` is kept as
+/// a compatibility alias for the single native PCM bus.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DspBusTarget {
     #[default]
     NativePcm,
-    BinauralLoopback,
     Both,
 }
 
@@ -835,25 +829,11 @@ pub fn process_native_pcm(samples: &mut [f32], sample_rate: u32, channels: usize
     NATIVE_PCM_BUS.process_interleaved_f32(samples, sample_rate, channels);
 }
 
-/// Processes interleaved `f32` PCM on the `binaural_dsp` loopback bus.
-#[inline]
-pub fn process_binaural_pcm(samples: &mut [f32], sample_rate: u32, channels: usize) {
-    if !BINAURAL_LOOPBACK_BUS.is_active() {
-        return;
-    }
-    record_global_sample_rate(sample_rate);
-    BINAURAL_LOOPBACK_BUS.process_interleaved_f32(samples, sample_rate, channels);
-}
-
 /// Control-plane facade for managing the global in-process DSP buses.
 pub struct DspHost;
 
 impl DspHost {
-    /// Installs `nodes` on a single bus (`NativePcm` or `BinauralLoopback`).
-    ///
-    /// For `DspBusTarget::Both` with a non-empty chain, use
-    /// [`install_chain_with`](Self::install_chain_with) so each bus receives independent
-    /// node instances (native `.clap` instances cannot be shared across concurrent threads).
+    /// Installs `nodes` on the native PCM bus.
     pub fn install_chain(
         target: DspBusTarget,
         nodes: Vec<Box<dyn RealtimeDspNode>>,
@@ -866,25 +846,13 @@ impl DspHost {
             Self::clear_chain(target);
             return Err("native DSP plugins are bypassed in Safe Mode".to_string());
         }
-        match target {
-            DspBusTarget::NativePcm => {
-                NATIVE_PCM_BUS.install_chain(nodes);
-            }
-            DspBusTarget::BinauralLoopback => {
-                BINAURAL_LOOPBACK_BUS.install_chain(nodes);
-            }
-            DspBusTarget::Both => {
-                return Err(
-                    "use DspHost::install_chain_with for DspBusTarget::Both so each bus owns independent node instances"
-                        .to_string(),
-                );
-            }
-        }
+        let _ = target;
+        NATIVE_PCM_BUS.install_chain(nodes);
         refresh_global_atomics();
         Ok(())
     }
 
-    /// Builds and installs independent DSP node chains for `target` (including `Both`).
+    /// Builds and installs a DSP node chain for `target`.
     pub fn install_chain_with<F>(target: DspBusTarget, mut build: F) -> Result<(), String>
     where
         F: FnMut(DspBusTarget) -> Result<Vec<Box<dyn RealtimeDspNode>>, String>,
@@ -893,57 +861,28 @@ impl DspHost {
             Self::clear_chain(target);
             return Err("native DSP plugins are bypassed in Safe Mode".to_string());
         }
-        match target {
-            DspBusTarget::NativePcm => {
-                let nodes = build(DspBusTarget::NativePcm)?;
-                NATIVE_PCM_BUS.install_chain(nodes);
-            }
-            DspBusTarget::BinauralLoopback => {
-                let nodes = build(DspBusTarget::BinauralLoopback)?;
-                BINAURAL_LOOPBACK_BUS.install_chain(nodes);
-            }
-            DspBusTarget::Both => {
-                let native_nodes = build(DspBusTarget::NativePcm)?;
-                let binaural_nodes = build(DspBusTarget::BinauralLoopback)?;
-                NATIVE_PCM_BUS.install_chain(native_nodes);
-                BINAURAL_LOOPBACK_BUS.install_chain(binaural_nodes);
-            }
-        }
+        let nodes = build(DspBusTarget::NativePcm)?;
+        NATIVE_PCM_BUS.install_chain(nodes);
         refresh_global_atomics();
         Ok(())
     }
 
-    /// Clears the chain(s) configured on `target`.
+    /// Clears the chain configured on `target`.
     pub fn clear_chain(target: DspBusTarget) {
-        match target {
-            DspBusTarget::NativePcm => NATIVE_PCM_BUS.clear_chain(),
-            DspBusTarget::BinauralLoopback => BINAURAL_LOOPBACK_BUS.clear_chain(),
-            DspBusTarget::Both => {
-                NATIVE_PCM_BUS.clear_chain();
-                BINAURAL_LOOPBACK_BUS.clear_chain();
-            }
-        }
+        let _ = target;
+        NATIVE_PCM_BUS.clear_chain();
         refresh_global_atomics();
     }
 
     /// Enqueues a lock-free parameter update to `target`.
-    ///
-    /// For `DspBusTarget::Both`, returns `true` only if both queues accepted the update.
     pub fn enqueue_param(target: DspBusTarget, update: DspParamUpdate) -> bool {
-        match target {
-            DspBusTarget::NativePcm => NATIVE_PCM_BUS.enqueue_param(update),
-            DspBusTarget::BinauralLoopback => BINAURAL_LOOPBACK_BUS.enqueue_param(update),
-            DspBusTarget::Both => {
-                let a = NATIVE_PCM_BUS.enqueue_param(update);
-                let b = BINAURAL_LOOPBACK_BUS.enqueue_param(update);
-                a && b
-            }
-        }
+        let _ = target;
+        NATIVE_PCM_BUS.enqueue_param(update)
     }
 
-    /// Drops retired chains from both global buses on the calling control thread.
+    /// Drops retired chains from the global bus on the calling control thread.
     pub fn reclaim_retired() -> usize {
-        NATIVE_PCM_BUS.reclaim_retired() + BINAURAL_LOOPBACK_BUS.reclaim_retired()
+        NATIVE_PCM_BUS.reclaim_retired()
     }
 
     #[inline]
@@ -953,11 +892,8 @@ impl DspHost {
 
     #[inline]
     pub fn is_bus_active(target: DspBusTarget) -> bool {
-        match target {
-            DspBusTarget::NativePcm => NATIVE_PCM_BUS.is_active(),
-            DspBusTarget::BinauralLoopback => BINAURAL_LOOPBACK_BUS.is_active(),
-            DspBusTarget::Both => NATIVE_PCM_BUS.is_active() && BINAURAL_LOOPBACK_BUS.is_active(),
-        }
+        let _ = target;
+        NATIVE_PCM_BUS.is_active()
     }
 
     #[inline]
@@ -967,11 +903,8 @@ impl DspHost {
 
     #[inline]
     pub fn bus_latency_frames(target: DspBusTarget) -> u32 {
-        match target {
-            DspBusTarget::NativePcm => NATIVE_PCM_BUS.latency_frames(),
-            DspBusTarget::BinauralLoopback => BINAURAL_LOOPBACK_BUS.latency_frames(),
-            DspBusTarget::Both => total_latency_frames(),
-        }
+        let _ = target;
+        NATIVE_PCM_BUS.latency_frames()
     }
 
     #[inline]

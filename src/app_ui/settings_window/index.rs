@@ -25,6 +25,9 @@ const AM_NATIVE: &[Need] = &[AM_NATIVE_ONLY];
 const AM_NATIVE_ONLY: Need = Only("仅适用于 Apple Music 原生", |ui| {
     ui.settings.playback_backend == PlaybackBackend::AppleMusicNative
 });
+const AM_WEB: &[Need] = &[Only("仅适用于 Apple Music 网页/内置", |ui| {
+    ui.settings.playback_backend == PlaybackBackend::AppleMusicWeb
+})];
 const NETEASE: &[Need] = &[Only("仅适用于网易云音乐", |ui| {
     ui.settings.playback_backend == PlaybackBackend::NetEase
 })];
@@ -52,7 +55,6 @@ const EXCLUSIVE: &[Need] = &[
 const BITPERFECT: &[Need] = &[Only("不适用于当前音源", |ui| {
     ui.settings.playback_backend.uses_native_stream_player()
 })];
-const BINAURAL: &[Need] = &[On("双耳空间渲染 (HRTF)", |ui| ui.binaural.active)];
 const GLASS: &[Need] = &[Only("仅适用于液态玻璃", |ui| {
     ui.surface_style() == UiSurfaceStyle::LiquidGlass
 })];
@@ -138,9 +140,10 @@ index! {
         "账号", "登录 扫码 二维码 token cookie 退出登录 注销 微信 QQ登录 原装客户端账号" [ACCOUNT] => SyncOfficialClientAccount | StartWebAmLogin | StartNetEaseQrLogin | StartQQQrLogin(_)
                 | StartKuGouQrLogin | StartBiliQrLogin | StartSpotifyLogin,
         "音质", "音频质量 音频音质档位 网易云音质 QQ 音乐音质 酷狗音乐音质 Spotify 音质 无损 quality" [QUALITY] => SetNetEaseQuality(_) | SetQQQuality(_) | SetKuGouQuality(_) | SetBiliQuality(_) | SetSpotifyQuality(_),
+        "音频质量", "Apple Music 无损 Hi-Res AAC lossless quality" [AM_WEB] => SetStreamingQuality { .. },
         "上报听歌记录", "Scrobble 听歌记录上报 历史记录 网易云" [NETEASE] => ToggleNetEaseScrobble,
         "内容地区", "地区 storefront 国区 美区" [AM] => SetStorefront(_),
-        "个人资料库授权", "Media-User-Token cookie 资料库 播放列表" [AM] => PasteUserToken,
+        "个人资料库授权", "Media-User-Token cookie 资料库 播放列表" [AM_NATIVE] => PasteUserToken,
     }
     Sources (BiliPlayback) => {
         "B 站播放选项", "哔哩哔哩 B站 bilibili 播放音质及选项" [BILI],
@@ -175,12 +178,9 @@ index! {
         "歌曲交叉渐入渐出", "淡入淡出 crossfade" [AM_NATIVE] => ToggleCrossfade,
     }
     Audio (SpatialAudio) => {
-        "空间音频", "空间音频与声场选项 音效 环绕",
-        "双耳空间渲染 (HRTF)", "空间音频 本地 音效 环绕 耳机" => ToggleBinauralEnabled,
-        "对比原声", "直通对比 空间音频 旁路" [BINAURAL] => ToggleBinauralBypass,
-        "声场预设", "声场风味预设 影院 近场 音乐厅 人声 音效" [BINAURAL] => SetBinauralPreset(_),
-        "声场宽度", "空间宽度 空间音频" [BINAURAL] => ScrubBinauralWidth(_),
-        "房间混响", "混响 空间音频 reverb" [BINAURAL] => ScrubBinauralRoom(_),
+        "空间音频", "空间音频与声场选项 音效 环绕 耳机",
+        "杜比双耳渲染", "Dolby Atmos 杜比全景声 双耳 HRTF 空间音频 网页版" => ToggleWebAmDolbyBinaural,
+        "杜比输出模式", "双耳渲染 扬声器 7.1.4 直通 HDMI 杜比全景声" => SetDolbyOutputMode(_),
     }
     Library () => {
         "资料库", "曲库",

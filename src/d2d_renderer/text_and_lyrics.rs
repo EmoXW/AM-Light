@@ -2187,9 +2187,32 @@ impl D2DRenderer {
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            // Keep smooth symmetric grayscale rendering (`NATURAL_SYMMETRIC` + `GRID_FIT_MODE_DISABLED`,
+            // `enhancedContrast = 0.0`) for all UI text instead of Windows' grid-fitted default params,
+            // which produce chunky/stair-stepped glyphs at 100%-125% DPI. Fall back to cached system
+            // default params only if custom params failed to build.
+            self.dc.SetTextRenderingParams(
+                self.lyrics_text_params
+                    .as_ref()
+                    .or(self.default_text_params.as_ref()),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_system_default_text_params_for_test(&self) {
+        unsafe {
+            self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.dc
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.dc
                 .SetTextRenderingParams(self.default_text_params.as_ref());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smooth_ui_text_params_for_test(&self) -> Option<&IDWriteRenderingParams> {
+        self.lyrics_text_params.as_ref()
     }
 
     pub fn begin_lyrics_foreground_ssaa(&mut self) -> bool {
@@ -2303,6 +2326,10 @@ impl D2DRenderer {
 
     pub fn set_lyrics_subpixel_text_mode(&mut self, enabled: bool) {
         self.lyrics_subpixel_mode = enabled;
+        if !enabled {
+            self.restore_default_dc_aa_state();
+            return;
+        }
         if !self.lyrics_aa_enabled || self.lyrics_aa_mode == LyricsAntialiasingMode::Low {
             self.apply_lyrics_dc_aa_state();
             return;
@@ -2311,13 +2338,8 @@ impl D2DRenderer {
             self.dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.dc
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if enabled {
-                self.dc
-                    .SetTextRenderingParams(self.lyrics_text_params.as_ref());
-            } else {
-                self.dc
-                    .SetTextRenderingParams(self.default_text_params.as_ref());
-            }
+            self.dc
+                .SetTextRenderingParams(self.lyrics_text_params.as_ref());
         }
     }
 

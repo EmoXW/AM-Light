@@ -169,19 +169,6 @@ fn field_option(map: &Map<String, Value>, keys: &[&str], trim: bool) -> Option<S
     None
 }
 
-fn positive_float_field(map: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(Value::Number(number)) = map.get(*key) {
-            if let Some(value) = number.as_f64() {
-                if value.is_finite() && value > 0.0 {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Account IDs and directory layout
 // ---------------------------------------------------------------------------
@@ -1687,9 +1674,9 @@ impl fmt::Debug for AmpTokens {
 /// `dsid`, `passwordToken`, optional `storefront`, `cookies` (list),
 /// optional `userAgent`, optional `guid`, optional `machine_id`,
 /// whitelist-sanitized `subscriptionStatus`/`accountFlags` (when present),
-/// optional `mediaUserToken`, `apiToken`, `apiTokenExpiresAt`,
-/// `mediaUserTokenAcquiredAt`, plus any unknown top-level keys preserved in
-/// [`SessionRecord::extra`].
+/// plus any unknown top-level keys preserved in [`SessionRecord::extra`].
+/// Short-lived AMP tokens (`mediaUserToken`/`apiToken`) are memory-only and
+/// are never serialized or loaded from disk.
 ///
 /// Loading accepts the flat format, the nested legacy `store.json` shape
 /// (`account.dsPersonId`/`account.passwordToken`, `cookies.list`), snake_case
@@ -1847,27 +1834,10 @@ impl SessionRecord {
         if let Some(flags) = self.account_flags.as_ref().and_then(sanitize_account_flags) {
             map.insert("accountFlags".to_owned(), flags);
         }
-        if let Some(token) = trimmed_opt(&self.media_user_token) {
-            map.insert("mediaUserToken".to_owned(), Value::String(token.to_owned()));
-        }
-        if let Some(token) = trimmed_opt(&self.api_token) {
-            map.insert("apiToken".to_owned(), Value::String(token.to_owned()));
-        }
-        if let Some(expires_at) = self
-            .api_token_expires_at
-            .filter(|value| value.is_finite() && *value > 0.0)
-        {
-            map.insert("apiTokenExpiresAt".to_owned(), number_value(expires_at));
-        }
-        if let Some(acquired_at) = self
-            .media_user_token_acquired_at
-            .filter(|value| value.is_finite() && *value > 0.0)
-        {
-            map.insert(
-                "mediaUserTokenAcquiredAt".to_owned(),
-                number_value(acquired_at),
-            );
-        }
+        // AMP Media-User-Token/API-token are short-lived credentials kept in
+        // memory only; never write them to session.json.
+        // (The keys remain listed in is_known_session_key so legacy values are
+        // dropped on save instead of being preserved through `extra`.)
         Value::Object(map)
     }
 
@@ -1914,14 +1884,12 @@ impl SessionRecord {
         let machine_id = field_option(&map, &["machine_id", "machineId"], false);
         let subscription_status = status_field(&map, account, "subscriptionStatus");
         let account_flags = status_field(&map, account, "accountFlags");
-        let media_user_token = field_option(&map, &["mediaUserToken", "media_user_token"], true);
-        let api_token = field_option(&map, &["apiToken", "api_token"], true);
-        let api_token_expires_at =
-            positive_float_field(&map, &["apiTokenExpiresAt", "api_token_expires_at"]);
-        let media_user_token_acquired_at = positive_float_field(
-            &map,
-            &["mediaUserTokenAcquiredAt", "media_user_token_acquired_at"],
-        );
+        // Never load persisted AMP tokens: any legacy mediaUserToken/apiToken
+        // is ignored and dropped when the session is next saved.
+        let media_user_token = None;
+        let api_token = None;
+        let api_token_expires_at = None;
+        let media_user_token_acquired_at = None;
 
         let mut extra = Map::new();
         for (key, value) in map.iter() {
@@ -1948,15 +1916,11 @@ impl SessionRecord {
         })
     }
 
-    /// Atomically updates AMP token fields in the active session file
-    /// (`session.json`, or legacy `store.json` when `session.json` is absent)
-    /// after verifying the saved `dsid`/`passwordToken` match this record.
-    ///
-    /// Mirrors `(*StoreSession).PersistAMPTokensWithCodec`: a missing session
-    /// file or a replaced login (changed dsid or passwordToken) returns
-    /// [`NativeError::Closed`]. Passing an empty [`AmpTokens`] removes the
-    /// rejected media token fields only when the stored media token matches this
-    /// record's media token; otherwise it is a no-op.
+    /// Legacy compatibility entry point: verifies the saved
+    /// `dsid`/`passwordToken` match this record and strips any AMP token fields
+    /// from the active session file. Tokens are memory-only and are never
+    /// persisted. A missing session file or a replaced login returns
+    /// [`NativeError::Closed`].
     pub fn persist_amp_tokens(
         &self,
         account_dir: &Path,
@@ -2297,10 +2261,49 @@ pub fn save_session(account_dir: &Path, session: &SessionRecord) -> Result<(), N
 /// flat [`SessionRecord`].
 pub fn load_session(account_dir: &Path) -> Result<SessionRecord, NativeError> {
     ensure_account_dir_arg(account_dir)?;
-    let (_, raw) = read_active_session(account_dir)?;
+    let (active_path, raw) = read_active_session(account_dir)?;
     check_plaintext_raw(&raw)?;
     let value: Value = serde_json::from_slice(&raw).map_err(|_| corrupt("invalid session.json"))?;
-    SessionRecord::from_json_value(value)
+    let record = SessionRecord::from_json_value(value.clone())?;
+    let mut cleaned = value;
+    if strip_session_amp_tokens(&mut cleaned) {
+        // Strip legacy AMP token fields from the actual active file
+        // (session.json or legacy store.json) immediately so they do not
+        // linger on disk when startup goes offline.
+        let _ = write_json_atomic(&active_path, &cleaned);
+    }
+    Ok(record)
+}
+
+const SESSION_AMP_TOKEN_KEYS: [&str; 8] = [
+    "mediaUserToken",
+    "media_user_token",
+    "apiToken",
+    "api_token",
+    "apiTokenExpiresAt",
+    "api_token_expires_at",
+    "mediaUserTokenAcquiredAt",
+    "media_user_token_acquired_at",
+];
+
+fn strip_session_amp_tokens(value: &mut Value) -> bool {
+    let Value::Object(map) = value else {
+        return false;
+    };
+    let mut changed = false;
+    for key in SESSION_AMP_TOKEN_KEYS {
+        if map.remove(key).is_some() {
+            changed = true;
+        }
+    }
+    if let Some(Value::Object(account)) = map.get_mut("account") {
+        for key in SESSION_AMP_TOKEN_KEYS {
+            if account.remove(key).is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 #[derive(Deserialize)]
@@ -2484,10 +2487,10 @@ fn active_session_file(account_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Atomically caches AMP token fields into the active session JSON file while
-/// preserving all other fields and unknown keys. This is the unverified
-/// `UpdateSessionAMPTokens` variant: returns `Ok(())` without creating a file if
-/// no session file exists.
+/// Legacy compatibility helper: removes AMP token fields from the active
+/// session JSON file while preserving all other fields and unknown keys.
+/// Tokens are never persisted (memory-only); returns `Ok(())` without creating
+/// a file if no session file exists.
 pub fn update_session_amp_tokens(
     account_dir: &Path,
     tokens: &AmpTokens,
@@ -2539,76 +2542,20 @@ fn edit_session_tokens(
         return Err(corrupt("invalid session document"));
     }
 
-    let mut clear_rejected_media_token = false;
+    // Keep login verification semantics for callers that still use these
+    // legacy helpers, but never persist AMP tokens: strip any legacy fields.
     if let Some(login) = login {
         let saved = SessionRecord::from_json_value(value.clone())?;
         if saved.dsid != login.dsid || saved.password_token != login.password_token {
             return Err(NativeError::Closed);
         }
-        if !clear_all && tokens.is_empty() {
-            let current = saved.media_user_token.as_deref().unwrap_or("").trim();
-            let expected = login.media_user_token.as_deref().unwrap_or("").trim();
-            if current != expected {
-                return Ok(());
-            }
-            clear_rejected_media_token = true;
-        }
     }
 
-    let Value::Object(map) = &mut value else {
+    if !value.is_object() {
         return Err(corrupt("invalid session document"));
-    };
-
-    if clear_all {
-        for key in [
-            "mediaUserToken",
-            "media_user_token",
-            "apiToken",
-            "api_token",
-            "apiTokenExpiresAt",
-            "api_token_expires_at",
-            "mediaUserTokenAcquiredAt",
-            "media_user_token_acquired_at",
-        ] {
-            map.remove(key);
-        }
-    } else {
-        if clear_rejected_media_token {
-            for key in [
-                "mediaUserToken",
-                "media_user_token",
-                "mediaUserTokenAcquiredAt",
-                "media_user_token_acquired_at",
-            ] {
-                map.remove(key);
-            }
-        }
-        let media_token = tokens.media_user_token.trim();
-        if !media_token.is_empty() {
-            map.insert(
-                "mediaUserToken".to_owned(),
-                Value::String(media_token.to_owned()),
-            );
-        }
-        let api_token = tokens.api_token.trim();
-        if !api_token.is_empty() {
-            map.insert("apiToken".to_owned(), Value::String(api_token.to_owned()));
-        }
-        if tokens.api_token_expires_at.is_finite() && tokens.api_token_expires_at > 0.0 {
-            map.insert(
-                "apiTokenExpiresAt".to_owned(),
-                number_value(tokens.api_token_expires_at),
-            );
-        }
-        if tokens.media_user_token_acquired_at.is_finite()
-            && tokens.media_user_token_acquired_at > 0.0
-        {
-            map.insert(
-                "mediaUserTokenAcquiredAt".to_owned(),
-                number_value(tokens.media_user_token_acquired_at),
-            );
-        }
     }
+    let _ = (tokens, clear_all);
+    let _ = strip_session_amp_tokens(&mut value);
 
     let output = serde_json::to_vec_pretty(&value)
         .map_err(|error| storage_err(format!("encode {}: {error}", path.display())))?;
@@ -3013,11 +2960,12 @@ mod tests {
             raw["machine_id"],
             Value::String("bWFjaGluZS1pZA==".to_owned())
         );
-        assert_eq!(raw["apiTokenExpiresAt"].as_i64(), Some(1_702_592_000));
-        assert_eq!(
-            raw["mediaUserTokenAcquiredAt"].as_i64(),
-            Some(1_700_000_000)
-        );
+        assert!(raw.get("apiTokenExpiresAt").is_none());
+        assert!(raw.get("mediaUserTokenAcquiredAt").is_none());
+        assert!(raw.get("apiToken").is_none());
+        assert!(raw.get("mediaUserToken").is_none());
+        assert!(!raw_text.contains("mut-fixture"));
+        assert!(!raw_text.contains("api-fixture"));
         assert!(raw_text.contains("9007199254740993123"));
 
         let subscription = raw["subscriptionStatus"].as_object().unwrap();
@@ -3072,10 +3020,10 @@ mod tests {
             raw.get("subscriptionStatus").cloned()
         );
         assert_eq!(loaded.account_flags, raw.get("accountFlags").cloned());
-        assert_eq!(loaded.media_user_token.as_deref(), Some("mut-fixture"));
-        assert_eq!(loaded.api_token.as_deref(), Some("api-fixture"));
-        assert_eq!(loaded.api_token_expires_at, Some(1_702_592_000.0));
-        assert_eq!(loaded.media_user_token_acquired_at, Some(1_700_000_000.0));
+        assert_eq!(loaded.media_user_token, None);
+        assert_eq!(loaded.api_token, None);
+        assert_eq!(loaded.api_token_expires_at, None);
+        assert_eq!(loaded.media_user_token_acquired_at, None);
         assert_eq!(loaded.extra, extra);
         assert_eq!(
             serde_json::to_value(&session).unwrap(),
@@ -3150,12 +3098,12 @@ mod tests {
     }
 
     #[test]
-    fn session_token_updates_verify_login_and_preserve_unknown_fields() {
+    fn amp_tokens_are_memory_only_and_legacy_fields_are_stripped() {
         let temp = TestDir::new("tokens");
         let dir = account_dir_for_username(&temp.path, "tokens@example.com").unwrap();
         let mut session = SessionRecord::new("4001", "ptok-fixture");
-        session.media_user_token = Some("mut-old".to_owned());
-        session.api_token = Some("api-old".to_owned());
+        session.media_user_token = Some("mut-memory-only".to_owned());
+        session.api_token = Some("api-memory-only".to_owned());
         session.api_token_expires_at = Some(1_600_000_000.0);
         session.media_user_token_acquired_at = Some(1_500_000_000.0);
         session
@@ -3166,192 +3114,8 @@ mod tests {
             .insert("big".to_owned(), Value::from(9_007_199_254_740_993_123u64));
         save_session(&dir, &session).unwrap();
 
-        let loaded = load_session(&dir).unwrap();
-        let tokens = AmpTokens {
-            media_user_token: "  mut-new  ".to_owned(),
-            api_token: " api-new ".to_owned(),
-            api_token_expires_at: 1_702_592_000.0,
-            media_user_token_acquired_at: 1_700_000_100.0,
-        };
-        loaded.persist_amp_tokens(&dir, &tokens).unwrap();
-        let updated = load_session(&dir).unwrap();
-        assert_eq!(updated.media_user_token.as_deref(), Some("mut-new"));
-        assert_eq!(updated.api_token.as_deref(), Some("api-new"));
-        assert_eq!(updated.api_token_expires_at, Some(1_702_592_000.0));
-        assert_eq!(updated.media_user_token_acquired_at, Some(1_700_000_100.0));
-        assert_eq!(updated.extra, session.extra);
-        assert_eq!(updated.dsid, "4001");
-        let updated_raw: Value =
-            serde_json::from_str(&fs::read_to_string(session_path(&dir)).unwrap()).unwrap();
-        assert_eq!(
-            updated_raw["big"].as_u64(),
-            Some(9_007_199_254_740_993_123u64)
-        );
-        assert_eq!(updated_raw["keepMe"], Value::String("yes".to_owned()));
-        let updated_object = updated_raw.as_object().unwrap();
-        for alias in [
-            "password_token",
-            "user_agent",
-            "machineId",
-            "media_user_token",
-            "api_token",
-            "api_token_expires_at",
-            "media_user_token_acquired_at",
-        ] {
-            assert!(
-                !updated_object.contains_key(alias),
-                "unexpected alias {alias}"
-            );
-        }
-
-        // Stale login (changed passwordToken or dsid) is refused with Closed and
-        // the file is untouched.
-        let before_stale = fs::read(session_path(&dir)).unwrap();
-        let stale_password = SessionRecord::new("4001", "ptok-other");
-        assert_eq!(
-            stale_password.persist_amp_tokens(
-                &dir,
-                &AmpTokens {
-                    media_user_token: "stale".to_owned(),
-                    ..AmpTokens::default()
-                }
-            ),
-            Err(NativeError::Closed)
-        );
-        assert_eq!(fs::read(session_path(&dir)).unwrap(), before_stale);
-        let stale_dsid = SessionRecord::new("9999", "ptok-fixture");
-        assert_eq!(
-            stale_dsid.persist_amp_tokens(&dir, &AmpTokens::default()),
-            Err(NativeError::Closed)
-        );
-        assert_eq!(fs::read(session_path(&dir)).unwrap(), before_stale);
-
-        // Empty token set from a login whose media token does not match the
-        // stored media token is a no-op.
-        let mut distractor = SessionRecord::new("4001", "ptok-fixture");
-        distractor.media_user_token = None;
-        distractor
-            .persist_amp_tokens(&dir, &AmpTokens::default())
-            .unwrap();
-        assert_eq!(fs::read(session_path(&dir)).unwrap(), before_stale);
-
-        // Matching empty token set removes only the media-token fields.
-        let current = load_session(&dir).unwrap();
-        assert_eq!(current.media_user_token.as_deref(), Some("mut-new"));
-        current
-            .persist_amp_tokens(&dir, &AmpTokens::default())
-            .unwrap();
-        let cleared = load_session(&dir).unwrap();
-        assert_eq!(cleared.media_user_token, None);
-        assert_eq!(cleared.media_user_token_acquired_at, None);
-        assert_eq!(cleared.api_token.as_deref(), Some("api-new"));
-        assert_eq!(cleared.api_token_expires_at, Some(1_702_592_000.0));
-        let cleared_raw: Value =
-            serde_json::from_str(&fs::read_to_string(session_path(&dir)).unwrap()).unwrap();
-        let cleared_object = cleared_raw.as_object().unwrap();
-        for key in [
-            "mediaUserToken",
-            "media_user_token",
-            "mediaUserTokenAcquiredAt",
-            "media_user_token_acquired_at",
-        ] {
-            assert!(
-                !cleared_object.contains_key(key),
-                "key {key} should be cleared"
-            );
-        }
-        assert!(cleared_object.contains_key("apiToken"));
-        assert!(cleared_object.contains_key("apiTokenExpiresAt"));
-
-        // Missing session with a login returns Closed; unverified update is a
-        // no-op and never creates a file.
-        let missing_dir = account_dir_for_username(&temp.path, "missing@example.com").unwrap();
-        let login = SessionRecord::new("1", "2");
-        assert_eq!(
-            login.persist_amp_tokens(&missing_dir, &AmpTokens::default()),
-            Err(NativeError::Closed)
-        );
-        update_session_amp_tokens(&missing_dir, &AmpTokens::default()).unwrap();
-        assert!(!session_path(&missing_dir).exists());
-        clear_session_amp_tokens(&missing_dir).unwrap();
-        assert!(!session_path(&missing_dir).exists());
-
-        // Unverified update, verified clear, standalone clear (including snake
-        // aliases), and login binding.
-        let dir2 = account_dir_for_username(&temp.path, "tokens2@example.com").unwrap();
-        let mut session2 = SessionRecord::new("777", "ptok2");
-        session2.guid = Some("g".to_owned());
-        save_session(&dir2, &session2).unwrap();
-        update_session_amp_tokens(
-            &dir2,
-            &AmpTokens {
-                media_user_token: "mut2".to_owned(),
-                api_token: "api2".to_owned(),
-                api_token_expires_at: 0.0,
-                media_user_token_acquired_at: 1_700_000_000.5,
-            },
-        )
-        .unwrap();
-        let updated2 = load_session(&dir2).unwrap();
-        assert_eq!(updated2.dsid, "777");
-        assert_eq!(updated2.guid.as_deref(), Some("g"));
-        assert_eq!(updated2.media_user_token.as_deref(), Some("mut2"));
-        assert_eq!(updated2.api_token.as_deref(), Some("api2"));
-        assert_eq!(updated2.api_token_expires_at, None);
-        assert_eq!(updated2.media_user_token_acquired_at, Some(1_700_000_000.5));
-
-        let before_clear = fs::read(session_path(&dir2)).unwrap();
-        let stale = SessionRecord::new("777", "wrong-password");
-        assert_eq!(stale.clear_amp_tokens(&dir2), Err(NativeError::Closed));
-        assert_eq!(fs::read(session_path(&dir2)).unwrap(), before_clear);
-        load_session(&dir2)
-            .unwrap()
-            .clear_amp_tokens(&dir2)
-            .unwrap();
-        let cleared2 = load_session(&dir2).unwrap();
-        assert_eq!(cleared2.dsid, "777");
-        assert_eq!(cleared2.password_token, "ptok2");
-        assert_eq!(cleared2.guid.as_deref(), Some("g"));
-        assert_eq!(cleared2.media_user_token, None);
-        assert_eq!(cleared2.api_token, None);
-        assert_eq!(cleared2.api_token_expires_at, None);
-        assert_eq!(cleared2.media_user_token_acquired_at, None);
-
-        update_session_amp_tokens(
-            &dir2,
-            &AmpTokens {
-                media_user_token: "mut3".to_owned(),
-                api_token: "api3".to_owned(),
-                api_token_expires_at: 1_800_000_000.0,
-                media_user_token_acquired_at: 1_700_000_001.0,
-            },
-        )
-        .unwrap();
-        let mut legacy_value: Value =
-            serde_json::from_str(&fs::read_to_string(session_path(&dir2)).unwrap()).unwrap();
-        let legacy_object = legacy_value.as_object_mut().unwrap();
-        legacy_object.insert(
-            "media_user_token".to_owned(),
-            Value::String("legacy-mut".to_owned()),
-        );
-        legacy_object.insert(
-            "api_token".to_owned(),
-            Value::String("legacy-api".to_owned()),
-        );
-        legacy_object.insert("api_token_expires_at".to_owned(), Value::from(123i64));
-        legacy_object.insert(
-            "media_user_token_acquired_at".to_owned(),
-            Value::from(456i64),
-        );
-        fs::write(
-            session_path(&dir2),
-            serde_json::to_vec_pretty(&legacy_value).unwrap(),
-        )
-        .unwrap();
-        clear_session_amp_tokens(&dir2).unwrap();
-        let final_raw: Value =
-            serde_json::from_str(&fs::read_to_string(session_path(&dir2)).unwrap()).unwrap();
-        let final_object = final_raw.as_object().unwrap();
+        let raw_text = fs::read_to_string(session_path(&dir)).unwrap();
+        let raw: Value = serde_json::from_str(&raw_text).unwrap();
         for key in [
             "mediaUserToken",
             "media_user_token",
@@ -3362,14 +3126,80 @@ mod tests {
             "mediaUserTokenAcquiredAt",
             "media_user_token_acquired_at",
         ] {
-            assert!(!final_object.contains_key(key), "key {key} survived clear");
+            assert!(raw.get(key).is_none(), "AMP token field persisted: {key}");
         }
-        assert_eq!(final_raw["dsid"], Value::String("777".to_owned()));
+        assert!(!raw_text.contains("mut-memory-only"));
+        assert!(!raw_text.contains("api-memory-only"));
+        assert_eq!(
+            raw["big"].as_u64(),
+            Some(9_007_199_254_740_993_123u64)
+        );
+        assert_eq!(raw["keepMe"], Value::String("yes".to_owned()));
+
+        let loaded = load_session(&dir).unwrap();
+        assert_eq!(loaded.media_user_token, None);
+        assert_eq!(loaded.api_token, None);
+        assert_eq!(loaded.media_user_token_acquired_at, None);
+        assert_eq!(loaded.api_token_expires_at, None);
+        assert_eq!(loaded.extra, session.extra);
+        assert_eq!(loaded.dsid, "4001");
+
+        // Legacy helpers verify login binding but strip fields rather than
+        // persisting tokens.
+        let tokens = AmpTokens {
+            media_user_token: "mut-new".to_owned(),
+            api_token: "api-new".to_owned(),
+            api_token_expires_at: 1_702_592_000.0,
+            media_user_token_acquired_at: 1_700_000_100.0,
+        };
+        loaded.persist_amp_tokens(&dir, &tokens).unwrap();
+        let raw_after: Value =
+            serde_json::from_str(&fs::read_to_string(session_path(&dir)).unwrap()).unwrap();
+        assert!(raw_after.get("mediaUserToken").is_none());
+        assert!(raw_after.get("apiToken").is_none());
+        assert_eq!(load_session(&dir).unwrap().media_user_token, None);
+
+        let stale_password = SessionRecord::new("4001", "ptok-other");
+        assert_eq!(
+            stale_password.persist_amp_tokens(&dir, &tokens),
+            Err(NativeError::Closed)
+        );
+        let stale_dsid = SessionRecord::new("9999", "ptok-fixture");
+        assert_eq!(
+            stale_dsid.persist_amp_tokens(&dir, &tokens),
+            Err(NativeError::Closed)
+        );
+
+        // Legacy snake_case fields on disk are ignored on load and removed on
+        // the next save/clear.
+        let mut legacy_value: Value =
+            serde_json::from_str(&fs::read_to_string(session_path(&dir)).unwrap()).unwrap();
+        let legacy_object = legacy_value.as_object_mut().unwrap();
+        legacy_object.insert(
+            "media_user_token".to_owned(),
+            Value::String("legacy-mut".to_owned()),
+        );
+        legacy_object.insert(
+            "api_token".to_owned(),
+            Value::String("legacy-api".to_owned()),
+        );
+        fs::write(
+            session_path(&dir),
+            serde_json::to_vec_pretty(&legacy_value).unwrap(),
+        )
+        .unwrap();
+        let legacy_loaded = load_session(&dir).unwrap();
+        assert_eq!(legacy_loaded.media_user_token, None);
+        assert_eq!(legacy_loaded.api_token, None);
+        clear_session_amp_tokens(&dir).unwrap();
+        let final_raw: Value =
+            serde_json::from_str(&fs::read_to_string(session_path(&dir)).unwrap()).unwrap();
+        assert!(final_raw.get("media_user_token").is_none());
+        assert!(final_raw.get("api_token").is_none());
         assert_eq!(
             final_raw["passwordToken"],
-            Value::String("ptok2".to_owned())
+            Value::String("ptok-fixture".to_owned())
         );
-        assert_eq!(final_raw["guid"], Value::String("g".to_owned()));
     }
 
     #[test]
@@ -3805,5 +3635,86 @@ mod tests {
             .filter(|name| name.ends_with(".tmp") || name.ends_with(".stage"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn legacy_store_and_nested_account_tokens_are_stripped_from_disk() {
+        let temp = TestDir::new("legacy_tokens");
+        let dir = account_dir_for_username(&temp.path, "legacy-tok@example.com").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = json!({
+            "account": {
+                "dsPersonId": "7777",
+                "passwordToken": "legacy-ptok",
+                "mediaUserToken": "legacy-mut",
+                "apiToken": "legacy-api",
+                "api_token_expires_at": 1700000000,
+                "media_user_token_acquired_at": 1700000000,
+                "displayName": "Keep"
+            },
+            "storefront": "143441-1,29",
+            "mediaUserToken": "top-mut",
+            "api_token": "top-api",
+            "cookies": []
+        });
+        fs::write(
+            legacy_store_path(&dir),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_session(&dir).unwrap();
+        assert_eq!(loaded.dsid, "7777");
+        assert_eq!(loaded.password_token, "legacy-ptok");
+        assert_eq!(loaded.media_user_token, None);
+        assert_eq!(loaded.api_token, None);
+        let disk_text = fs::read_to_string(legacy_store_path(&dir)).unwrap();
+        assert!(!disk_text.contains("legacy-mut"));
+        assert!(!disk_text.contains("legacy-api"));
+        assert!(!disk_text.contains("top-mut"));
+        assert!(!disk_text.contains("top-api"));
+        let disk: Value = serde_json::from_str(&disk_text).unwrap();
+        assert!(disk.get("mediaUserToken").is_none());
+        assert!(disk.get("api_token").is_none());
+        let account = disk.get("account").unwrap().as_object().unwrap();
+        for key in SESSION_AMP_TOKEN_KEYS {
+            assert!(!account.contains_key(key), "nested token left: {key}");
+        }
+        assert_eq!(
+            account.get("displayName").and_then(Value::as_str),
+            Some("Keep")
+        );
+        assert_eq!(
+            disk.get("storefront").and_then(Value::as_str),
+            Some("143441-1,29")
+        );
+
+        // Nested legacy account tokens in session.json are also stripped in place.
+        let dir2 = account_dir_for_username(&temp.path, "nested-tok@example.com").unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        let nested = json!({
+            "dsid": "8888",
+            "passwordToken": "ptok",
+            "account": {
+                "mediaUserToken": "nested-mut",
+                "apiToken": "nested-api",
+                "keep": 1
+            },
+            "media_user_token": "snake-top"
+        });
+        fs::write(
+            session_path(&dir2),
+            serde_json::to_vec_pretty(&nested).unwrap(),
+        )
+        .unwrap();
+        let loaded2 = load_session(&dir2).unwrap();
+        assert_eq!(loaded2.dsid, "8888");
+        let disk2_text = fs::read_to_string(session_path(&dir2)).unwrap();
+        assert!(!disk2_text.contains("nested-mut"));
+        assert!(!disk2_text.contains("nested-api"));
+        assert!(!disk2_text.contains("snake-top"));
+        let disk2: Value = serde_json::from_str(&disk2_text).unwrap();
+        assert!(disk2["account"].get("mediaUserToken").is_none());
+        assert!(disk2["account"].get("apiToken").is_none());
+        assert_eq!(disk2["account"]["keep"], Value::from(1));
     }
 }
